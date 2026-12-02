@@ -28,11 +28,11 @@ def erase {dK : Type*} [Fintype dK] [DecidableEq dK] (s : Step dK dV) : Matrix d
   1 - vecMulVec s.k s.u
 
 /-- GDN-2 state update: `S ↦ (I − k uᵀ) · (e^g • S) + k wvᵀ`. -/
-def gdn2Step (s : Step dK dV) (S : State dK dV) : State dK dV :=
+noncomputable def gdn2Step (s : Step dK dV) (S : State dK dV) : State dK dV :=
   erase s * (Real.exp s.g • S) + vecMulVec s.k s.wv
 
 /-- Рекуррентная (ground truth) семантика: scan по списку шагов. -/
-def recurrent (steps : List (Step dK dV)) (S₀ : State dK dV) : List (State dK dV) :=
+noncomputable def recurrent (steps : List (Step dK dV)) (S₀ : State dK dV) : List (State dK dV) :=
   List.scanl (fun S s => gdn2Step s S) S₀ steps
 
 /-- Выход на шаге: `o_t = S_tᵀ q` — здесь как действие state на вектор запроса. -/
