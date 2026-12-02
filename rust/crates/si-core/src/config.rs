@@ -1,0 +1,792 @@
+//! Конфигурация модели, обучения и RL.
+//!
+//! Источники значений: `SPEC.md` §3/§9/§10/§13, `THEORY.md` §1–§2.
+//! Всё, что помечено в спеке как ГИПОТЕЗА, здесь оформлено как **выключаемый флаг**
+//! (абляция A–I из SPEC §4), а не как захардкоженное поведение.
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CoreError, Result};
+
+// ---------------------------------------------------------------------------
+// GDN-2
+// ---------------------------------------------------------------------------
+
+/// Режим erase-гейта.
+///
+/// * `ChannelWise` — GDN-2 (arXiv:2605.22791): `u = b ⊙ k`, поканальный erase.
+///   Оценка роста: [`crate::math::erase_expand_bound`] (`1 + ‖k‖‖u‖`) — Warmup.lean,
+///   константа `√(1+‖k‖²‖u‖²)` **опровергнута** (ℚ-контрпример).
+/// * `Symmetric` — Stable GDN-2 (arXiv:2611.34051): `u = β k`,
+///   `β‖k‖² ≤ 2` ⇒ erase не растягивает норму (`erase_nonexpansive_symm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EraseMode {
+    /// `u = b ⊙ k` — поканальный erase-гейт.
+    ChannelWise,
+    /// `u = β · k` со стабилизацией `0 ≤ β‖k‖² ≤ 2`.
+    Symmetric,
+}
+
+/// Параметры GDN-2-микшера (один слой).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gdn2Config {
+    /// Число голов.
+    pub n_heads: usize,
+    /// Размерность ключа/erase-направления в голове (`dK`).
+    pub head_k_dim: usize,
+    /// Размерность значения в голове (`dV`).
+    pub head_v_dim: usize,
+    /// Ядро короткой свёртки на q/k/v (FLA: `k=4`, SiLU).
+    pub conv_kernel: usize,
+    /// Размер чанка для тренировочного (chunked WY) пути. 64 в FLA.
+    pub chunk_size: usize,
+    /// Размер под-чанка для треугольного solve. 16 в FLA.
+    pub sub_chunk: usize,
+    /// Нижняя граница `g` (лог-пространство decay). Защита от `exp`-переполнения.
+    pub decay_min: f64,
+    /// Верхняя граница `g` (обычно 0: decay не усиливает).
+    pub decay_max: f64,
+    /// `dt`-параметризация: нижняя граница softplus-аргумента.
+    pub dt_min: f64,
+    /// `dt`-параметризация: верхняя граница.
+    pub dt_max: f64,
+    /// Начальное значение `A_log` (per-head): `g = −exp(A_log)·softplus(·)`.
+    pub a_log_init: f64,
+    /// Режим erase-гейта (см. [`EraseMode`]).
+    pub erase: EraseMode,
+    /// L2-нормировка q и k внутри ядра (FLA делает это в ядре, не в проекциях).
+    pub normalize_qk: bool,
+    /// Выходной гейт (`o = o ⊙ sigmoid(W_g x)`) — как в GDN/GatedAttn.
+    pub output_gate: bool,
+    /// Держать state в f32 даже при bf16-вычислениях (обязательно по THEORY §2).
+    pub state_f32: bool,
+    /// `beta_guard`: проецировать erase на нерастягивающее множество.
+    pub beta_guard: bool,
+}
+
+impl Gdn2Config {
+    /// Эталонная конфигурация голов (`d_model = n_heads · head_v_dim`).
+    pub fn head_dim_total(&self) -> usize {
+        self.n_heads * self.head_v_dim
+    }
+
+    /// Проверка внутренней согласованности.
+    pub fn validate(&self, d_model: usize) -> Result<()> {
+        if self.head_k_dim != self.head_v_dim {
+            // Разные dK/dV поддержаны математикой, но в первой версии не нужны:
+            // упрощает state-буферы и сверку с Lean (там dK, dV независимы).
+            return Err(CoreError::Config(format!(
+                "head_k_dim ({}) != head_v_dim ({}): поддерживается, но не входит в v1",
+                self.head_k_dim, self.head_v_dim
+            )));
+        }
+        if self.head_dim_total() != d_model {
+            return Err(CoreError::Config(format!(
+                "n_heads*head_v_dim = {} != d_model = {}",
+                self.head_dim_total(),
+                d_model
+            )));
+        }
+        if self.chunk_size == 0 || !self.chunk_size.is_multiple_of(self.sub_chunk) {
+            return Err(CoreError::Config(format!(
+                "chunk_size ({}) must be a positive multiple of sub_chunk ({})",
+                self.chunk_size, self.sub_chunk
+            )));
+        }
+        if self.conv_kernel < 2 {
+            return Err(CoreError::Config("conv_kernel must be >= 2".into()));
+        }
+        if !(self.decay_min < self.decay_max) {
+            return Err(CoreError::Config(
+                "require decay_min < decay_max".into(),
+            ));
+        }
+        if self.decay_max > 0.0 {
+            // decay > 1 на шаг превращает state в источник расходимости: T1.3
+            // (`state_bound`) требует ρ < 1, где ρ = e^g (1 + ‖k‖‖u‖).
+            return Err(CoreError::Config(
+                "decay_max must be <= 0 (decay is a contraction factor)".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MLP
+// ---------------------------------------------------------------------------
+
+/// Тип feed-forward блока.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MlpKind {
+    /// `down(silu(gate(x)) * up(x))` — стандарт для компактных моделей.
+    SwiGlu,
+    /// `down(gelu(up(x)))` — для сверки с простыми baselines.
+    Gelu,
+}
+
+/// Параметры MLP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MlpConfig {
+    /// Тип активации/схемы.
+    pub kind: MlpKind,
+    /// Скрытая размерность.
+    pub hidden: usize,
+}
+
+// ---------------------------------------------------------------------------
+// DCA
+// ---------------------------------------------------------------------------
+
+/// Параметры DeepCrossAttention (arXiv:2502.06785).
+///
+/// Математика, которую мы используем: GRN-v3 над стеком выходов слоёв и
+/// depth-wise cross-attention. При init (`b = 1`, `w = 0`) смешивание равно
+/// тождественному на последнем слое — `DCA.dca_init_identity` (T4.1),
+/// в Rust: [`crate::math::dca_init_weights`] + [`crate::math::dca_combine`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DcaConfig {
+    /// Включён ли механизм (абляции A–D).
+    pub enabled: bool,
+    /// k-DCA: сколько первых слоёв в истории.
+    pub k_first: usize,
+    /// k-DCA: сколько последних слоёв в истории.
+    pub k_last: usize,
+    /// Сколько голов у depth-wise attention.
+    pub n_heads: usize,
+    /// `eps` GRN-нормировки.
+    pub grn_eps: f64,
+    /// `Some(n)` — ограниченная история (только последние `n` слоёв), `None` — полная.
+    pub max_history: Option<usize>,
+    /// Применять DCA раз в `every_n_layers` слоёв (0/1 = каждый слой).
+    pub every_n_layers: usize,
+}
+
+impl DcaConfig {
+    /// Число слоёв в истории при глубине модели `n_layers`.
+    pub fn history_len(&self, n_layers: usize) -> usize {
+        let k = self.k_first + self.k_last;
+        let k = self.max_history.map_or(k, |m| m.min(k));
+        k.min(n_layers)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recurrent Loop
+// ---------------------------------------------------------------------------
+
+/// Управление итерациями цикла (Loop Conditioning).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopConditioning {
+    /// Без conditioning — baseline (конфигурация C).
+    None,
+    /// Скалярный learned embedding итерации, прибавляемый к скрытому состоянию.
+    Additive,
+    /// AdaLN: итерация модулирует scale/shift каждой нормировки.
+    AdaLn,
+}
+
+/// Передача истории между итерациями (History State).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryStateMode {
+    /// Только скрытое состояние (обычный looped transformer).
+    None,
+    /// `h_r = Block(h_{r-1}) + λ_r · h_{r-1}` — структурированная передача.
+    Hidden,
+    /// `h_r = Block(h_{r-1} + λ_r · (h_{r-1} − h_{r-2}))` — lag-1 difference
+    /// (THEORY §2: улучшает экстраполяцию по глубине).
+    LagOneDifference,
+}
+
+/// Параметры recurrent loop (THEORY §2, arXiv:2610.00673 / 2609.36636).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopConfig {
+    /// Включён ли loop (абляции A/C/D).
+    pub enabled: bool,
+    /// Физические блоки `[start, end)`, которые переиспользуются как recurrent core.
+    pub core_start: usize,
+    /// Конец (исключающая) диапазона core-блоков.
+    pub core_end: usize,
+    /// Число итераций на обучении.
+    pub n_iter_train: usize,
+    /// Число итераций на инференсе (может отличаться — проверка экстраполяции).
+    pub n_iter_eval: usize,
+    /// Случайное число итераций из `iter_choices` на каждом шаге (робастность).
+    pub randomize_iterations: bool,
+    /// Допустимые числа итераций. R = 1 **исключён**: гейты схлопываются (THEORY §2).
+    pub iter_choices: Vec<usize>,
+    /// Как сообщать блоку номер итерации.
+    pub conditioning: LoopConditioning,
+    /// Как передавать историю между итерациями.
+    pub history: HistoryStateMode,
+    /// Делить KV-кэш между итерациями (экономия ~50% памяти).
+    pub share_kv_cache: bool,
+    /// `β` KL/entropy-регуляризации exit-гейта (THEORY §2: 0.15).
+    pub exit_entropy_beta: f64,
+}
+
+impl LoopConfig {
+    /// Число переиспользуемых блоков.
+    pub fn core_len(&self) -> usize {
+        self.core_end.saturating_sub(self.core_start)
+    }
+
+    pub fn validate(&self, n_layers: usize) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.core_len() == 0 || self.core_end > n_layers || self.core_start >= self.core_end {
+            return Err(CoreError::Config(format!(
+                "loop core [{}, {}) is not a non-empty subrange of n_layers = {}",
+                self.core_start, self.core_end, n_layers
+            )));
+        }
+        if self.n_iter_train < 2 || self.n_iter_eval < 1 {
+            return Err(CoreError::Config(
+                "require n_iter_train >= 2 (R=1 collapses gates) and n_iter_eval >= 1".into(),
+            ));
+        }
+        if self.randomize_iterations && self.iter_choices.iter().any(|&r| r < 2) {
+            return Err(CoreError::Config(
+                "iter_choices must not contain R < 2 (see THEORY §2)".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vision
+// ---------------------------------------------------------------------------
+
+/// Замороженный визуальный энкодер SigLIP-2 + обучаемый адаптер.
+///
+/// Схема: ViT → патчи `[N, hidden]` → pixel-shuffle `s×s` → `[N/s², s²·hidden]`
+/// → 2-слойный MLP (GELU) → `d_model` → prefix-токены языкового контекста.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisionConfig {
+    /// Идентификатор чекпоинта (например `google/siglip2-base-patch16-512`).
+    pub encoder_id: String,
+    /// Сторона входного изображения (квадрат).
+    pub image_size: usize,
+    /// Размер патча ViT.
+    pub patch_size: usize,
+    /// Скрытая размерность ViT.
+    pub enc_hidden: usize,
+    /// Число слоёв ViT.
+    pub enc_layers: usize,
+    /// Число голов ViT.
+    pub enc_heads: usize,
+    /// Кратность pixel-shuffle по стороне (`2` ⇒ площадь /4).
+    pub pixel_shuffle: usize,
+    /// Скрытая размерность проектора.
+    pub projector_hidden: usize,
+    /// Энкодер всегда заморожен в v1 (SPEC §3.6); флаг — для будущих абляций.
+    pub freeze_encoder: bool,
+    /// Положение визуальных токенов: `true` — перед текстом (prefix), `false` — после.
+    pub prefix: bool,
+}
+
+impl VisionConfig {
+    /// Число патчей на стороне.
+    pub fn grid(&self) -> usize {
+        self.image_size / self.patch_size
+    }
+
+    /// Число визуальных токенов после pixel-shuffle.
+    pub fn n_visual_tokens(&self) -> usize {
+        let g = self.grid();
+        let s = self.pixel_shuffle.max(1);
+        (g / s) * (g / s)
+    }
+
+    /// Размерность токена после pixel-shuffle (вход проектора).
+    pub fn shuffled_dim(&self) -> usize {
+        self.enc_hidden * self.pixel_shuffle * self.pixel_shuffle
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let g = self.grid();
+        if g == 0 || self.image_size % self.patch_size != 0 {
+            return Err(CoreError::Config(
+                "image_size must be a positive multiple of patch_size".into(),
+            ));
+        }
+        if self.pixel_shuffle == 0 || g % self.pixel_shuffle != 0 {
+            return Err(CoreError::Config(
+                "pixel_shuffle must be positive and divide the patch grid".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Модель
+// ---------------------------------------------------------------------------
+
+/// Полная конфигурация модели.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelConfig {
+    /// Размер словаря.
+    pub vocab_size: usize,
+    /// Ширина модели.
+    pub d_model: usize,
+    /// Максимальная длина последовательности (текст + визуальные токены).
+    pub max_seq_len: usize,
+    /// Число физических блоков.
+    pub n_layers: usize,
+    /// Гибрид 3:1 как у Qwen3.5 (`full_attention_interval = 4`).
+    /// `0` — все слои GDN-2.
+    pub full_attention_interval: usize,
+    /// Число голов full attention.
+    pub n_heads: usize,
+    /// Число KV-голов (GQA).
+    pub n_kv_heads: usize,
+    /// Размерность головы full attention.
+    pub head_dim: usize,
+    /// `eps` нормализаций.
+    pub norm_eps: f64,
+    /// База RoPE.
+    pub rope_theta: f64,
+    /// GDN-2-микшер.
+    pub gdn: Gdn2Config,
+    /// MLP.
+    pub mlp: MlpConfig,
+    /// DCA.
+    pub dca: DcaConfig,
+    /// Recurrent loop.
+    pub rec: LoopConfig,
+    /// Визуальный вход (`None` — текстовая-only абляция).
+    pub vision: Option<VisionConfig>,
+}
+
+impl ModelConfig {
+    /// Прототип 10–20M параметров (SPEC §9).
+    pub fn prototype() -> Self {
+        Self {
+            vocab_size: 16_384,
+            d_model: 256,
+            max_seq_len: 1_024,
+            n_layers: 8,
+            full_attention_interval: 4,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 64,
+            norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            gdn: Gdn2Config {
+                n_heads: 4,
+                head_k_dim: 64,
+                head_v_dim: 64,
+                conv_kernel: 4,
+                chunk_size: 64,
+                sub_chunk: 16,
+                decay_min: -20.0,
+                decay_max: 0.0,
+                dt_min: 1e-3,
+                dt_max: 0.1,
+                a_log_init: 0.0,
+                erase: EraseMode::ChannelWise,
+                normalize_qk: true,
+                output_gate: true,
+                state_f32: true,
+                beta_guard: true,
+            },
+            mlp: MlpConfig {
+                kind: MlpKind::SwiGlu,
+                hidden: 704,
+            },
+            dca: DcaConfig {
+                enabled: false,
+                k_first: 2,
+                k_last: 2,
+                n_heads: 4,
+                grn_eps: 1e-6,
+                max_history: None,
+                every_n_layers: 1,
+            },
+            rec: LoopConfig {
+                enabled: false,
+                core_start: 3,
+                core_end: 6,
+                n_iter_train: 4,
+                n_iter_eval: 4,
+                randomize_iterations: true,
+                iter_choices: vec![2, 3, 4],
+                conditioning: LoopConditioning::AdaLn,
+                history: HistoryStateMode::LagOneDifference,
+                share_kv_cache: true,
+                exit_entropy_beta: 0.15,
+            },
+            vision: None,
+        }
+    }
+
+    /// Основная исследовательская модель 30–60M (SPEC §9).
+    pub fn research() -> Self {
+        Self {
+            vocab_size: 32_768,
+            d_model: 512,
+            max_seq_len: 2_048,
+            n_layers: 12,
+            full_attention_interval: 4,
+            n_heads: 8,
+            n_kv_heads: 2,
+            head_dim: 64,
+            norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            gdn: Gdn2Config {
+                n_heads: 8,
+                head_k_dim: 64,
+                head_v_dim: 64,
+                conv_kernel: 4,
+                chunk_size: 64,
+                sub_chunk: 16,
+                decay_min: -20.0,
+                decay_max: 0.0,
+                dt_min: 1e-3,
+                dt_max: 0.1,
+                a_log_init: 0.0,
+                erase: EraseMode::ChannelWise,
+                normalize_qk: true,
+                output_gate: true,
+                state_f32: true,
+                beta_guard: true,
+            },
+            mlp: MlpConfig {
+                kind: MlpKind::SwiGlu,
+                hidden: 1_408,
+            },
+            dca: DcaConfig {
+                enabled: true,
+                k_first: 2,
+                k_last: 2,
+                n_heads: 8,
+                grn_eps: 1e-6,
+                max_history: None,
+                every_n_layers: 1,
+            },
+            rec: LoopConfig {
+                enabled: true,
+                core_start: 4,
+                core_end: 8,
+                n_iter_train: 4,
+                n_iter_eval: 4,
+                randomize_iterations: true,
+                iter_choices: vec![2, 3, 4],
+                conditioning: LoopConditioning::AdaLn,
+                history: HistoryStateMode::LagOneDifference,
+                share_kv_cache: true,
+                exit_entropy_beta: 0.15,
+            },
+            vision: Some(VisionConfig {
+                encoder_id: "google/siglip2-base-patch16-512".into(),
+                image_size: 512,
+                patch_size: 16,
+                enc_hidden: 768,
+                enc_layers: 12,
+                enc_heads: 12,
+                pixel_shuffle: 2,
+                projector_hidden: 1_536,
+                freeze_encoder: true,
+                prefix: true,
+            }),
+        }
+    }
+
+    /// Является ли слой `i` слоем full attention (гибрид 3:1).
+    pub fn is_full_attention(&self, i: usize) -> bool {
+        self.full_attention_interval != 0
+            && (i + 1).is_multiple_of(self.full_attention_interval)
+    }
+
+    /// Является ли слой `i` частью recurrent core.
+    pub fn is_core_layer(&self, i: usize) -> bool {
+        self.rec.enabled && i >= self.rec.core_start && i < self.rec.core_end
+    }
+
+    /// Полная проверка конфигурации.
+    pub fn validate(&self) -> Result<()> {
+        if self.d_model == 0 || self.n_layers == 0 {
+            return Err(CoreError::Config("d_model and n_layers must be positive".into()));
+        }
+        if !self.n_heads.is_multiple_of(self.n_kv_heads) {
+            return Err(CoreError::Config(
+                "n_heads must be divisible by n_kv_heads (GQA)".into(),
+            ));
+        }
+        if self.n_heads * self.head_dim != self.d_model {
+            return Err(CoreError::Config(format!(
+                "n_heads*head_dim = {} != d_model = {}",
+                self.n_heads * self.head_dim,
+                self.d_model
+            )));
+        }
+        self.gdn.validate(self.d_model)?;
+        self.rec.validate(self.n_layers)?;
+        if let Some(v) = &self.vision {
+            v.validate()?;
+        }
+        if self.rec.enabled && self.rec.core_end > self.n_layers {
+            return Err(CoreError::Config("loop core exceeds n_layers".into()));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Обучение
+// ---------------------------------------------------------------------------
+
+/// Расписание learning rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LrSchedule {
+    /// Линейный warmup + косинус до `min_lr_ratio`.
+    Cosine,
+    /// Линейный warmup + константа (для коротких абляций).
+    Constant,
+    /// warmup + обратный корень (масштабирование по числу токенов).
+    InvSqrt,
+}
+
+/// Политика gradient checkpointing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recompute {
+    /// Без рекомпьюта.
+    None,
+    /// Рекомпьют только итераций recurrent core (самый дорогой по активациям участок).
+    LoopOnly,
+    /// Полный рекомпьют блока.
+    Full,
+}
+
+/// Конфигурация обучения (SPEC §10, §13.3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainConfig {
+    /// Длина последовательности.
+    pub seq_len: usize,
+    /// Микро-батч на шаг.
+    pub micro_batch: usize,
+    /// Накопление градиента.
+    pub grad_accum: usize,
+    /// Пиковый LR.
+    pub lr: f64,
+    /// Доля LR в конце.
+    pub min_lr_ratio: f64,
+    /// Warmup. **1000 шагов обязательны** для loop-моделей (THEORY §2).
+    pub warmup_steps: usize,
+    /// Расписание.
+    pub schedule: LrSchedule,
+    /// AdamW weight decay.
+    pub weight_decay: f64,
+    /// AdamW beta1.
+    pub beta1: f64,
+    /// AdamW beta2.
+    pub beta2: f64,
+    /// AdamW eps.
+    pub eps: f64,
+    /// Клип нормы градиента.
+    pub grad_clip: f64,
+    /// Максимум шагов (0 — считать из `tokens_budget`).
+    pub max_steps: usize,
+    /// Бюджет токенов.
+    pub tokens_budget: u64,
+    /// Период логгирования.
+    pub log_every: usize,
+    /// Период валидации.
+    pub eval_every: usize,
+    /// Период чекпоинта.
+    pub ckpt_every: usize,
+    /// Seed (данные, инициализация, сэмплирование итераций).
+    pub seed: u64,
+    /// bf16 compute + fp32 master weights.
+    pub bf16: bool,
+    /// Рекомпьют активаций.
+    pub recompute: Recompute,
+}
+
+impl Default for TrainConfig {
+    fn default() -> Self {
+        Self {
+            seq_len: 2_048,
+            micro_batch: 4,
+            grad_accum: 8,
+            lr: 3e-4,
+            min_lr_ratio: 0.1,
+            warmup_steps: 1_000,
+            schedule: LrSchedule::Cosine,
+            weight_decay: 0.1,
+            beta1: 0.9,
+            beta2: 0.95,
+            eps: 1e-8,
+            grad_clip: 1.0,
+            max_steps: 0,
+            tokens_budget: 20_000_000,
+            log_every: 10,
+            eval_every: 500,
+            ckpt_every: 1_000,
+            seed: 0xC0FFEE,
+            bf16: true,
+            recompute: Recompute::LoopOnly,
+        }
+    }
+}
+
+impl TrainConfig {
+    /// Токенов за один оптимизационный шаг.
+    pub fn tokens_per_step(&self) -> u64 {
+        (self.seq_len * self.micro_batch * self.grad_accum) as u64
+    }
+
+    /// Число шагов до исчерпания бюджета (если `max_steps == 0`).
+    pub fn steps_from_budget(&self) -> usize {
+        if self.max_steps > 0 {
+            return self.max_steps;
+        }
+        let per_step = self.tokens_per_step().max(1);
+        self.tokens_budget.div_ceil(per_step) as usize
+    }
+
+    /// LR на шаге `step` (0-based) для выбранного расписания.
+    pub fn lr_at(&self, step: usize, total_steps: usize) -> f64 {
+        if self.warmup_steps > 0 && step < self.warmup_steps {
+            return self.lr * (step as f64 + 1.0) / self.warmup_steps as f64;
+        }
+        let t = (step - self.warmup_steps) as f64;
+        let span = (total_steps.saturating_sub(self.warmup_steps)).max(1) as f64;
+        match self.schedule {
+            LrSchedule::Constant => self.lr,
+            LrSchedule::InvSqrt => self.lr / (t + 1.0).sqrt(),
+            LrSchedule::Cosine => {
+                let p = (t / span).clamp(0.0, 1.0);
+                let min = self.lr * self.min_lr_ratio;
+                min + 0.5 * (self.lr - min) * (1.0 + (std::f64::consts::PI * p).cos())
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.seq_len == 0 || self.micro_batch == 0 {
+            return Err(CoreError::Config("seq_len and micro_batch must be positive".into()));
+        }
+        if self.lr <= 0.0 {
+            return Err(CoreError::Config("lr must be positive".into()));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RL (GRPO)
+// ---------------------------------------------------------------------------
+
+/// Веса награды для verifiable-reward RL (SPEC §10, этап 5).
+///
+/// Важно (SPEC §9/§10): **длина рассуждения не вознаграждается**, только
+/// правильность, единицы и соблюдение ограничений.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RewardWeights {
+    /// Правильный численный ответ.
+    pub correct_answer: f64,
+    /// Правильные единицы измерения.
+    pub correct_units: f64,
+    /// Соблюдение геометрических ограничений/условий.
+    pub constraints_ok: f64,
+    /// Корректный формат ответа.
+    pub format_ok: f64,
+    /// Штраф за выдуманные визуальные детали.
+    pub hallucination_penalty: f64,
+}
+
+impl Default for RewardWeights {
+    fn default() -> Self {
+        Self {
+            correct_answer: 1.0,
+            correct_units: 0.05,
+            constraints_ok: 0.1,
+            format_ok: 0.02,
+            hallucination_penalty: 0.2,
+        }
+    }
+}
+
+/// Конфигурация GRPO (arXiv:2402.03300).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RlConfig {
+    /// Размер группы сэмплов на один промпт.
+    pub group_size: usize,
+    /// Коэффициент KL к SFT-политике.
+    pub kl_coef: f64,
+    /// Клип отношения вероятностей.
+    pub clip_eps: f64,
+    /// LR (обычно на порядок ниже SFT).
+    pub lr: f64,
+    /// Максимум новых токенов.
+    pub max_new_tokens: usize,
+    /// Число задач в RL-корпусе (SPEC §10: 20–50K).
+    pub n_tasks: usize,
+    /// Веса награды.
+    pub reward: RewardWeights,
+}
+
+impl Default for RlConfig {
+    fn default() -> Self {
+        Self {
+            group_size: 8,
+            kl_coef: 0.02,
+            clip_eps: 0.2,
+            lr: 1e-5,
+            max_new_tokens: 512,
+            n_tasks: 20_000,
+            reward: RewardWeights::default(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Полная конфигурация запуска
+// ---------------------------------------------------------------------------
+
+/// Всё, что нужно для воспроизводимого запуска.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunConfig {
+    /// Имя запуска (директория артефактов).
+    pub name: String,
+    /// Модель.
+    pub model: ModelConfig,
+    /// Обучение.
+    pub train: TrainConfig,
+    /// RL (этап 5; `None` — не запускаем).
+    pub rl: Option<RlConfig>,
+    /// Каталог артефактов.
+    pub out_dir: String,
+}
+
+impl RunConfig {
+    /// Проверка всех вложенных конфигураций.
+    pub fn validate(&self) -> Result<()> {
+        self.model.validate()?;
+        self.train.validate()?;
+        if let Some(rl) = &self.rl {
+            if rl.group_size < 2 {
+                return Err(CoreError::Config(
+                    "GRPO group_size must be >= 2 (relative advantage needs a group)".into(),
+                ));
+            }
+        }
+        if self.train.seq_len > self.model.max_seq_len {
+            return Err(CoreError::Config(format!(
+                "train.seq_len ({}) > model.max_seq_len ({})",
+                self.train.seq_len, self.model.max_seq_len
+            )));
+        }
+        Ok(())
+    }
+}

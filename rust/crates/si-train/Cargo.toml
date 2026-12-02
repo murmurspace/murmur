@@ -1,0 +1,26 @@
+[package]
+name = "si-train"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Обучение SPATIAL INTELLIGENCE: SFT-шаг с grad-accum, политика recompute, атомарные чекпоинты, GRPO с проверяемыми наградами"
+
+[dependencies]
+si-core = { workspace = true }
+si-model = { workspace = true }
+# `autodiff` — нужен для `Gradients`/`GradientsParams` и оптимизатора AdamW;
+# `std` уже включён в workspace-объявлении зависимости, повтор не вредит.
+burn = { workspace = true, features = ["std", "autodiff"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[features]
+default = []
+# Сохранять полную точность (fp32) в чекпоинтах; по умолчанию используется
+# `FullPrecisionSettings` всё равно, флаг оставлен для будущего half-режима.
+hf-settings = []

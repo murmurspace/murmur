@@ -1,0 +1,20 @@
+[package]
+name = "si-eval"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Оценка SPATIAL INTELLIGENCE: accuracy по категориям, perplexity, ECE-калибровка, эффективность, реестр пространственных бенчмарков"
+
+[dependencies]
+si-core = { workspace = true }
+# Нужен только для адаптера «модель → Predictor»; si-eval НЕ зависит от si-train
+# (требование контракта: оценка не должна тянуть тренер).
+si-model = { workspace = true }
+burn = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

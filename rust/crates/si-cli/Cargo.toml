@@ -1,0 +1,40 @@
+[package]
+name = "si-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "CLI SPATIAL INTELLIGENCE: train / eval / gen-data / verify-math / export"
+
+[[bin]]
+name = "si"
+path = "src/main.rs"
+
+[dependencies]
+si-core = { workspace = true }
+si-model = { workspace = true }
+si-eval = { workspace = true }
+si-train = { workspace = true }
+# `gen-data` не дублирует генератор сцен: он вызывает `si-data` (единственный
+# источник истины для геометрии, ground truth и QA).
+si-data = { workspace = true }
+burn = { workspace = true, features = ["std", "autodiff"] }
+tokenizers = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[features]
+# ndarray — единственный бэкенд, который собирается без GPU: удобно для CI и
+# для `verify-math` (там тензоры не нужны вовсе).
+default = ["ndarray"]
+ndarray = ["burn/ndarray"]
+wgpu = ["burn/wgpu"]
+cuda = ["burn/cuda"]

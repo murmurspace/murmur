@@ -1,0 +1,16 @@
+[package]
+name = "si-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Сертифицированное ядро GDN-2: конфигурация, f64-эталон математики, скалярные примитивы"
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = []
+# Включает дополнительные проверки размерностей на каждом шаге (медленно).
+strict-shapes = []

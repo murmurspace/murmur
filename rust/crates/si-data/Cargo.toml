@@ -1,0 +1,24 @@
+[package]
+name = "si-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Пайплайн данных SPATIAL INTELLIGENCE: манифест синтетики Blender, сэмплер сцен, program-GT для QA, процедурная математика, корпуса и политика датасетов"
+
+[dependencies]
+si-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+tokenizers = { workspace = true }
+
+[features]
+default = []
+# Позволяет собирать план на объём вне диапазона SPEC §7.2 (300–500K задач)
+# и сплиты вне 80/10/10 — нужно только для отладочных прогонов.
+loose-spec = []

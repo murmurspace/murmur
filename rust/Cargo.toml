@@ -1,0 +1,73 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/si-core",
+    "crates/si-model",
+    "crates/si-kernels",
+    "crates/si-data",
+    "crates/si-train",
+    "crates/si-eval",
+    "crates/si-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "Apache-2.0"
+authors = ["SPATIAL INTELLIGENCE"]
+repository = "https://github.com/…/murmur-science"   # заполняется при публикации
+description = "SPATIAL INTELLIGENCE — Rust-first research stack for a small multimodal spatial-reasoning LM"
+
+[workspace.dependencies]
+# --- внутренние крейты -------------------------------------------------------
+si-core = { path = "crates/si-core" }
+si-model = { path = "crates/si-model" }
+si-kernels = { path = "crates/si-kernels" }
+si-data = { path = "crates/si-data" }
+si-train = { path = "crates/si-train" }
+si-eval = { path = "crates/si-eval" }
+
+# --- ML ---------------------------------------------------------------------
+# Версии запинены по SPEC §13.1 / THEORY §1. CubeCL в alpha: НЕ поднимать
+# версию без прогона численной сверки (tests в si-core/si-model).
+burn = { version = "0.20", default-features = false, features = ["std"] }
+cubecl = { version = "0.20", default-features = false }
+candle-core = "0.9"
+safetensors = "0.5"
+tokenizers = "0.22"
+
+# --- данные / оркестрация ---------------------------------------------------
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+arrow = { version = "56", default-features = false }
+parquet = { version = "56", default-features = false }
+polars = { version = "0.50", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "signal"] }
+pyo3 = { version = "0.27", features = ["auto-initialize"] }
+
+# --- утилиты ----------------------------------------------------------------
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+memmap2 = "0.9"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# Обучение: математика ядер должна быть быстрой даже в debug-сборке.
+[profile.train]
+inherits = "release"
+debug = 1
+lto = "thin"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
