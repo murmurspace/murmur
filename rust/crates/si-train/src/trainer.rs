@@ -1075,6 +1075,28 @@ impl Trainer {
             &batch.input,
         )?;
         let model = self.model()?;
+        // Голова сегмента отдаёт логиты (плотный CE) либо скрытое состояние
+        // (chunked CE): второй вариант не материализует `[B·S, vocab]` даже на
+        // последнем сегменте, поэтому рекомпьют и chunked CE совместимы.
+        #[cfg(feature = "ce_chunked")]
+        let (loss, grads) = model.forward_backward_recompute_hidden(
+            batch.input.clone(),
+            batch.images.clone(),
+            n_iter,
+            &self.cfg.model,
+            policy,
+            |hidden, weight| {
+                crate::masked_cross_entropy_chunked(
+                    hidden,
+                    weight,
+                    targets,
+                    loss_mask,
+                    crate::CE_CHUNK_TOKENS,
+                )
+                .expect("chunked cross-entropy по проверенным формам батча")
+            },
+        );
+        #[cfg(not(feature = "ce_chunked"))]
         let (loss, grads) = model.forward_backward_recompute(
             batch.input.clone(),
             batch.images.clone(),
@@ -1809,6 +1831,72 @@ mod tests {
         };
         model.visit(&mut sum);
         sum.total
+    }
+
+    /// Эквивалентность лосса в сегментном пути с chunked CE.
+    ///
+    /// Проверяет сразу две вещи, которых не покрывал ни один тест:
+    /// (а) голова сегмента без проекции в словарь (`head_skip_projection`)
+    /// отдаёт ровно то скрытое состояние, по которому chunked CE считает лосс;
+    /// (б) лосс сегментного пути равен эталону `forward_logits` +
+    /// `masked_cross_entropy` на том же батче и той же модели.
+    ///
+    /// Модель одна (`trainer.model()`), поэтому инициализация не мешает —
+    /// в отличие от сравнения двух независимых `Trainer`.
+    #[cfg(feature = "ce_chunked")]
+    #[test]
+    fn recompute_hidden_head_loss_matches_dense_reference() {
+        let (mut cfg, device, mut batcher) = step_fixture();
+        cfg.model.rec.enabled = true;
+        cfg.model.rec.n_iter_train = 2;
+        cfg.model.rec.n_iter_eval = 2;
+        cfg.model.rec.randomize_iterations = false;
+        cfg.train.recompute = Recompute::EveryIteration;
+        cfg.train.warmup_steps = MIN_LOOP_WARMUP;
+        cfg.train.grad_accum = 1;
+        cfg.train.tokens_budget = cfg.train.tokens_per_step();
+
+        let trainer = Trainer::new(cfg, device).unwrap_or_else(|e| panic!("{e}"));
+        let batch = batcher
+            .next_batch()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("провайдер не выдал батч"));
+
+        let mut acc = GradientsParams::new();
+        let seg_loss = trainer
+            .micro_batch_step(&batch, Some(2), 1, &mut acc)
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        // Эталон: плотный путь на той же модели и том же батче.
+        let visual_prefix = trainer
+            .visual_prefix(&batch)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (targets, loss_mask) = align_targets(
+            batch.targets.clone(),
+            batch.loss_mask.clone(),
+            visual_prefix,
+            &batch.input,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let model_cfg = trainer.model_config().clone();
+        let model = trainer.model().unwrap_or_else(|e| panic!("{e}"));
+        let logits = model.forward_logits(
+            batch.input.clone(),
+            batch.images.clone(),
+            Some(2),
+            &model_cfg,
+        );
+        let dense = masked_cross_entropy(logits, targets, loss_mask)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let dense_loss = read_scalar(dense);
+
+        let tol = 1e-4 * dense_loss.abs().max(1.0);
+        assert!(
+            (seg_loss - dense_loss).abs() <= tol,
+            "лосс сегментного пути с chunked CE {} расходится с плотным {} (tol {tol})",
+            seg_loss,
+            dense_loss
+        );
     }
 
     /// В-1: watchdog нефинитных градиентов.

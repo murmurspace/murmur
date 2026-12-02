@@ -561,6 +561,11 @@ struct StageCtx {
     lambda: Option<Tensor<3>>,
     prev: Option<Tensor<3>>,
     prev2: Option<Tensor<3>>,
+    /// Голова без проекции в словарь: отдаёт скрытое состояние.
+    ///
+    /// Нужно chunked cross-entropy (`si-train::loss_ce`): проекция `[B,S,vocab]`
+    /// не материализуется, лосс считается чанками по токенам.
+    head_skip_projection: bool,
 }
 
 impl StageCtx {
@@ -885,9 +890,56 @@ impl SpatialIntel {
     where
         L: FnOnce(Tensor<3>) -> Tensor<1>,
     {
+        self.recompute_core(tokens, images, n_iter, cfg, policy, false, loss)
+    }
+
+    /// То же, но голова отдаёт **скрытое состояние** (без проекции в словарь),
+    /// а замыкание получает его вместе с матрицей эмбеддинга.
+    ///
+    /// Нужно для chunked cross-entropy: проекция `[B,S,vocab]` не материализуется
+    /// даже на последнем сегменте, поэтому путь рекомпьюта и chunked CE
+    /// совместимы (`CE.chunked_ce_eq`, `Recompute.surrogate_grad_eq`).
+    pub fn forward_backward_recompute_hidden<L>(
+        &self,
+        tokens: Tensor<2, Int>,
+        images: Option<Tensor<4>>,
+        n_iter: Option<usize>,
+        cfg: &ModelConfig,
+        policy: Recompute,
+        loss: L,
+    ) -> (f32, GradientsParams)
+    where
+        L: FnOnce(Tensor<3>, Tensor<2>) -> Tensor<1>,
+    {
+        let weight = self.embed.weight.val();
+        self.recompute_core(tokens, images, n_iter, cfg, policy, true, move |head_out| {
+            loss(head_out, weight)
+        })
+    }
+
+    /// Общее тело обоих публичных вариантов: `head_hidden` выбирает, что
+    /// возвращает голова (логиты или скрытое состояние).
+    #[allow(clippy::too_many_arguments)]
+    fn recompute_core<L>(
+        &self,
+        tokens: Tensor<2, Int>,
+        images: Option<Tensor<4>>,
+        n_iter: Option<usize>,
+        cfg: &ModelConfig,
+        policy: Recompute,
+        head_hidden: bool,
+        loss: L,
+    ) -> (f32, GradientsParams)
+    where
+        L: FnOnce(Tensor<3>) -> Tensor<1>,
+    {
         let Some(granularity) = Self::granularity(policy) else {
-            let logits = self.forward_logits(tokens, images, n_iter, cfg);
-            let loss = loss(logits);
+            let out = if head_hidden {
+                self.forward_hidden(tokens, images, n_iter, cfg).0
+            } else {
+                self.forward_logits(tokens, images, n_iter, cfg)
+            };
+            let loss = loss(out);
             let value = read_scalar(&loss);
             return (value, GradientsParams::from_grads(loss.backward(), self));
         };
@@ -910,10 +962,11 @@ impl SpatialIntel {
         let leaf = gradient_leaf(&head_input.value);
         let mask = self.model_mask(cache.seq);
         let mut ctx = StageCtx::base(cache.batch, Some(&mask));
+        ctx.head_skip_projection = head_hidden;
         ctx.put(InputRole::Hidden, leaf.clone());
-        let logits = self.run_stage(StageKind::Head, cfg, &mut ctx).into_hidden();
+        let head_out = self.run_stage(StageKind::Head, cfg, &mut ctx).into_hidden();
 
-        let loss = loss(logits);
+        let loss = loss(head_out);
         let value = read_scalar(&loss);
         let mut grads = loss.backward();
         let g_head = leaf.grad(&grads);
@@ -1102,6 +1155,10 @@ impl SpatialIntel {
             StageKind::Head => {
                 let x = need(&mut ctx.hidden, "hidden (head)");
                 let h = self.final_norm.forward(x, None);
+                if ctx.head_skip_projection {
+                    // Проекция в словарь остаётся вызывающему (chunked CE).
+                    return StageOut::hidden(h);
+                }
                 // Weight tying: та же матрица, что у эмбеддинга.
                 let w: Tensor<3> = self.embed.weight.val().transpose().unsqueeze_dim::<3>(0);
                 StageOut::hidden(h.matmul(w))
