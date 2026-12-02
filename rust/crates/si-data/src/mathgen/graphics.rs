@@ -95,14 +95,15 @@ pub(crate) fn solve_graphics(p: &GraphicsProblem) -> Result<Solved> {
                 .enumerate()
                 .map(|(i, v)| v.add(&Rational::int(p.translate[i] as i128)))
                 .collect::<Result<Vec<_>>>()?;
+            let rendered = format!("T·R·p = {}", fmt_vec_r(&out));
             Ok(Solved {
                 target: "T·R·p".into(),
-                answer: format!("T·R·p = {}", fmt_vec_r(&out)),
+                answer: rendered.clone(),
                 value: components(out),
                 steps: vec![
                     format!("R — поворот вокруг Z на {}°", p.angle_deg),
                     format!("T — перенос {}", fmt_i128_triple(p.translate)),
-                    format!("T·R·p = {}", fmt_vec_r(&out)),
+                    rendered,
                 ],
                 formulas: vec!["[p'; 1] = [R t; 0 1]·[p; 1] — однородные координаты".into()],
                 units: None,

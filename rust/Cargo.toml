@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.95"
 license = "Apache-2.0"
 authors = ["SPATIAL INTELLIGENCE"]
 repository = "https://github.com/…/murmur-science"   # заполняется при публикации
@@ -29,12 +29,14 @@ si-train = { path = "crates/si-train" }
 si-eval = { path = "crates/si-eval" }
 
 # --- ML ---------------------------------------------------------------------
-# Версии запинены по фактическому состоянию crates.io (проверено 02.12.2026).
-# Burn 0.21 — последняя версия с generics-по-бэкенду API (`Tensor<B, D>`);
-# в 0.22 бэкенд переехал в `Device`, и это несовместимая переделка всей модели
-# (миграция — отдельная задача, а не побочный эффект сборки).
-# CubeCL в alpha: НЕ поднимать версию без прогона численной сверки.
-burn = { version = "0.21", default-features = false, features = ["std"] }
+# Версии — актуальные стабильные на crates.io (проверено 03.12.2026).
+# Burn 0.22.1: бэкенд больше не generic-параметр тензора (`Tensor<D>`), выбор
+# бэкенда идёт в рантайме через `Device`; autodiff включается `device.autodiff()`.
+# `default-features = false` обязателен: в 0.22 `default` тянет `optim` -> `autodiff`.
+# Рецепты фич по крейтам и обоснование — rust/docs/burn-0.22-migration-plan.md (§4).
+burn = { version = "0.22.1", default-features = false, features = ["std"] }
+# Не пинить точнее "0.11": burn-cubecl требует ^0.11.1, наш workspace ^0.11 —
+# резолвер оставляет одну версию (0.11.4) вместо двух копий cubecl-core.
 cubecl = { version = "0.11", default-features = false }
 candle-core = "0.11"
 safetensors = "0.8"

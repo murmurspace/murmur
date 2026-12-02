@@ -303,8 +303,9 @@ impl CorpusMix {
         });
         let mut remainder = self.target_tokens.saturating_sub(assigned);
         let mut cursor = 0usize;
-        while remainder > 0 && !parts.is_empty() {
-            parts[cursor % parts.len()].1 += 1;
+        let slots = parts.len();
+        while remainder > 0 && slots > 0 {
+            parts[cursor % slots].1 += 1;
             cursor += 1;
             remainder -= 1;
         }

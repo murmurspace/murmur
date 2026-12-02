@@ -11,9 +11,10 @@ description = "Обучение SPATIAL INTELLIGENCE: SFT-шаг с grad-accum, 
 [dependencies]
 si-core = { workspace = true }
 si-model = { workspace = true }
-# `autodiff` — нужен для `Gradients`/`GradientsParams` и оптимизатора AdamW;
-# `std` уже включён в workspace-объявлении зависимости, повтор не вредит.
-burn = { workspace = true, features = ["std", "autodiff"] }
+# `optim` (= burn-optim + autodiff) даёт `ModuleOptimizer`, `AdamWConfig`,
+# `GradientsParams`; `autodiff` — `Device::autodiff()`, `backward()`, `Gradients`.
+# `train` (Learner/SupervisedTraining) намеренно не включается: цикл свой.
+burn = { workspace = true, features = ["std", "autodiff", "optim"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -21,6 +22,6 @@ tracing = { workspace = true }
 
 [features]
 default = []
-# Сохранять полную точность (fp32) в чекпоинтах; по умолчанию используется
-# `FullPrecisionSettings` всё равно, флаг оставлен для будущего half-режима.
+# Оставлено для совместимости CLI; чекпоинты 0.22 пишутся burnpack (burn-store),
+# `FullPrecisionSettings` из 0.21 больше не существует.
 hf-settings = []

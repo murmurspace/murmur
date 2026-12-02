@@ -392,8 +392,9 @@ impl MathGenConfig {
         });
         let mut remainder = self.total.saturating_sub(assigned);
         let mut index = 0usize;
-        while remainder > 0 && !quotas.is_empty() {
-            quotas[index % quotas.len()].1 += 1;
+        let slots = quotas.len();
+        while remainder > 0 && slots > 0 {
+            quotas[index % slots].1 += 1;
             index += 1;
             remainder -= 1;
         }

@@ -9,13 +9,13 @@ description = "SPATIAL INTELLIGENCE: Burn-реализация GDN-2 + Loop + DC
 [dependencies]
 si-core = { workspace = true }
 burn = { workspace = true }
-safetensors = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-# NdArray-бэкенд нужен только тестам (сверка путей на CPU, без GPU).
-burn = { workspace = true, features = ["ndarray"] }
+# Бэкенд нужен только тестам (сверка путей на CPU, без GPU).
+# `flex` — официальный CPU-путь Burn 0.22; `ndarray` в 0.22 объявлен deprecated.
+burn = { workspace = true, features = ["std", "flex"] }
 
 [features]
 default = []

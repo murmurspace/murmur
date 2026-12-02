@@ -1,5 +1,5 @@
 [toolchain]
-# Burn 0.22 требует rustc >= 1.95 (его MSRV выше, чем у старого пина 1.90).
+# Burn 0.22.1: MSRV 1.95 (edition 2024). Канал 1.100 удовлетворяет.
 channel = "1.100"
 components = ["rustfmt", "clippy"]
 profile = "minimal"

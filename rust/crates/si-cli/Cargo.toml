@@ -20,7 +20,8 @@ si-train = { workspace = true }
 # `gen-data` не дублирует генератор сцен: он вызывает `si-data` (единственный
 # источник истины для геометрии, ground truth и QA).
 si-data = { workspace = true }
-burn = { workspace = true, features = ["std", "autodiff"] }
+# `autodiff` — `Device::autodiff()` в train; `store` + `safetensors` — `si export`.
+burn = { workspace = true, features = ["std", "autodiff", "store", "safetensors"] }
 tokenizers = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
@@ -32,9 +33,10 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]
-# ndarray — единственный бэкенд, который собирается без GPU: удобно для CI и
-# для `verify-math` (там тензоры не нужны вовсе).
-default = ["ndarray"]
-ndarray = ["burn/ndarray"]
+# `flex` — CPU-бэкенд Burn 0.22 (чистый Rust, SIMD/rayon): CI и dev-машины без GPU.
+# `ndarray` в 0.22 deprecated, поэтому фичи `ndarray` больше нет.
+default = ["flex"]
+flex = ["burn/flex"]
+cpu = ["burn/cpu"]
 wgpu = ["burn/wgpu"]
 cuda = ["burn/cuda"]
