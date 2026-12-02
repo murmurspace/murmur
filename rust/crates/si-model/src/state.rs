@@ -121,6 +121,11 @@ impl KvCache {
 }
 
 /// Состояние слоя.
+///
+/// Варианты различаются по размеру (GDN-2-состояние крупнее KV-кэша). Это не
+/// проблема: `Tensor` — дешёвый handle, боксить его (`Box<Gdn2State>`) значило бы
+/// добавить аллокацию на каждом шаге декода ради выигрыша в размере enum.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum LayerState {
     /// GDN-2-слой.

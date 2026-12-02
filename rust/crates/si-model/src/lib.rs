@@ -43,5 +43,5 @@ pub mod state;
 pub mod vision;
 
 pub use error::ModelError;
-pub use model::{ModelBatch, SpatialIntel};
+pub use model::{ModelBatch, ParamSummary, SpatialIntel, estimate_params};
 pub use state::{Gdn2State, KvCache, ModelState};

@@ -120,7 +120,8 @@ impl Gdn2Layer {
 
     /// Подготовка q/k/v + гейтов + decay. `x : [B, S, D]`.
     pub fn prepare(&self, x: Tensor<3>, cfg: &Gdn2Config) -> Prepared {
-        let [b, s, d_model] = x.dims();
+        // d_model здесь не нужен: размерности q/k/v берутся из конфига голов.
+        let [b, s, _d] = x.dims();
         let h = cfg.n_heads;
         let (dk, dv) = (cfg.head_k_dim, cfg.head_v_dim);
         let device = x.device();

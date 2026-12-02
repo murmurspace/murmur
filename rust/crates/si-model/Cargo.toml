@@ -24,3 +24,6 @@ default = []
 fused-kernels = []
 # Отладочная сверка chunked-пути с f64-эталоном si-core на малых тензорах.
 debug-reference = []
+
+[lints]
+workspace = true

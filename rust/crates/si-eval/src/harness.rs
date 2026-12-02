@@ -18,8 +18,9 @@
 //! объектобезопасным: метод с generic-параметром модели нельзя положить в
 //! `Box<dyn Benchmark>`. Поэтому модель приходит через [`Predictor`] — узкий
 //! объектобезопасный интерфейс «элемент → ответ». Это же разделение позволяет
-//! прогонять один harness на разных бэкендах и подменять модель заглушкой в
-//! тестах метрик.
+//! подменять модель заглушкой в тестах метрик и прогонять один и тот же harness
+//! на любом устройстве: с Burn 0.22 бэкенд — runtime-свойство `Device`, а не
+//! generic-параметр, поэтому трейт остаётся объектобезопасным без оговорок.
 //!
 //! ## Токенизация
 //!
@@ -31,8 +32,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use burn::tensor::backend::Backend;
-use burn::tensor::{Int, Tensor, TensorData};
+use burn::tensor::{Device, Int, Tensor, TensorData};
 use serde::{Deserialize, Serialize};
 use si_core::config::ModelConfig;
 use si_model::SpatialIntel;
@@ -554,45 +554,127 @@ pub fn extract_number(answer: &str) -> Option<f64> {
     best
 }
 
+/// Числовой литерал с метаданными: точность записи и признак процента.
+#[derive(Debug, Clone, Copy)]
+struct NumberLiteral {
+    /// Значение.
+    value: f64,
+    /// Число знаков после запятой в записи (0 — целое).
+    decimals: usize,
+    /// За литералом стоит `%`.
+    percent: bool,
+}
+
+/// Найти **последний** числовой литерал в ответе вместе с его точностью.
+///
+/// Точность нужна для сверки округлённых эталонов: `3.14` — это утверждение
+/// «с точностью до сотых», поэтому `3.14159` ему соответствует, а `13` не
+/// соответствует `12` ни при какой точности.
+fn scan_last_number(answer: &str) -> Option<NumberLiteral> {
+    let normalized = answer.replace(',', ".");
+    let bytes = normalized.as_bytes();
+    let mut last: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let start_ok = bytes[i].is_ascii_digit()
+            || (bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit());
+        if !start_ok {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        if bytes[i] == b'-' {
+            i += 1;
+        }
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        last = Some((start, i));
+    }
+    let (start, end) = last?;
+    let literal = normalized.get(start..end)?;
+    let value = literal.parse::<f64>().ok()?;
+    let decimals = literal.split('.').nth(1).map_or(0, str::len);
+    let percent = normalized.get(end..).unwrap_or("").trim_start().starts_with('%');
+    Some(NumberLiteral {
+        value,
+        decimals,
+        percent,
+    })
+}
+
 /// Сверка числовых ответов с относительным допуском.
+///
+/// Две поправки поверх относительного допуска `1e-4`:
+/// * проценты приводятся к доле, если записаны только с одной стороны:
+///   `0.5` и `50%` — один и тот же ответ;
+/// * если эталон записан с дробной частью, он считается округлённым: допуск
+///   расширяется до половины последнего разряда (`3.14` принимает `3.14159`).
+///   Для целых эталонов это не применяется — `12` не равно `12.4`.
 pub fn answers_match_numeric(gold: &str, pred: &str) -> bool {
     const TOL: f64 = 1e-4;
-    match (extract_number(gold), extract_number(pred)) {
-        (Some(g), Some(p)) => {
+    match (scan_last_number(gold), scan_last_number(pred)) {
+        (Some(g_lit), Some(p_lit)) => {
+            let (g, p) = match (g_lit.percent, p_lit.percent) {
+                (false, true) => (g_lit.value, p_lit.value / 100.0),
+                (true, false) => (g_lit.value / 100.0, p_lit.value),
+                _ => (g_lit.value, p_lit.value),
+            };
             let scale = g.abs().max(p.abs()).max(1.0);
-            (g - p).abs() <= TOL * scale
+            let rounding = if g_lit.decimals > 0 {
+                0.5 * 10f64.powi(-(g_lit.decimals as i32))
+            } else {
+                0.0
+            };
+            (g - p).abs() <= (TOL * scale).max(rounding)
         }
         // Эталон не число (например, «нельзя») — сравниваем нормализованно.
         _ => normalized_eq(gold, pred),
     }
 }
 
-/// Сверка ответа с вариантами: ответ может быть номером или текстом варианта.
+/// Сверка ответа с вариантами: и эталон, и предсказание могут быть как номером
+/// варианта (1-based, как обычно печатают модели), так и его текстом.
 pub fn choice_matches(choices: &[String], gold: &str, pred: &str) -> bool {
     if normalized_eq(gold, pred) {
         return true;
     }
-    let normalized_pred = normalize_answer(pred);
-    // Ответ номером (1-based, как обычно печатают модели).
-    if let Some(n) = extract_number(pred) {
+
+    // Текст варианта по номеру 1..=N.
+    let choice_text = |raw: &str| -> Option<String> {
+        let n = extract_number(raw)?;
         let idx = n.round();
-        if idx >= 1.0 && idx <= choices.len() as f64 {
-            let by_index = choices
-                .get(idx as usize - 1)
-                .map(|c| normalize_answer(c) == normalize_answer(gold))
-                .unwrap_or(false);
-            if by_index || normalize_answer(gold) == normalize_answer(&idx.to_string()) {
+        if !(idx >= 1.0 && idx <= choices.len() as f64) {
+            return None;
+        }
+        choices.get(idx as usize - 1).cloned()
+    };
+    // Номер варианта по его тексту.
+    let choice_index = |raw: &str| -> Option<String> {
+        let norm = normalize_answer(raw);
+        choices
+            .iter()
+            .position(|c| normalize_answer(c) == norm)
+            .map(|i| normalize_answer(&(i + 1).to_string()))
+    };
+
+    let gold_norm = normalize_answer(gold);
+    let pred_norm = normalize_answer(pred);
+
+    // Номер ↔ текст в любую сторону, включая «оба номера» и «оба текста».
+    for (lhs, rhs) in [(&gold_norm, &pred_norm), (&pred_norm, &gold_norm)] {
+        if let Some(text) = choice_text(lhs) {
+            if normalize_answer(&text) == *rhs {
+                return true;
+            }
+        }
+        if let Some(index) = choice_index(lhs) {
+            if index == *rhs {
                 return true;
             }
         }
     }
-    // Ответ текстом одного из вариантов — сравниваем с эталоном через его индекс.
-    let gold_norm = normalize_answer(gold);
-    choices
-        .iter()
-        .position(|c| normalize_answer(c) == gold_norm)
-        .map(|i| normalize_answer(&(i + 1).to_string()) == normalized_pred)
-        .unwrap_or(false)
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -731,16 +813,19 @@ pub fn evaluate_all(
 /// Greedy выбран потому, что оценка должна быть воспроизводимой: сэмплирование
 /// с температурой даёт разные accuracy на одном чекпоинте. Сэмплирующая
 /// генерация для GRPO/человекочитаемых демо живёт в `si-train`/`si-cli`.
-pub struct SpatialPredictor<'a, B: Backend> {
-    model: &'a SpatialIntel<B>,
+///
+/// Бэкенд в 0.22 — не generic-параметр, а runtime-свойство [`Device`], поэтому
+/// структура хранит устройство и работает с моделью одного конкретного типа.
+pub struct SpatialPredictor<'a> {
+    model: &'a SpatialIntel,
     cfg: &'a ModelConfig,
     tokenizer: &'a dyn Tokenizer,
-    device: B::Device,
+    device: Device,
     /// Итераций цикла на инференсе (`None` — значение из конфигурации модели).
     n_iter: Option<usize>,
 }
 
-impl<'a, B: Backend> std::fmt::Debug for SpatialPredictor<'a, B> {
+impl std::fmt::Debug for SpatialPredictor<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpatialPredictor")
             .field("n_iter", &self.n_iter)
@@ -748,13 +833,13 @@ impl<'a, B: Backend> std::fmt::Debug for SpatialPredictor<'a, B> {
     }
 }
 
-impl<'a, B: Backend> SpatialPredictor<'a, B> {
+impl<'a> SpatialPredictor<'a> {
     /// Собрать предсказатель.
     pub fn new(
-        model: &'a SpatialIntel<B>,
+        model: &'a SpatialIntel,
         cfg: &'a ModelConfig,
         tokenizer: &'a dyn Tokenizer,
-        device: B::Device,
+        device: Device,
     ) -> Self {
         Self {
             model,
@@ -783,7 +868,7 @@ impl<'a, B: Backend> SpatialPredictor<'a, B> {
                 return Err(EvalError::Contract("пустой промпт при генерации".into()));
             }
             // Индексы словаря — `i32` (burn `Int` = i32).
-            let input = int_tensor_2d::<B>(
+            let input = int_tensor_2d(
                 seq.iter().map(|t| *t as i32).collect(),
                 1,
                 seq_len,
@@ -799,7 +884,7 @@ impl<'a, B: Backend> SpatialPredictor<'a, B> {
                 )));
             }
             let last = logits.slice([0..1, t - 1..t, 0..v]).reshape([v]);
-            let values = host_f32(last);
+            let values = host_f32(last)?;
             let token = argmax(&values);
             generated.push(token);
             seq.push(token);
@@ -811,7 +896,7 @@ impl<'a, B: Backend> SpatialPredictor<'a, B> {
     }
 }
 
-impl<B: Backend> Predictor for SpatialPredictor<'_, B> {
+impl Predictor for SpatialPredictor<'_> {
     fn predict(&mut self, item: &BenchItem, max_new_tokens: usize) -> Result<Prediction> {
         let started = std::time::Instant::now();
         let prompt = self.tokenizer.encode(&item.question);
@@ -840,18 +925,22 @@ fn argmax(values: &[f32]) -> u32 {
 }
 
 /// `[rows, cols]` целочисленный тензор.
-fn int_tensor_2d<B: Backend>(
-    values: Vec<i32>,
-    rows: usize,
-    cols: usize,
-    device: &B::Device,
-) -> Tensor<B, 2, Int> {
-    Tensor::<B, 2, Int>::from_data(TensorData::new(values, [rows, cols]), device)
+fn int_tensor_2d(values: Vec<i32>, rows: usize, cols: usize, device: &Device) -> Tensor<2, Int> {
+    Tensor::<2, Int>::from_data(TensorData::new(values, [rows, cols]), device)
 }
 
 /// Значения тензора на хосте (row-major).
-fn host_f32<B: Backend, const D: usize>(tensor: Tensor<B, D>) -> Vec<f32> {
-    tensor.into_data().to_vec::<f32>()
+///
+/// В 0.22 `TensorData::to_vec` объявлен deprecated и возвращает `Result`
+/// (`[CORE] §2.7`) — читаем через `try_to_vec::<f32>()`. Ошибка чтения
+/// (например, dtype тензора не `f32`) — это ошибка модели, а не «нет логитов»,
+/// поэтому она отдаётся как [`EvalError::Model`], а не превращается в пустой
+/// вектор: пустой вектор молча дал бы accuracy 0 вместо явного падения.
+fn host_f32<const D: usize>(tensor: Tensor<D>) -> Result<Vec<f32>> {
+    tensor
+        .into_data()
+        .try_to_vec::<f32>()
+        .map_err(|e| EvalError::Model(format!("не удалось прочитать значения тензора: {e}")))
 }
 
 #[cfg(test)]

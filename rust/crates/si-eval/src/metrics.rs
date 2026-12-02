@@ -341,7 +341,7 @@ pub struct FlopsBreakdown {
 
 /// Доля FLOPs/параметров, которую добавляет DCA.
 ///
-/// **[ГИПОТЕЗА]** THEORY §2: «overhead ~0.5% FLOPs, ~0.3–0.6% параметров» при
+/// \[ГИПОТЕЗА\] THEORY §2: «overhead ~0.5% FLOPs, ~0.3–0.6% параметров» при
 /// d = 512, L = 24, T = 2K, k = 2. Значение берётся как константа, потому что
 /// вывести его из `DcaConfig` без реализации GRN-v3 дало бы ложную точность.
 pub const DCA_OVERHEAD_SHARE: f64 = 0.005;
@@ -427,7 +427,7 @@ fn vision_flops_per_image(cfg: &ModelConfig) -> f64 {
 /// * `images` — сколько изображений в прогоне.
 ///
 /// Возвращается **forward**-оценка. Для шага обучения умножайте на ~3
-/// (forward + backward-по-активациям + backward-по-весам) — **[ГИПОТЕЗА]**,
+/// (forward + backward-по-активациям + backward-по-весам) — \[ГИПОТЕЗА\],
 /// стандартное приближение; в отчётах это надо указывать.
 pub fn estimate_flops(
     cfg: &ModelConfig,
@@ -508,54 +508,19 @@ pub struct ParamBreakdown {
 }
 
 /// Оценка параметров по конфигурации.
+///
+/// Единственный источник истины — `si_model::estimate_params`: считать бюджет
+/// вторым, независимым способом значит гарантированно разойтись с моделью при
+/// первом же изменении конфигурации (что и произошло при переходе на
+/// `research()` в 30–60M). Здесь только раскладываем сводку по полям отчёта.
 pub fn param_count(cfg: &ModelConfig) -> ParamBreakdown {
-    let d = cfg.d_model;
-    let embedding = (cfg.vocab_size * d) as u64;
-    let head = (d * cfg.vocab_size) as u64;
-
-    let mut blocks = 0u64;
-    for layer in 0..cfg.n_layers {
-        let mixer = if cfg.is_full_attention(layer) {
-            // Q + K + V + O + 2 нормировки
-            d * d + 2 * d * cfg.n_kv_heads * cfg.head_dim + d * d
-        } else {
-            let mut p = 4 * d * d;
-            if cfg.gdn.output_gate {
-                p += d * d;
-            }
-            p + 3 * cfg.gdn.conv_kernel * d
-        };
-        let mlp = match cfg.mlp.kind {
-            MlpKind::SwiGlu => 3 * d * cfg.mlp.hidden,
-            MlpKind::Gelu => 2 * d * cfg.mlp.hidden,
-        };
-        let norms = 2 * d;
-        blocks += (mixer + mlp + norms) as u64;
-    }
-    if cfg.dca.enabled {
-        blocks += (blocks as f64 * DCA_OVERHEAD_SHARE) as u64;
-    }
-
-    let vision = match &cfg.vision {
-        None => 0,
-        Some(v) => {
-            let h = v.enc_hidden;
-            // ViT-блок ≈ 12h² (4 проекции + MLP 8h²), на слой; + патч-эмбеддинг.
-            let per_layer = (12 * h * h + 4 * h) as u64;
-            let enc = per_layer * v.enc_layers as u64;
-            let patch_embed = (v.patch_size * v.patch_size * 3) as u64 * h as u64;
-            let projector = (v.shuffled_dim() * v.projector_hidden
-                + v.projector_hidden * d) as u64;
-            enc + patch_embed + projector
-        }
-    };
-
+    let s = si_model::estimate_params(cfg);
     ParamBreakdown {
-        embedding,
-        blocks,
-        head,
-        vision,
-        text_total: embedding + blocks + head,
+        embedding: s.embedding as u64,
+        blocks: s.blocks as u64,
+        head: s.head as u64,
+        vision: s.vision as u64,
+        text_total: (s.embedding + s.blocks + s.head) as u64,
     }
 }
 

@@ -19,6 +19,13 @@ authors = ["SPATIAL INTELLIGENCE"]
 repository = "https://github.com/…/murmur-science"   # заполняется при публикации
 description = "SPATIAL INTELLIGENCE — Rust-first research stack for a small multimodal spatial-reasoning LM"
 
+# Часть зависимостей заведена под ещё не подключённые модули (arrow/parquet/polars —
+# тайловые шарды корпуса, pyo3 — мост к Blender, candle-core/memmap2/bytemuck — обмен
+# весами). Пока crate-ы их не используют, cargo предупреждает; это осознанный задел.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+unused_workspace_package_fields = "allow"
+
 [workspace.dependencies]
 # --- внутренние крейты -------------------------------------------------------
 si-core = { path = "crates/si-core" }

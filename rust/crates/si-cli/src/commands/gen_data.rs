@@ -47,7 +47,7 @@ use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use si_core::rng::derive_seed;
 use si_data::blender::{
-    BlenderRunner, DEFAULT_CHUNK_SIZE, SCENE_JSON_NAME, SCRIPT_NAME, SceneConfig, SceneJob,
+    BlenderRunner, DEFAULT_CHUNK_SIZE, SCENE_JSON_NAME, SCRIPT_NAME, SceneConfig,
     SceneSampler, batch_plan, render_script,
 };
 use si_data::manifest::{SceneEntry, SceneManifest, Split};

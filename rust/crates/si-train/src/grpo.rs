@@ -25,9 +25,10 @@
 //! «делает вид», что проверил: он возвращает нулевую награду за ответ и
 //! фиксирует это в [`RewardBreakdown::format`].
 
-use burn::nn::optim::{AdamW, AdamWConfig, GradientsParams, Optimizer};
-use burn::tensor::{ElementConversion, Tensor};
-use burn::tensor::{backend::AutodiffBackend, backend::Backend};
+use burn::module::Module;
+use burn::optim::{AdamWConfig, GradientsParams, ModuleOptimizer};
+use burn::tensor::activation::log_softmax;
+use burn::tensor::{Device, Tensor};
 use si_core::config::{ModelConfig, RlConfig, RewardWeights};
 use si_core::rng::{SplitMix64, derive_seed};
 use si_model::SpatialIntel;
@@ -625,7 +626,7 @@ impl Sampler {
             .iter()
             .copied()
             .filter(|x| x.is_finite())
-            .fold(f64::NEG_INFINITY, f64::from);
+            .fold(f64::NEG_INFINITY, |acc, x| acc.max(f64::from(x)));
         if !max.is_finite() {
             return None;
         }
@@ -716,11 +717,11 @@ impl Sampler {
 /// принимает состояния, а «полный пересчёт на каждом токене» — корректная
 /// семантика, которую можно менять на инкрементальную без изменения
 /// результатов (THEORY §2: KV-cache sharing между итерациями цикла).
-pub fn generate<B: Backend>(
-    model: &SpatialIntel<B>,
+pub fn generate(
+    model: &SpatialIntel,
     prompt: &[u32],
     sampler: &mut Sampler,
-    device: &B::Device,
+    device: &Device,
     n_iter: Option<usize>,
     cfg: &ModelConfig,
 ) -> Result<Completion> {
@@ -735,7 +736,7 @@ pub fn generate<B: Backend>(
 
     for _ in 0..max_new {
         let seq_len = seq.len();
-        let input = crate::data_loader::int_tensor_2d::<B>(
+        let input = crate::data_loader::int_tensor_2d(
             seq.iter().map(|t| *t as i32).collect(),
             1,
             seq_len,
@@ -750,7 +751,7 @@ pub fn generate<B: Backend>(
         }
         // Логиты последней позиции → распределение следующего токена.
         let last = logits.slice([0..1, t - 1..t, 0..v]).reshape([v]);
-        let values = crate::data_loader::host_f32(last);
+        let values = crate::data_loader::host_f32(last)?;
         if values.len() != v {
             return Err(TrainError::Model(format!(
                 "получено {} логитов вместо {v}",
@@ -803,22 +804,26 @@ pub struct GrpoReport {
 }
 
 /// GRPO-цикл поверх пары «обучаемая политика + замороженная SFT-политика».
-pub struct GrpoTrainer<B: AutodiffBackend> {
+///
+/// Не-generic: в Burn 0.22 бэкенда в типах нет. Замороженный референс — это
+/// `Module::valid()` от политики ([TRAIN] §4.4), то есть те же веса без
+/// autodiff-обёрток; отдельного «inner-бэкенда» больше не существует.
+pub struct GrpoTrainer {
     cfg: RlConfig,
     /// Конфигурация модели: `forward_logits` принимает её явно (в `si-model`
     /// нет скрытого состояния), поэтому тренер хранит её рядом с весами.
     model_cfg: ModelConfig,
-    policy: Option<SpatialIntel<B>>,
-    /// SFT-референс (KL): замороженная копия политики на inner-бэкенде.
-    reference: SpatialIntel<B::InnerBackend>,
-    optimizer: AdamW<B, SpatialIntel<B>>,
+    policy: Option<SpatialIntel>,
+    /// SFT-референс (KL): замороженная копия политики без требования градиента.
+    reference: SpatialIntel,
+    optimizer: ModuleOptimizer,
     reward: Box<dyn VerifiableReward>,
-    device: B::Device,
+    device: Device,
     seed: u64,
     step: usize,
 }
 
-impl<B: AutodiffBackend> std::fmt::Debug for GrpoTrainer<B> {
+impl std::fmt::Debug for GrpoTrainer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GrpoTrainer")
             .field("group_size", &self.cfg.group_size)
@@ -830,17 +835,19 @@ impl<B: AutodiffBackend> std::fmt::Debug for GrpoTrainer<B> {
     }
 }
 
-impl<B: AutodiffBackend> GrpoTrainer<B> {
+impl GrpoTrainer {
     /// Создать GRPO-тренер: политика клонируется в замороженный референс.
     ///
-    /// Референс берётся через `valid()` — это тот же граф весов без autodiff,
-    /// поэтому KL считается к **исходной SFT-политике**, как требует SPEC §10.
+    /// Референс берётся через `valid()` — это те же веса без требования
+    /// градиента, поэтому KL считается к **исходной SFT-политике**, как требует
+    /// SPEC §10. `device` обязан быть устройством с autodiff: `backward()`
+    /// паникует на untracked-тензоре ([TRAIN] §4.2).
     pub fn new(
         cfg: RlConfig,
         model_cfg: ModelConfig,
-        policy: SpatialIntel<B>,
+        policy: SpatialIntel,
         reward: Box<dyn VerifiableReward>,
-        device: B::Device,
+        device: Device,
         seed: u64,
     ) -> Result<Self> {
         if cfg.group_size < 2 {
@@ -858,10 +865,13 @@ impl<B: AutodiffBackend> GrpoTrainer<B> {
         if !(cfg.kl_coef >= 0.0) {
             return Err(TrainError::Rl(format!("kl_coef = {}", cfg.kl_coef)));
         }
+        if !device.is_autodiff() {
+            return Err(TrainError::Rl(
+                "GRPO-тренеру нужно устройство с autodiff: передайте device.autodiff()".into(),
+            ));
+        }
         let reference = policy.valid();
-        let optimizer = AdamWConfig::new()
-            .with_weight_decay(0.0)
-            .init::<B, SpatialIntel<B>>();
+        let optimizer = AdamWConfig::new().with_weight_decay(0.0).init();
         Ok(Self {
             cfg,
             model_cfg,
@@ -881,12 +891,15 @@ impl<B: AutodiffBackend> GrpoTrainer<B> {
     }
 
     /// Номер шага.
-    pub fn step(&self) -> usize {
+    ///
+    /// Названо не `step`, потому что `step(&mut self, task)` — сам шаг обучения:
+    /// два одноимённых метода в одном `impl` не сосуществуют.
+    pub fn current_step(&self) -> usize {
         self.step
     }
 
     /// Обучаемая политика.
-    pub fn policy(&self) -> Result<&SpatialIntel<B>> {
+    pub fn policy(&self) -> Result<&SpatialIntel> {
         self.policy
             .as_ref()
             .ok_or_else(|| TrainError::Model("политика изъята из GRPO-тренера".into()))
@@ -912,7 +925,7 @@ impl<B: AutodiffBackend> GrpoTrainer<B> {
         let group = self.rollout(task)?;
         let (breakdowns, rewards, adv) = self.score_group(task, &group);
 
-        let mut total: Option<Tensor<B, 1>> = None;
+        let mut total: Option<Tensor<1>> = None;
         let mut n_tokens = 0usize;
         let mut kl_sum = 0.0f64;
         let mut kl_samples = 0usize;
@@ -941,9 +954,11 @@ impl<B: AutodiffBackend> GrpoTrainer<B> {
             .policy
             .take()
             .ok_or_else(|| TrainError::Model("политика изъята перед backward".into()))?;
+        // Один backward на суммарный лосс группы: `retain_graph` в 0.22 нет,
+        // поэтому все сэмплы складываются в один лосс до вызова ([TRAIN] §4.3).
         let grads = loss.backward();
         let params = GradientsParams::from_grads(grads, &policy);
-        let params = params.clip_by_norm(RL_GRAD_CLIP);
+        let params = crate::trainer::clip_gradients(&policy, params, RL_GRAD_CLIP);
         let updated = self.optimizer.step(self.cfg.lr, policy, params);
         self.policy = Some(updated);
         self.step += 1;
@@ -1033,7 +1048,7 @@ impl<B: AutodiffBackend> GrpoTrainer<B> {
         task: &RlTask,
         completion: &Completion,
         advantage: f64,
-    ) -> Result<(Tensor<B, 1>, f64)> {
+    ) -> Result<(Tensor<1>, f64)> {
         if completion.is_empty() {
             return Err(TrainError::Rl("пустая генерация в группе".into()));
         }
@@ -1044,7 +1059,7 @@ impl<B: AutodiffBackend> GrpoTrainer<B> {
         let seq = full.len();
 
         let policy = self.policy()?;
-        let input = crate::data_loader::int_tensor_2d::<B>(
+        let input = crate::data_loader::int_tensor_2d(
             full.iter().map(|t| *t as i32).collect(),
             1,
             seq,
@@ -1068,13 +1083,13 @@ impl<B: AutodiffBackend> GrpoTrainer<B> {
                 mask[j] = 1.0;
             }
         }
-        let target_tensor = crate::data_loader::int_tensor_2d::<B>(targets, 1, t, &self.device);
-        let mask_tensor =
-            crate::data_loader::float_tensor_2d::<B>(mask.clone(), 1, t, &self.device);
+        let target_tensor = crate::data_loader::int_tensor_2d(targets, 1, t, &self.device);
+        let mask_tensor = crate::data_loader::float_tensor_2d(mask.clone(), 1, t, &self.device);
 
-        let log_probs = logits.log_softmax(2);
+        let log_probs = log_softmax(logits, 2);
+        // `gather` хочет индекс формы `[1, t, 1]`: ровно по одному токену на позицию.
         let picked = log_probs
-            .gather(2, target_tensor.unsqueeze::<3>())
+            .gather(2, target_tensor.reshape([1, t, 1]))
             .squeeze::<2>(); // [1, t]
 
         // Старые логвероятности (политика сэмплирования) как константы.
@@ -1085,13 +1100,13 @@ impl<B: AutodiffBackend> GrpoTrainer<B> {
                 *slot = *lp as f32;
             }
         }
-        let old_tensor =
-            crate::data_loader::float_tensor_2d::<B>(old.clone(), 1, t, &self.device);
+        let old_tensor = crate::data_loader::float_tensor_2d(old.clone(), 1, t, &self.device);
 
-        // Референс (замороженная SFT-политика) на inner-бэкенде.
+        // Референс (замороженная SFT-политика) считается отдельным forward-ом
+        // через `detach()`-путь: у него нет графа, поэтому его вклад в лосс —
+        // константа, и второго backward-а по общим активациям не требуется.
         let ref_values = self.reference_logprobs(&full)?;
-        let ref_tensor =
-            crate::data_loader::float_tensor_2d::<B>(ref_values.clone(), 1, t, &self.device);
+        let ref_tensor = crate::data_loader::float_tensor_2d(ref_values.clone(), 1, t, &self.device);
 
         let clip = self.cfg.clip_eps as f32;
         let diff = picked.clone().sub(old_tensor);
@@ -1142,12 +1157,14 @@ impl<B: AutodiffBackend> GrpoTrainer<B> {
     /// Логвероятности целей под замороженной SFT-политикой (по позициям `0..t-1`).
     fn reference_logprobs(&self, full: &[u32]) -> Result<Vec<f32>> {
         let seq = full.len();
-        let input = crate::data_loader::int_tensor_2d::<B::InnerBackend>(
+        let input = crate::data_loader::int_tensor_2d(
             full.iter().map(|t| *t as i32).collect(),
             1,
             seq,
             &self.device,
         );
+        // `reference` получен через `valid()` (градиенты не требуются), поэтому
+        // forward не строит граф — значения уходят на хост как константы.
         let logits = self.reference.forward_logits(input, None, None, &self.model_cfg);
         let [_, t, v] = logits.dims();
         if t != seq || v == 0 {
@@ -1159,20 +1176,19 @@ impl<B: AutodiffBackend> GrpoTrainer<B> {
         for j in 0..t.saturating_sub(1) {
             targets[j] = full[j + 1] as i32;
         }
-        let target_tensor =
-            crate::data_loader::int_tensor_2d::<B::InnerBackend>(targets, 1, t, &self.device);
-        let log_probs = logits.log_softmax(2);
+        let target_tensor = crate::data_loader::int_tensor_2d(targets, 1, t, &self.device);
+        let log_probs = log_softmax(logits, 2);
         let picked = log_probs
-            .gather(2, target_tensor.unsqueeze::<3>())
+            .gather(2, target_tensor.reshape([1, t, 1]))
             .squeeze::<2>();
-        Ok(crate::data_loader::host_f32(picked))
+        crate::data_loader::host_f32(picked)
     }
 
 }
 
 /// Прочитать скаляр `[1]` на хост.
-fn scalar_f64<B: Backend>(tensor: Tensor<B, 1>) -> f64 {
-    let value: f32 = tensor.into_scalar().elem();
+fn scalar_f64(tensor: Tensor<1>) -> f64 {
+    let value: f32 = tensor.into_scalar::<f32>();
     f64::from(value)
 }
 

@@ -26,7 +26,7 @@
 //!   (разделение ответственности).
 
 use burn::module::Module;
-use burn::nn::{Embedding, EmbeddingConfig};
+use burn::nn::{Embedding, EmbeddingConfig, Initializer};
 use burn::prelude::*;
 
 use si_core::config::ModelConfig;
@@ -93,7 +93,16 @@ impl SpatialIntel {
             .map(|v| VisionAdapter::new(v, cfg.d_model, device));
 
         Self {
-            embed: EmbeddingConfig::new(cfg.vocab_size, cfg.d_model).init(device),
+            // std = 0.02 (GPT-2/NanoGPT): дефолтный `Normal(0, 1)` для таблицы
+            // словаря даёт логиты порядка 1e2 — при weight tying это же значение
+            // работает выходной матрицей, и CE взрывается в Inf/NaN уже на первом
+            // шаге. Маленькая дисперсия — стандарт для связанных эмбеддингов.
+            embed: EmbeddingConfig::new(cfg.vocab_size, cfg.d_model)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: 0.02,
+                })
+                .init(device),
             pre,
             core: LoopCore::new(cfg, device),
             post,

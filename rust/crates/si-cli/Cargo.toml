@@ -23,7 +23,8 @@ si-data = { workspace = true }
 # `autodiff` — `Device::autodiff()` в train; `store` + `safetensors` — `si export`.
 burn = { workspace = true, features = ["std", "autodiff", "store", "safetensors"] }
 tokenizers = { workspace = true }
-clap = { workspace = true }
+# `env` нужна для `#[arg(env = "SI_LOG")]` в `main.rs`.
+clap = { workspace = true, features = ["env"] }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -40,3 +41,6 @@ flex = ["burn/flex"]
 cpu = ["burn/cpu"]
 wgpu = ["burn/wgpu"]
 cuda = ["burn/cuda"]
+
+[lints]
+workspace = true

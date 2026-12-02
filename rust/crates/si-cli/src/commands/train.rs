@@ -134,21 +134,21 @@ pub fn run(args: TrainArgs) -> Result<()> {
         "корпус прочитан"
     );
 
-    let device = backend::device(args.device)?;
+    // Обучение требует autodiff-контекста на устройстве (в 0.22 это свойство
+    // рантайм-устройства, а не отдельный тип бэкенда).
+    let device = backend::train_device(args.device)?;
     let seed = cfg.train.seed;
 
-    let mut train_batcher =
-        Batcher::<backend::Train>::new(spec.clone(), train_docs.to_vec(), seed, device.clone())
-            .map_err(|e| anyhow!("тренер: {e}"))?;
+    let mut train_batcher = Batcher::new(spec.clone(), train_docs.to_vec(), seed, device.clone())
+        .map_err(|e| anyhow!("тренер: {e}"))?;
     let eval_spec = BatchSpec {
         batch: cfg.train.micro_batch,
         ..spec
     };
-    let mut eval_batcher =
-        Batcher::<backend::Inner>::new(eval_spec, eval_docs.to_vec(), seed, device.clone())
-            .map_err(|e| anyhow!("валидация: {e}"))?;
+    let mut eval_batcher = Batcher::new(eval_spec, eval_docs.to_vec(), seed, device.clone())
+        .map_err(|e| anyhow!("валидация: {e}"))?;
 
-    let mut trainer = Trainer::<backend::Train>::new(cfg.clone(), device.clone())
+    let mut trainer = Trainer::new(cfg.clone(), device.clone())
         .map_err(|e| anyhow!("не удалось создать тренер: {e}"))?;
     trainer.set_checkpoint_dir(checkpoint_dir(&cfg));
 

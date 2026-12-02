@@ -25,3 +25,12 @@ default = []
 # Оставлено для совместимости CLI; чекпоинты 0.22 пишутся burnpack (burn-store),
 # `FullPrecisionSettings` из 0.21 больше не существует.
 hf-settings = []
+
+[dev-dependencies]
+# Тестам нужен хотя бы один бэкенд: roundtrip чекпоинта пишет и читает реальные
+# веса, а `Device::flex()` — официальный CPU-путь 0.22 (решение D1 плана).
+# В самом крейте бэкенд не нужен: он работает с `Device`, пришедшим из `si-cli`.
+burn = { workspace = true, features = ["std", "autodiff", "optim", "flex"] }
+
+[lints]
+workspace = true

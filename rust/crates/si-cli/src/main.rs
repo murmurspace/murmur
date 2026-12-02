@@ -5,6 +5,7 @@
 //! | Команда | Что делает |
 //! |---|---|
 //! | `train` | SFT-обучение по `RunConfig` (JSON) с resume и чекпоинтами |
+//! | `bench` | замер реальной пропускной способности обучения (токенов/с, MFU) |
 //! | `eval` | прогон реестра бенчмарков SPEC §12 по чекпоинту, отчёт в JSON |
 //! | `gen-data` | манифест синтетических сцен Blender (SPEC §8) + запуск рендера |
 //! | `verify-math` | исполняемая проверка T2.MAIN: `chunked ≡ recurrent` (si-core) |
@@ -44,6 +45,8 @@ struct Cli {
 enum Command {
     /// Обучение SFT по конфигурации.
     Train(commands::train::TrainArgs),
+    /// Замер пропускной способности обучения (токенов/с, TFLOP/s, MFU).
+    Bench(commands::bench::BenchArgs),
     /// Оценка чекпоинта на бенчмарках.
     Eval(commands::eval::EvalArgs),
     /// Генерация манифеста синтетических сцен (и запуск Blender).
@@ -63,6 +66,7 @@ fn main() -> anyhow::Result<()> {
     tracing::debug!(backend = backend::BACKEND_NAME, "старт si");
     match cli.command {
         Command::Train(args) => commands::train::run(args),
+        Command::Bench(args) => commands::bench::run(args),
         Command::Eval(args) => commands::eval::run(args),
         Command::GenData(args) => commands::gen_data::run(args),
         Command::VerifyMath(args) => commands::verify_math::run(args),

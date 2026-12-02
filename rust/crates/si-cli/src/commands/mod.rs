@@ -3,6 +3,7 @@
 //! Общие части вынесены сюда: пресеты модели, чтение/запись `RunConfig`,
 //! атомарная запись JSON — чтобы команды не расходились в поведении.
 
+pub mod bench;
 pub mod eval;
 pub mod export;
 pub mod gen_data;

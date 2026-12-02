@@ -3,21 +3,22 @@
 //! Что делает:
 //!
 //! 1. находит последний завершённый чекпоинт в `--ckpt`;
-//! 2. загружает веса (`burn::record`) и метаданные;
-//! 3. пишет в `--out`: веса (`<name>.mpk`), `config.json` (модель+обучение),
+//! 2. загружает веса (burnpack-чекпоинт) и метаданные;
+//! 3. пишет в `--out`: веса (`<name>.safetensors`), `config.json` (модель+обучение),
 //!    `checkpoint.json` (шаг, токены, `cfg_hash`, формат);
 //! 4. сверяет `cfg_hash` конфигурации и чекпоинта и **предупреждает** при
 //!    расхождении (экспорт — не resume: экспортировать чужой чекпоинт бывает
 //!    нужно, но об этом должно быть сказано).
 //!
-//! Формат весов — `FullPrecisionSettings` (fp32), потому что экспорт нужен для
-//! инференса/конвертации, где потеря точности недопустима; bf16-вариант
-//! появится, когда будет решён вопрос совместимости с `safetensors` (SPEC §13.1).
+//! Формат весов — `.safetensors` в fp32 (`SafetensorsStore` в Burn 0.22 заменил
+//! рекордеры `burn::record`): экспорт нужен для интеропа с Python-инструментами и
+//! инференса, где потеря точности недопустима. bf16-вариант появится, когда
+//! понадобится `HalfPrecisionAdapter` (SPEC §13.1).
 
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
-use burn::record::{DefaultFileRecorder, FullPrecisionSettings, Recorder};
+use burn::store::{ModuleSnapshot, SafetensorsStore};
 use si_train::checkpoint::{CheckpointMeta, cfg_hash};
 use tracing::info;
 
@@ -97,9 +98,8 @@ pub fn run(args: ExportArgs) -> Result<()> {
     }
 
     let device = backend::device(args.device)?;
-    let manager = si_train::CheckpointManager::<backend::Inner>::new(&ckpt_dir).map_err(|e| {
-        anyhow!("открытие {}: {e}", ckpt_dir.display())
-    })?;
+    let manager = si_train::CheckpointManager::new(&ckpt_dir)
+        .map_err(|e| anyhow!("открытие {}: {e}", ckpt_dir.display()))?;
     let latest = manager
         .latest()
         .map_err(|e| anyhow!("{e}"))?
@@ -119,12 +119,13 @@ pub fn run(args: ExportArgs) -> Result<()> {
     std::fs::create_dir_all(&args.out)
         .with_context(|| format!("не создаётся {}", args.out.display()))?;
 
-    let model_file = format!("{}.mpk", args.name);
+    let model_file = format!("{}.safetensors", args.name);
     let model_path = args.out.join(&model_file);
-    let recorder = DefaultFileRecorder::<FullPrecisionSettings>::new();
-    recorder
-        .record(model, model_path.clone())
-        .map_err(|e| anyhow!("запись весов: {e:?}"))?;
+    // Burn 0.22: рекордеров больше нет — пишем через snapshot-API burn-store.
+    let mut store = SafetensorsStore::from_file(model_path.clone());
+    model
+        .save_into(&mut store)
+        .map_err(|e| anyhow!("запись весов: {e}"))?;
 
     let expected = cfg_hash(&cfg).map_err(|e| anyhow!("{e}"))?;
     let mut notes = Vec::new();
@@ -139,7 +140,7 @@ pub fn run(args: ExportArgs) -> Result<()> {
             "cfg_hash расходится: экспорт возможен, resume — нет"
         );
     }
-    if meta.optimizer_state_path.is_empty() {
+    if !meta.has_optimizer_state() {
         notes.push("состояние оптимизатора отсутствует в чекпоинте".to_string());
     }
 
@@ -149,7 +150,7 @@ pub fn run(args: ExportArgs) -> Result<()> {
         checkpoint_cfg_hash: meta.cfg_hash.clone(),
         config_cfg_hash: expected,
         model_file: model_file.clone(),
-        precision: "fp32 (FullPrecisionSettings)".to_string(),
+        precision: "fp32 (safetensors)".to_string(),
         backend: backend::BACKEND_NAME.to_string(),
         notes,
     };

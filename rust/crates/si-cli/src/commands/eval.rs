@@ -205,10 +205,10 @@ fn load_model(
     cfg: &si_core::config::RunConfig,
     ckpt: Option<&Path>,
     device: &backend::Device,
-) -> Result<SpatialIntel<backend::Inner>> {
+) -> Result<SpatialIntel> {
     match ckpt {
         Some(dir) => {
-            let manager = CheckpointManager::<backend::Inner>::new(dir).map_err(|e| {
+            let manager = CheckpointManager::new(dir).map_err(|e| {
                 anyhow!("каталог чекпоинтов {}: {e}", dir.display())
             })?;
             let latest = manager

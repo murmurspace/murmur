@@ -15,8 +15,8 @@
 //! `burn-autodiff-0.22.1/src/backend.rs:29-31`), поэтому одно значение `Device`
 //! годится и для обучения, и для валидации.
 
-use anyhow::{bail, Result};
-use burn::tensor::Device;
+use anyhow::Result;
+pub use burn::tensor::Device;
 
 /// Имя выбранного бэкенда для логов и отчётов.
 pub const BACKEND_NAME: &str = if cfg!(feature = "cuda") {
@@ -74,7 +74,7 @@ pub fn device(kind: DeviceKind) -> Result<Device> {
         // `flex` — чистый Rust CPU-бэкенд, официальная замена `ndarray`
         // (`burn-tensor-0.22.1/src/device.rs:362-366`).
         DeviceKind::Cpu => Ok(Device::flex()),
-        DeviceKind::Gpu => bail!(
+        DeviceKind::Gpu => anyhow::bail!(
             "бэкенд flex не имеет GPU-устройства: соберите с --features cpu | wgpu | cuda"
         ),
     }
@@ -89,7 +89,7 @@ pub fn device(kind: DeviceKind) -> Result<Device> {
     match kind {
         // CPU через CubeCL-рантайм (`burn-tensor-0.22.1/src/device.rs:334-337`).
         DeviceKind::Cpu => Ok(Device::cpu()),
-        DeviceKind::Gpu => bail!(
+        DeviceKind::Gpu => anyhow::bail!(
             "бэкенд cpu не имеет GPU-устройства: соберите с --features wgpu | cuda"
         ),
     }

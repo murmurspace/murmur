@@ -1,14 +1,14 @@
-//! Чекпоинты: атомарная запись, resume с проверкой `cfg_hash`.
+//! Чекпоинты: атомарная запись, полное состояние AdamW, resume с проверкой `cfg_hash`.
 //!
 //! Требование SPEC §13.1 («checkpoint/resume — обязательно») и SPEC §14.9
-//! («воспроизводимый чекпоинт/resume-пайплайн») выполняется здесь тремя
+//! («воспроизводимый чекпоинт/resume-пайплайн») выполняется здесь четырьмя
 //! инвариантами:
 //!
-//! 1. **Атомарность.** Модель пишется в `.tmp`-файл и переименовывается
+//! 1. **Атомарность.** Каждый файл пишется в `<path>.tmp` и переименовывается
 //!    (`rename` в пределах одной ФС атомарен). Обрыв процесса не оставляет
 //!    полузаписанный чекпоинт, который потом «успешно» загрузится мусором.
-//!    Метаданные (`*.meta.json`) пишутся так же и **после** модели: наличие
-//!    меты — признак завершённой записи.
+//!    Метаданные (`*.meta.json`) пишутся **последними**: наличие меты —
+//!    признак завершённой записи.
 //! 2. **Идентичность конфигурации.** `cfg_hash` — детерминированный хэш
 //!    канонической JSON-сериализации [`RunConfig`]. Resume на другой
 //!    архитектуре/данных/seq_len запрещён: числа абляций (SPEC §11) перестают
@@ -17,77 +17,122 @@
 //!    (counter-based): состояние — это пара `(seed, step)`, поэтому в мету
 //!    достаточно записать `rng_state = derive_seed(seed, канал, step)`, а не
 //!    внутреннее состояние потока.
+//! 4. **Полное состояние оптимизатора.** В Burn 0.22 `ModuleOptimizer`
+//!    сериализуем ([TRAIN] §3.3, §5.5): моменты AdamW `m`/`v` пишутся в
+//!    `.opt.bpk` и восстанавливаются на resume. Это решение D5 плана
+//!    миграции — адամ-моменты больше не «перезапускаются с нуля».
 //!
-//! ## Требование к `si-model`
+//! ## Формат файлов (версия [`CHECKPOINT_FORMAT_VERSION`] = 2)
 //!
-//! Веса сохраняются через `burn::record::Recorder`, поэтому от модели
-//! требуется `SpatialIntel<B>: burn::record::Record`. В коде это записано явными
-//! `where`-условиями (а не скрыто в трейте), чтобы требование было видно на
-//! границе: если `Record` не выводится вместе с `Module`, достаточно добавить
-//! его в `#[derive(..)]` у `SpatialIntel` — менять здесь ничего не придётся.
+//! | Файл | Что внутри | Как пишется |
+//! |---|---|---|
+//! | `<name>.model.bpk` | веса модели, burnpack | `ModuleRecord::into_bytes` + [`write_atomic`] |
+//! | `<name>.opt.bpk` | полное состояние `ModuleOptimizer` (в т.ч. моменты AdamW) | `ModuleOptimizer::into_bytes` + [`write_atomic`] |
+//! | `<name>.meta.json` | `cfg_hash`, шаг, `rng_state`, `ModelConfig`, дескриптор оптимизатора | [`write_atomic`], **последней** |
 //!
-//! ## Ограничение, которое приходится признать
+//! **Несовместимость.** В версии 1 (Burn 0.21) веса писались MessagePack-ом
+//! (`.model.mpk`) через файловый рекордер, а состояние оптимизатора было только
+//! «оглавлением гиперпараметров» (`hyperparams_only`): моментов AdamW в файле
+//! не было. В Burn 0.22 рекордеров не существует ([TRAIN] §5.1) и `.mpk`
+//! не читается, поэтому чекпоинты v1
+//! несовместимы: [`CheckpointManager::read_meta`] отвергает чужую версию
+//! формата с явной ошибкой, а не пытается их «как-то» прочитать. Продовых
+//! чекпоинтов на момент миграции нет (план §9.10), так что миграция старых
+//! каталогов не реализуется.
 //!
-//! AdamW из Burn 0.20 (@ `burn::nn::optim`) не реализует `Record`: его моменты
-//! `m`/`v` не сериализуются. Поэтому [`OptimizerState`] — это **описание
-//! гиперпараметров и номера шага**, а не полное состояние оптимизатора:
-//! после resume AdamW стартует с нулевыми моментами. Это честно фиксируется в
-//! мете (`optimizer_moments: "rebooted"`) и в логе, чтобы это не выглядело как
-//! бесшовный resume. Для коротких прогонов (SPEC §13.3: 2–3 дня) расхождение
-//! ограничено первыми ~1–2k шагами после resume; для строгого сравнения
-//! абляций используется один непрерывный прогон.
+//! ## Почему мета несёт `ModelConfig`
+//!
+//! В 0.22 загрузка идёт через [`Module::try_load_record`], то есть **в уже
+//! существующий модуль**: `ModuleRecord` не умеет конструировать модель из
+//! ничего. Поэтому мета содержит `model_config` (JSON), и
+//! [`CheckpointManager::load`] строит скелет `SpatialIntel::init(&cfg, device)`
+//! и накладывает на него запись. Побочный плюс: чекпоинт самодокументирован —
+//! `si export`/`si eval` не обязаны иметь рядом конфиг запуска.
+//!
+//! Важно для resume: `ModuleRecord` восстанавливает **те же** `ParamId`
+//! ([TRAIN] §10.6), поэтому состояние оптимизатора, ключёванное по `ParamId`,
+//! после пары `load` (веса) + `load_optimizer` (моменты) остаётся валидным.
+//! Копирование тензоров в свежесозданную модель вместо загрузки дало бы новые
+//! `ParamId` и потерю моментов — так делать нельзя.
 
-use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use burn::record::{DefaultFileRecorder, FullPrecisionSettings, Record, Recorder};
-use burn::tensor::backend::Backend;
+use burn::module::Module;
+use burn::optim::ModuleOptimizer;
+use burn::store::{ModuleRecord, RecordError};
+use burn::tensor::{Bytes, Device};
 use serde::{Deserialize, Serialize};
-use si_core::config::RunConfig;
+use si_core::config::{ModelConfig, RunConfig};
 use si_model::SpatialIntel;
 use tracing::warn;
 
 use crate::error::{Result, TrainError};
 
-/// Версия формата чекпоинта (меняется при несовместимом изменении меты).
-pub const CHECKPOINT_FORMAT_VERSION: u32 = 1;
+/// Версия формата чекпоинта (меняется при несовместимом изменении файлов/меты).
+///
+/// * `1` — Burn 0.21: веса в MessagePack (`.model.mpk`), состояние
+///   оптимизатора — только гиперпараметры (`hyperparams_only`).
+/// * `2` — Burn 0.22: веса и состояние AdamW в burnpack (`.bpk`), полное
+///   состояние оптимизатора (`contents = "full"`).
+pub const CHECKPOINT_FORMAT_VERSION: u32 = 2;
 
 /// Суффикс файла метаданных. Наличие файла = запись завершена.
 pub const META_SUFFIX: &str = ".meta.json";
 
-/// Суффикс файла состояния оптимизатора.
-pub const OPT_SUFFIX: &str = ".opt.json";
+/// Суффикс файла состояния оптимизатора (burnpack: моменты AdamW).
+pub const OPT_SUFFIX: &str = ".opt.bpk";
 
-/// Суффикс файла весов модели (расширение рекордера `.mpk`).
-pub const MODEL_SUFFIX: &str = ".model.mpk";
+/// Суффикс файла весов модели (burnpack).
+pub const MODEL_SUFFIX: &str = ".model.bpk";
 
-/// Полный чекпоинт: веса + позиция в обучении + идентичность конфигурации.
+/// Полный чекпоинт: веса + состояние оптимизатора + позиция в обучении.
 ///
-/// Модель хранится **по значению**: запись чекпоинта — это передача владения
-/// рекордеру (так устроен `burn::record::Recorder`). Тренер после записи
-/// возвращает модель из файла (см. `Trainer::save_checkpoint`), что заодно
-/// проверяет, что чекпоинт читается.
+/// Модель хранится **по значению**: `Module::into_record` потребляет модуль
+/// (так устроен Burn 0.22). Тренер после записи возвращает модель из файла
+/// (см. `Trainer::save_checkpoint`) — это заодно проверяет, что чекпоинт
+/// читается.
 ///
-/// `Debug` не выводится: `SpatialIntel<B>` не обязан его реализовывать, а
-/// печатать веса бессмысленно. Диагностика идёт через [`CheckpointMeta`].
-pub struct Checkpoint<B: Backend> {
+/// Оптимизатор — по ссылке: `ModuleOptimizer::into_bytes(&self)` не потребляет
+/// состояние, поэтому тренеру не нужно ни клонировать его, ни изымать.
+///
+/// `Debug` не выводится: `SpatialIntel` его не реализует, а печатать веса
+/// бессмысленно. Диагностика идёт через [`CheckpointMeta`].
+pub struct Checkpoint<'a> {
     /// Номер оптимизационного шага (0-based, «сколько уже сделано»).
     pub step: usize,
     /// Сколько токенов модель видела (для сравнения matched-data, SPEC §11).
     pub tokens_seen: u64,
     /// Веса модели.
-    pub model: SpatialIntel<B>,
-    /// Путь к файлу состояния оптимизатора (пустая строка — не сохранялось).
-    pub optimizer_state_path: String,
+    pub model: SpatialIntel,
+    /// Полное состояние AdamW; `None` — чекпоинт только с весами.
+    pub optimizer: Option<&'a ModuleOptimizer>,
+    /// Дескриптор гиперпараметров оптимизатора (попадает в мету).
+    pub optimizer_state: Option<OptimizerState>,
     /// Счётное состояние ГПСЧ (`derive_seed(seed, канал, step)`).
     pub rng_state: u64,
     /// Хэш [`RunConfig`] на момент записи.
     pub cfg_hash: String,
+    /// Конфигурация модели: по ней строится скелет при загрузке.
+    pub model_config: ModelConfig,
+}
+
+impl std::fmt::Debug for Checkpoint<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Checkpoint")
+            .field("step", &self.step)
+            .field("tokens_seen", &self.tokens_seen)
+            .field("cfg_hash", &self.cfg_hash)
+            .field("optimizer", &self.optimizer.is_some())
+            .field("rng_state", &self.rng_state)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Метаданные чекпоинта — то, что можно прочитать без загрузки весов.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Eq` не выводится: дескриптор оптимизатора содержит `f64`-гиперпараметры.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckpointMeta {
     /// Версия формата (см. [`CHECKPOINT_FORMAT_VERSION`]).
     pub version: u32,
@@ -101,11 +146,15 @@ pub struct CheckpointMeta {
     pub cfg_hash: String,
     /// Имя файла весов внутри каталога чекпоинтов.
     pub model_file: String,
-    /// Путь к состоянию оптимизатора (относительно каталога или абсолютный).
-    pub optimizer_state_path: String,
+    /// Имя файла состояния оптимизатора (пустая строка — не сохранялось).
+    pub optimizer_file: String,
+    /// Гиперпараметры AdamW на момент записи.
+    pub optimizer: Option<OptimizerState>,
+    /// `ModelConfig` в JSON: по нему строится скелет модели при загрузке.
+    pub model_config: String,
     /// Unix-время записи (секунды).
     pub created_unix_s: u64,
-    /// Свободные заметки (например, «adam moments rebooted»).
+    /// Свободные заметки (например, «optimizer state not saved»).
     pub notes: Vec<String>,
 }
 
@@ -114,11 +163,31 @@ impl CheckpointMeta {
     pub fn name_for_step(step: usize) -> String {
         format!("step-{step:08}")
     }
+
+    /// Конфигурация модели, восстановленная из меты.
+    pub fn model_config(&self) -> Result<ModelConfig> {
+        if self.model_config.is_empty() {
+            return Err(TrainError::Checkpoint(
+                "в мете нет model_config: чекпоинт не самодостаточен".into(),
+            ));
+        }
+        serde_json::from_str(&self.model_config).map_err(|e| {
+            TrainError::Checkpoint(format!("model_config в мете не читается: {e}"))
+        })
+    }
+
+    /// Сохранено ли полное состояние оптимизатора (моменты AdamW).
+    pub fn has_optimizer_state(&self) -> bool {
+        !self.optimizer_file.is_empty()
+    }
 }
 
-/// Состояние оптимизатора: оглавление гиперпараметров и номер шага.
+/// Состояние оптимизатора: гиперпараметры и номер шага.
 ///
-/// Моменты AdamW не сохраняются (см. модульную документацию).
+/// Моменты AdamW (`m`/`v`) лежат в файле `.opt.bpk` рядом с метой; здесь —
+/// только оглавление, по которому можно понять, с какими гиперпараметрами
+/// снят чекпоинт. Поле [`OptimizerState::contents`] честно фиксирует, что
+/// сохранено: в формате v2 — `"full"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OptimizerState {
     /// Идентификатор оптимизатора (`adamw`).
@@ -135,13 +204,13 @@ pub struct OptimizerState {
     pub eps: f64,
     /// AdamW weight decay.
     pub weight_decay: f64,
-    /// Что именно сохранено (`hyperparams_only`).
+    /// Что именно сохранено (`full` — гиперпараметры + моменты в `.opt.bpk`).
     pub contents: String,
 }
 
 impl OptimizerState {
-    /// Состояние «только гиперпараметры» для текущего шага.
-    pub fn hyperparams_only(cfg: &si_core::config::TrainConfig, step: usize, lr: f64) -> Self {
+    /// Полное состояние для текущего шага (`contents = "full"`).
+    pub fn full(cfg: &si_core::config::TrainConfig, step: usize, lr: f64) -> Self {
         Self {
             kind: "adamw".to_string(),
             step,
@@ -150,7 +219,7 @@ impl OptimizerState {
             beta2: cfg.beta2,
             eps: cfg.eps,
             weight_decay: cfg.weight_decay,
-            contents: "hyperparams_only".to_string(),
+            contents: "full".to_string(),
         }
     }
 }
@@ -197,34 +266,30 @@ fn tmp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Прочитать burnpack-файл в `Bytes` (общий код весов и состояния AdamW).
+fn read_burnpack(path: &Path, what: &str) -> Result<Bytes> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        TrainError::Checkpoint(format!("{what}: не читается {}: {e}", path.display()))
+    })?;
+    Ok(Bytes::from_bytes_vec(bytes))
+}
+
 /// Менеджер каталога чекпоинтов.
 ///
-/// Один экземпляр = один каталог + один рекордер. Создаётся тренером при
-/// необходимости; дешёв, поэтому можно создавать перед каждой записью.
-pub struct CheckpointManager<B: Backend> {
+/// Один экземпляр = один каталог. Не-generic: в 0.22 бэкенд не является
+/// параметром типа, а рекордера больше нет. Дешёв — можно создавать перед
+/// каждой записью.
+#[derive(Debug)]
+pub struct CheckpointManager {
     dir: PathBuf,
-    recorder: DefaultFileRecorder<FullPrecisionSettings>,
-    marker: PhantomData<fn() -> B>,
 }
 
-impl<B: Backend> std::fmt::Debug for CheckpointManager<B> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CheckpointManager")
-            .field("dir", &self.dir)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<B: Backend> CheckpointManager<B> {
+impl CheckpointManager {
     /// Открыть (создать при необходимости) каталог чекпоинтов.
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
-        Ok(Self {
-            dir,
-            recorder: DefaultFileRecorder::<FullPrecisionSettings>::new(),
-            marker: PhantomData,
-        })
+        Ok(Self { dir })
     }
 
     /// Каталог чекпоинтов.
@@ -237,41 +302,64 @@ impl<B: Backend> CheckpointManager<B> {
         self.dir.join(format!("{name}{META_SUFFIX}"))
     }
 
-    /// Записать чекпоинт (веса + мета) атомарно.
+    /// Путь к файлу весов чекпоинта `name`.
+    pub fn model_path(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}{MODEL_SUFFIX}"))
+    }
+
+    /// Путь к файлу состояния оптимизатора чекпоинта `name`.
+    pub fn optimizer_path(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}{OPT_SUFFIX}"))
+    }
+
+    /// Записать чекпоинт (веса + состояние AdamW + мета) атомарно.
     ///
-    /// Возвращает метаданные записанного чекпоинта.
-    pub fn save(&self, ckpt: Checkpoint<B>) -> Result<CheckpointMeta>
-    where
-        SpatialIntel<B>: Record,
-    {
+    /// Порядок важен: сначала веса, затем состояние оптимизатора, последней —
+    /// мета. Наличие меты означает, что пара файлов уже на диске.
+    pub fn save(&self, ckpt: Checkpoint<'_>) -> Result<CheckpointMeta> {
         let Checkpoint {
             step,
             tokens_seen,
             model,
-            optimizer_state_path,
+            optimizer,
+            optimizer_state,
             rng_state,
             cfg_hash,
+            model_config,
         } = ckpt;
 
         let name = CheckpointMeta::name_for_step(step);
         let model_file = format!("{name}{MODEL_SUFFIX}");
-        let model_path = self.dir.join(&model_file);
-        let model_tmp = tmp_path(&model_path);
 
-        // 1) веса во временный файл
-        self.recorder
-            .record(model, model_tmp.clone())
-            .map_err(|e| TrainError::Checkpoint(format!("запись весов: {e:?}")))?;
-        std::fs::rename(&model_tmp, &model_path)?;
+        // 1) веса: запись → burnpack-байты → атомарная замена файла.
+        let model_bytes = model
+            .into_record()
+            .into_bytes()
+            .map_err(|e| TrainError::Checkpoint(format!("сериализация весов: {e}")))?;
+        write_atomic(&self.dir.join(&model_file), &model_bytes)?;
 
+        // 2) состояние оптимизатора: моменты AdamW в отдельном burnpack-файле.
         let mut notes = Vec::new();
-        if optimizer_state_path.is_empty() {
-            notes.push("optimizer_state: not saved (adam moments rebooted on resume)".to_string());
-            warn!(
-                step,
-                "чекпоинт без состояния оптимизатора: моменты AdamW будут сброшены"
-            );
-        }
+        let optimizer_file = match optimizer {
+            Some(opt) => {
+                let bytes = opt
+                    .into_bytes()
+                    .map_err(|e| TrainError::Checkpoint(format!("сериализация оптимизатора: {e}")))?;
+                let file = format!("{name}{OPT_SUFFIX}");
+                write_atomic(&self.dir.join(&file), &bytes)?;
+                file
+            }
+            None => {
+                notes.push(
+                    "optimizer_state: not saved (adam moments rebooted on resume)".to_string(),
+                );
+                warn!(
+                    step,
+                    "чекпоинт без состояния оптимизатора: моменты AdamW будут сброшены"
+                );
+                String::new()
+            }
+        };
 
         let meta = CheckpointMeta {
             version: CHECKPOINT_FORMAT_VERSION,
@@ -280,34 +368,27 @@ impl<B: Backend> CheckpointManager<B> {
             rng_state,
             cfg_hash,
             model_file,
-            optimizer_state_path,
+            optimizer_file,
+            optimizer: optimizer_state,
+            model_config: serde_json::to_string(&model_config)?,
             created_unix_s: unix_now(),
             notes,
         };
-        // 2) мета — последней: её наличие означает завершённую запись
+        // 3) мета — последней: её наличие означает завершённую запись.
         write_atomic(&self.meta_path(&name), &serde_json::to_vec_pretty(&meta)?)?;
         Ok(meta)
-    }
-
-    /// Записать состояние оптимизатора (гиперпараметры + шаг) и вернуть путь.
-    pub fn save_optimizer_state(&self, state: &OptimizerState) -> Result<String> {
-        let name = CheckpointMeta::name_for_step(state.step);
-        let file = format!("{name}{OPT_SUFFIX}");
-        let path = self.dir.join(&file);
-        write_atomic(&path, &serde_json::to_vec_pretty(state)?)?;
-        Ok(file)
     }
 
     /// Прочитать метаданные по имени чекпоинта.
     pub fn read_meta(&self, name: &str) -> Result<CheckpointMeta> {
         let path = self.meta_path(name);
-        let bytes = std::fs::read(&path).map_err(|e| {
-            TrainError::Checkpoint(format!("нет меты {}: {e}", path.display()))
-        })?;
+        let bytes = std::fs::read(&path)
+            .map_err(|e| TrainError::Checkpoint(format!("нет меты {}: {e}", path.display())))?;
         let meta: CheckpointMeta = serde_json::from_slice(&bytes)?;
         if meta.version != CHECKPOINT_FORMAT_VERSION {
             return Err(TrainError::Checkpoint(format!(
-                "версия формата {} не поддерживается (ожидается {})",
+                "версия формата {} не поддерживается (ожидается {}): чекпоинты v1 \
+                 (Burn 0.21, MessagePack `.mpk`, без моментов AdamW) миграцией не читаются",
                 meta.version, CHECKPOINT_FORMAT_VERSION
             )));
         }
@@ -343,32 +424,67 @@ impl<B: Backend> CheckpointManager<B> {
     /// Загрузить чекпоинт по имени.
     ///
     /// `expect_cfg_hash = Some(h)` требует точного совпадения хэша; `None` —
-    /// загрузка без проверки (используется в `si-cli export`, где конфиг берётся
-    /// из чекпоинта, а не наоборот).
+    /// загрузка без проверки (используется в `si-cli export/eval`, где конфиг
+    /// берётся из чекпоинта, а не наоборот).
+    ///
+    /// Скелет модели строится по `model_config` из меты и заполняется записью:
+    /// `ModuleRecord` восстанавливает `ParamId` из файла, поэтому состояние
+    /// оптимизатора остаётся валидным (см. модульную документацию).
     pub fn load(
         &self,
         name: &str,
-        device: &B::Device,
+        device: &Device,
         expect_cfg_hash: Option<&str>,
-    ) -> Result<(SpatialIntel<B>, CheckpointMeta)>
-    where
-        SpatialIntel<B>: Record,
-    {
+    ) -> Result<(SpatialIntel, CheckpointMeta)> {
         let meta = self.read_meta(name)?;
-        if let Some(expected) = expect_cfg_hash {
-            if expected != meta.cfg_hash {
-                return Err(TrainError::CfgHashMismatch {
-                    expected: meta.cfg_hash.clone(),
-                    got: expected.to_string(),
-                });
-            }
+        if let Some(expected) = expect_cfg_hash
+            && expected != meta.cfg_hash
+        {
+            return Err(TrainError::CfgHashMismatch {
+                expected: meta.cfg_hash.clone(),
+                got: expected.to_string(),
+            });
         }
+        let model_cfg = meta.model_config()?;
         let path = self.dir.join(&meta.model_file);
-        let model: SpatialIntel<B> = self
-            .recorder
-            .load(path, device)
-            .map_err(|e| TrainError::Checkpoint(format!("чтение весов: {e:?}")))?;
+        let record = ModuleRecord::from_bytes(read_burnpack(&path, "веса")?)
+            .map_err(|e| TrainError::Checkpoint(format!("чтение весов {}: {e}", path.display())))?;
+        let model = SpatialIntel::init(&model_cfg, device)
+            .try_load_record(record)
+            .map_err(|e| {
+                TrainError::Checkpoint(format!("веса не применяются к модели {}: {e}", path.display()))
+            })?;
         Ok((model, meta))
+    }
+
+    /// Восстановить состояние оптимизатора из чекпоинта `name`.
+    ///
+    /// `optimizer` — текущий оптимизатор тренера: `ModuleOptimizer::from_bytes`
+    /// потребляет его и возвращает с восстановленным состоянием. Если
+    /// состояние не сохранялось, возвращается исходный оптимизатор и пишется
+    /// предупреждение (моменты AdamW начнутся с нуля — это видно в мете).
+    pub fn load_optimizer(
+        &self,
+        name: &str,
+        optimizer: ModuleOptimizer,
+    ) -> Result<ModuleOptimizer> {
+        let meta = self.read_meta(name)?;
+        if !meta.has_optimizer_state() {
+            warn!(
+                step = meta.step,
+                "в чекпоинте нет состояния оптимизатора: моменты AdamW перезапущены с нуля"
+            );
+            return Ok(optimizer);
+        }
+        let path = self.dir.join(&meta.optimizer_file);
+        optimizer
+            .from_bytes(read_burnpack(&path, "состояние оптимизатора")?)
+            .map_err(|e| {
+                TrainError::Checkpoint(format!(
+                    "состояние оптимизатора не читается {}: {e}",
+                    path.display()
+                ))
+            })
     }
 }
 
@@ -380,10 +496,17 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Привести `RecordError` к [`TrainError`] (для мест, где удобен `?`).
+impl From<RecordError> for TrainError {
+    fn from(e: RecordError) -> Self {
+        TrainError::Checkpoint(format!("burnpack: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use si_core::config::{LrSchedule, ModelConfig, TrainConfig};
+    use si_core::config::{LrSchedule, TrainConfig};
 
     fn run_cfg(name: &str) -> RunConfig {
         RunConfig {
@@ -393,6 +516,37 @@ mod tests {
             rl: None,
             out_dir: format!("/tmp/{name}"),
         }
+    }
+
+    /// Уменьшенная модель для roundtrip-теста: реальная запись весов
+    /// (burnpack) на десятки мегабайт в unit-тесте не нужна.
+    fn tiny_model_cfg() -> ModelConfig {
+        let mut cfg = ModelConfig::prototype();
+        cfg.vocab_size = 64;
+        cfg.d_model = 32;
+        cfg.max_seq_len = 64;
+        cfg.n_layers = 2;
+        cfg.full_attention_interval = 2;
+        cfg.n_heads = 2;
+        cfg.n_kv_heads = 1;
+        cfg.head_dim = 16;
+        cfg.mlp.hidden = 64;
+        cfg.dca.enabled = false;
+        cfg.dca.k_first = 0;
+        cfg.dca.k_last = 0;
+        cfg.rec.core_start = 1;
+        cfg.rec.core_end = 2;
+        cfg.vision = None;
+        cfg.gdn.n_heads = 2;
+        cfg.gdn.head_k_dim = 16;
+        cfg.gdn.head_v_dim = 16;
+        cfg
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("si-train-ckpt-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
     }
 
     #[test]
@@ -416,8 +570,7 @@ mod tests {
 
     #[test]
     fn atomic_write_creates_target_only() {
-        let dir = std::env::temp_dir().join("si-train-test-atomic");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = temp_dir("atomic");
         std::fs::create_dir_all(&dir).unwrap_or_default();
         let path = dir.join("x.json");
         write_atomic(&path, b"{\"a\":1}").unwrap_or_default();
@@ -430,5 +583,173 @@ mod tests {
     fn fnv1a_known_vector() {
         assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    /// Roundtrip: записали чекпоинт (веса + мета) → прочитали обратно.
+    ///
+    /// Проверяется не только «файл есть», но и что веса совпали: сравнение
+    /// делается по норме разности тензоров, без перечисления путей.
+    #[test]
+    fn save_load_roundtrip_preserves_weights() {
+        let dir = temp_dir("roundtrip");
+        std::fs::create_dir_all(&dir).unwrap_or_default();
+        let manager = CheckpointManager::new(&dir).unwrap_or_else(|e| panic!("{e}"));
+
+        let model_cfg = tiny_model_cfg();
+        let device = Device::flex();
+        let model = SpatialIntel::init(&model_cfg, &device);
+        let before: Vec<f32> = collect_params(&model, &device);
+
+        let train = TrainConfig::default();
+        let ckpt = Checkpoint {
+            step: 3,
+            tokens_seen: 4_096,
+            model,
+            optimizer: None,
+            optimizer_state: Some(OptimizerState::full(&train, 3, 1e-3)),
+            rng_state: 0xDEAD_BEEF,
+            cfg_hash: "00000000000000aa".to_string(),
+            model_config: model_cfg.clone(),
+        };
+        let meta = manager.save(ckpt).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(meta.version, CHECKPOINT_FORMAT_VERSION);
+        assert_eq!(meta.model_file, "step-00000003.model.bpk");
+        assert!(manager.model_path("step-00000003").exists());
+        assert!(!meta.has_optimizer_state(), "оптимизатор не передавался");
+
+        let name = CheckpointMeta::name_for_step(3);
+        let (loaded, meta2) = manager
+            .load(&name, &device, Some("00000000000000aa"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(meta, meta2);
+        assert_eq!(
+            meta2.model_config().unwrap_or_else(|e| panic!("{e}")),
+            model_cfg
+        );
+        let after = collect_params(&loaded, &device);
+        assert_eq!(before.len(), after.len(), "число параметров изменилось");
+        for (a, b) in before.iter().zip(after.iter()) {
+            assert!((a - b).abs() <= 1e-6, "вес изменился: {a} != {b}");
+        }
+
+        // Чужой cfg_hash отвергается, а не «загружается молча».
+        let err = manager
+            .load(&name, &device, Some("00000000000000bb"))
+            .err()
+            .map(|e| e.code());
+        assert_eq!(err.as_deref(), Some("cfg_hash_mismatch"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Roundtrip **полного** состояния AdamW (решение D5b) — проверка resume-а.
+    ///
+    /// Смысл: после «сохранил → загрузил» следующий шаг оптимизатора обязан
+    /// дать те же веса, что и непрерывный прогон. Если бы моменты `m`/`v` не
+    /// попадали в файл (формат v1), второй шаг пошёл бы из нулевых моментов и
+    /// веса разошлись бы. Сравниваются именно веса после второго шага, а не
+    /// байты файла: порядок тензоров в burnpack-записи не гарантирован
+    /// (состояние хранится в `HashMap` по `ParamId`).
+    #[test]
+    fn optimizer_state_roundtrip_keeps_adam_moments() {
+        use burn::optim::{AdamWConfig, ModuleOptimizer};
+
+        let dir = temp_dir("optim");
+        std::fs::create_dir_all(&dir).unwrap_or_default();
+        let manager = CheckpointManager::new(&dir).unwrap_or_else(|e| panic!("{e}"));
+
+        let model_cfg = tiny_model_cfg();
+        let device = Device::flex().autodiff();
+        let mut optimizer = AdamWConfig::new().init();
+
+        // Шаг 1: у AdamW появляются моменты.
+        let model = SpatialIntel::init(&model_cfg, &device);
+        let model = train_once(model, &mut optimizer, &model_cfg, &device);
+
+        let train = TrainConfig::default();
+        let ckpt = Checkpoint {
+            step: 1,
+            tokens_seen: 4,
+            model,
+            optimizer: Some(&optimizer),
+            optimizer_state: Some(OptimizerState::full(&train, 1, 1e-3)),
+            rng_state: 7,
+            cfg_hash: "00000000000000cc".to_string(),
+            model_config: model_cfg.clone(),
+        };
+        let meta = manager.save(ckpt).unwrap_or_else(|e| panic!("{e}"));
+        assert!(meta.has_optimizer_state(), "моменты AdamW должны быть в файле");
+        assert_eq!(meta.optimizer_file, "step-00000001.opt.bpk");
+        assert_eq!(
+            meta.optimizer.as_ref().map(|o| o.contents.as_str()),
+            Some("full")
+        );
+
+        let name = CheckpointMeta::name_for_step(1);
+        let (loaded_model, _) = manager
+            .load(&name, &device, Some("00000000000000cc"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let loaded_optimizer: ModuleOptimizer = manager
+            .load_optimizer(&name, AdamWConfig::new().init())
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        // Непрерывный прогон (шаг 2) против прогона из чекпоинта.
+        let mut optim_a = optimizer;
+        let mut optim_b = loaded_optimizer;
+        let a = train_once(loaded_model.clone(), &mut optim_a, &model_cfg, &device);
+        let b = train_once(loaded_model, &mut optim_b, &model_cfg, &device);
+        let wa = collect_params(&a, &device);
+        let wb = collect_params(&b, &device);
+        assert_eq!(wa.len(), wb.len());
+        for (x, y) in wa.iter().zip(wb.iter()) {
+            assert!(
+                (x - y).abs() <= 1e-6,
+                "шаг из чекпоинта разошёлся с непрерывным: {x} != {y}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Один шаг SGD-AdamW по фиксированному входу (детерминированно).
+    fn train_once(
+        model: SpatialIntel,
+        optimizer: &mut burn::optim::ModuleOptimizer,
+        cfg: &ModelConfig,
+        device: &Device,
+    ) -> SpatialIntel {
+        use burn::optim::GradientsParams;
+
+        let input = crate::data_loader::int_tensor_2d(vec![1, 2, 3, 4], 1, 4, device);
+        let logits = model.forward_logits(input, None, None, cfg);
+        let loss = logits.sum();
+        let grads = loss.backward();
+        let params = GradientsParams::from_grads(grads, &model);
+        optimizer.step(1e-3, model, params)
+    }
+
+    /// Прочитать все float-параметры модели на хост (порядок обхода стабилен).
+    fn collect_params(model: &SpatialIntel, device: &Device) -> Vec<f32> {
+        struct Collector {
+            out: Vec<f32>,
+            device: Device,
+        }
+        impl burn::module::ModuleVisitor for Collector {
+            fn visit_float<const D: usize>(
+                &mut self,
+                param: &burn::module::Param<burn::tensor::Tensor<D>>,
+            ) {
+                let values = param.val().to_device(&self.device).into_data();
+                self.out.extend(
+                    values
+                        .try_to_vec_as::<f32>()
+                        .unwrap_or_else(|e| panic!("чтение параметра: {e}")),
+                );
+            }
+        }
+        let mut collector = Collector {
+            out: Vec::new(),
+            device: device.clone(),
+        };
+        model.visit(&mut collector);
+        collector.out
     }
 }

@@ -12,10 +12,14 @@
 //!    «классического» accumulation только в памяти: граф держит все
 //!    микро-батчи сразу, поэтому для 8 GB (SPEC §13.2) включается
 //!    `Recompute::LoopOnly`. Обратное (пошаговый backward + слияние
-//!    `GradientsParams`) требовало бы API слияния градиентов, которого в
-//!    Burn 0.20 для `GradientsParams` нет; поэтому выбрана форма, не
-//!    меняющая оптимизацию.
-//! 4. **Clip по норме** — `grad_clip` из конфигурации (SPEC §13.1).
+//!    `GradientsParams`) в 0.22 возможно (`GradientsAccumulator`, [TRAIN] §3.8),
+//!    но дороже по памяти графа; выбрана форма, не меняющая оптимизацию.
+//! 4. **Clip по норме** — `grad_clip` из конфигурации (SPEC §13.1). Реализован
+//!    своим проходом по `GradientsParams` (см. [`clip_gradients`]): в Burn 0.22
+//!    `GradientsParams::clip_by_norm` больше нет, а встроенный
+//!    `GradientClipping::Norm` оптимизатора режет **каждый тензор** отдельно —
+//!    это другая математика (глобальная норма ≠ набор тензорных норм), поэтому
+//!    выбран собственный глобальный клип.
 //! 5. **Логирование/валидация/чекпоинты** — по `log_every` / `eval_every` /
 //!    `ckpt_every`.
 //!
@@ -37,10 +41,10 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use burn::module::AutodiffModule;
-use burn::nn::optim::{AdamW, AdamWConfig, GradientsParams, Optimizer};
-use burn::record::Record;
-use burn::tensor::{ElementConversion, Int, Tensor, backend::AutodiffBackend, backend::Backend};
+use burn::module::{Module, ModuleVisitor, Param};
+use burn::optim::{AdamWConfig, GradientsParams, ModuleOptimizer};
+use burn::tensor::activation::log_softmax;
+use burn::tensor::{Device, Int, Tensor};
 use si_core::config::{ModelConfig, Recompute, RunConfig};
 use si_core::rng::{SplitMix64, derive_seed};
 use si_model::SpatialIntel;
@@ -174,28 +178,33 @@ pub fn validate_run(cfg: &RunConfig) -> Result<()> {
 
 /// Тренер SFT.
 ///
-/// Модель хранится в `Option`, потому что `Optimizer::step` и `Recorder::record`
-/// потребляют модуль по значению (так устроен Burn); изъятие модели
-/// зафиксировано отдельной ошибкой [`TrainError::Model`], чтобы паника была
-/// невозможна.
-pub struct Trainer<B: AutodiffBackend> {
+/// Не-generic: в Burn 0.22 бэкенда в типах нет, autodiff включается на
+/// устройстве ([`Device::autodiff`]), и тренер держит это устройство полем
+/// (решение D4 плана миграции). Поэтому модель, тензоры и шаги оптимизатора —
+/// без параметров типа.
+///
+/// Модель хранится в `Option`, потому что `ModuleOptimizer::step` и
+/// `Module::into_record` потребляют модуль по значению (так устроен Burn);
+/// изъятие модели зафиксировано отдельной ошибкой [`TrainError::Model`], чтобы
+/// паника была невозможна.
+pub struct Trainer {
     cfg: RunConfig,
     cfg_hash: String,
     total_steps: usize,
     step: usize,
     tokens_seen: u64,
-    model: Option<SpatialIntel<B>>,
-    optimizer: AdamW<B, SpatialIntel<B>>,
+    model: Option<SpatialIntel>,
+    optimizer: ModuleOptimizer,
     recompute: RecomputePlan,
     /// Счётное состояние ГПСЧ: `derive_seed(seed, КАНАЛ_ИТЕРАЦИЙ, step)`.
     rng_state: u64,
-    device: B::Device,
+    device: Device,
     ckpt_dir: Option<PathBuf>,
     best_eval_ppl: Option<f64>,
     history: Vec<StepStats>,
 }
 
-impl<B: AutodiffBackend> std::fmt::Debug for Trainer<B> {
+impl std::fmt::Debug for Trainer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Trainer")
             .field("run", &self.cfg.name)
@@ -209,25 +218,43 @@ impl<B: AutodiffBackend> std::fmt::Debug for Trainer<B> {
     }
 }
 
-impl<B: AutodiffBackend> Trainer<B> {
+impl Trainer {
     /// Создать тренер: проверить конфигурацию, инициализировать модель и AdamW.
     ///
     /// Все проверки вынесены в [`validate_run`], чтобы их можно было
     /// протестировать без GPU и без создания тензоров.
-    pub fn new(cfg: RunConfig, device: B::Device) -> Result<Self> {
+    ///
+    /// `device` обязан быть устройством с включённым autodiff
+    /// ([`Device::autodiff`], [TRAIN] §4.2): иначе `backward()` паникует на
+    /// untracked-тензоре. Проверка стоит здесь, на единственной границе
+    /// создания тренера, и превращает панику в понятную ошибку.
+    pub fn new(cfg: RunConfig, device: Device) -> Result<Self> {
         validate_run(&cfg)?;
+        if !device.is_autodiff() {
+            return Err(TrainError::Config(
+                "тренеру нужно устройство с autodiff: передайте device.autodiff() \
+                 (иначе backward() упадёт на untracked-тензоре)"
+                    .into(),
+            ));
+        }
+        debug_assert!(
+            device.is_autodiff(),
+            "Trainer::new требует device.autodiff() (Burn 0.22, [TRAIN] §4.2)"
+        );
 
         let rec = &cfg.model.rec;
         let total_steps = cfg.train.steps_from_budget();
         let recompute = RecomputePlan::with_policy(&cfg.model, cfg.train.recompute)?;
         let hash = cfg_hash(&cfg)?;
 
+        // Гиперпараметры в `TrainConfig` — f64 (они же в мете и в отчётах),
+        // а `AdamWConfig` 0.22 принимает f32: сужаем на границе, как и раньше.
         let optimizer = AdamWConfig::new()
-            .with_beta_1(cfg.train.beta1)
-            .with_beta_2(cfg.train.beta2)
-            .with_epsilon(cfg.train.eps)
-            .with_weight_decay(cfg.train.weight_decay)
-            .init::<B, SpatialIntel<B>>();
+            .with_beta_1(cfg.train.beta1 as f32)
+            .with_beta_2(cfg.train.beta2 as f32)
+            .with_epsilon(cfg.train.eps as f32)
+            .with_weight_decay(cfg.train.weight_decay as f32)
+            .init();
 
         let model = SpatialIntel::init(&cfg.model, &device);
         let ckpt_dir = Some(PathBuf::from(&cfg.out_dir).join("ckpt"));
@@ -323,7 +350,7 @@ impl<B: AutodiffBackend> Trainer<B> {
     }
 
     /// Модель (для экспорта/оценки).
-    pub fn model(&self) -> Result<&SpatialIntel<B>> {
+    pub fn model(&self) -> Result<&SpatialIntel> {
         self.model
             .as_ref()
             .ok_or_else(|| TrainError::Model("модель изъята из тренера".into()))
@@ -355,7 +382,7 @@ impl<B: AutodiffBackend> Trainer<B> {
     }
 
     /// Один оптимизационный шаг (с accumulation внутри).
-    pub fn train_step(&mut self, provider: &mut dyn BatchProvider<B>) -> Result<StepStats> {
+    pub fn train_step(&mut self, provider: &mut dyn BatchProvider) -> Result<StepStats> {
         if self.step >= self.total_steps {
             return Err(TrainError::Config(format!(
                 "бюджет исчерпан: шаг {} из {}",
@@ -366,7 +393,7 @@ impl<B: AutodiffBackend> Trainer<B> {
         let n_iter = self.n_iter_for_step();
         let accum = self.cfg.train.grad_accum.max(1);
 
-        let mut accumulated: Option<Tensor<B, 1>> = None;
+        let mut accumulated: Option<Tensor<1>> = None;
         let mut tokens: u64 = 0;
         let mut epoch: u64 = 0;
 
@@ -400,13 +427,15 @@ impl<B: AutodiffBackend> Trainer<B> {
             });
         }
 
+        // Один backward на суммарный лосс микро-батчей: в 0.22 `retain_graph`
+        // нет, граф потребляется одним вызовом ([TRAIN] §4.3).
         let grads = loss.backward();
         let model = self
             .model
             .take()
             .ok_or_else(|| TrainError::Model("модель изъята перед backward".into()))?;
         let params = GradientsParams::from_grads(grads, &model);
-        let params = clip_gradients(params, self.cfg.train.grad_clip as f32);
+        let params = clip_gradients(&model, params, self.cfg.train.grad_clip as f32);
         let lr = self.lr_at(self.step);
         let updated = self.optimizer.step(lr, model, params);
         self.model = Some(updated);
@@ -437,16 +466,14 @@ impl<B: AutodiffBackend> Trainer<B> {
     /// `eval` — валидационный источник (обычно отдельный корпус); при `None`
     /// валидация не выполняется, и `eval_every` игнорируется.
     ///
-    /// Требует `SpatialIntel<B>: Record`: чекпоинты пишутся через
-    /// `burn::record::Recorder`.
+    /// Оба провайдера строятся на том же устройстве, что и тренер: в 0.22
+    /// устройство — рантайм-значение, а не тип, поэтому «eval на inner-бэкенде»
+    /// выражается не типом, а `model.valid()` внутри [`Trainer::evaluate`].
     pub fn run(
         &mut self,
-        train: &mut dyn BatchProvider<B>,
-        mut eval: Option<&mut dyn BatchProvider<B::InnerBackend>>,
-    ) -> Result<TrainSummary>
-    where
-        SpatialIntel<B>: Record,
-    {
+        train: &mut dyn BatchProvider,
+        mut eval: Option<&mut dyn BatchProvider>,
+    ) -> Result<TrainSummary> {
         let wall_start = Instant::now();
         let mut last_loss = f64::NAN;
 
@@ -512,9 +539,13 @@ impl<B: AutodiffBackend> Trainer<B> {
     }
 
     /// Валидация на отдельном корпусе (без графа, fp32-арифметика бэкенда).
+    ///
+    /// `Module::valid()` в 0.22 заменяет трейт автодиффа модуля ([TRAIN] §4.4):
+    /// возвращается та же модель с выключенным требованием градиентов, поэтому
+    /// forward не строит граф и `backward` не нужен.
     pub fn evaluate(
         &self,
-        provider: &mut dyn BatchProvider<B::InnerBackend>,
+        provider: &mut dyn BatchProvider,
         max_batches: usize,
     ) -> Result<EvalStats> {
         if max_batches == 0 {
@@ -580,7 +611,7 @@ impl<B: AutodiffBackend> Trainer<B> {
     /// `si-model::forward_logits` добавляет визуальные токены **в начало**
     /// последовательности: выход имеет длину `n_visual + n_text`. Поэтому цели и
     /// маска лосса дополняются нулями на `n_visual` позиций (см. [`align_targets`]).
-    fn visual_prefix(&self, batch: &Batch<B>) -> Result<usize> {
+    fn visual_prefix(&self, batch: &Batch) -> Result<usize> {
         if batch.images.is_none() {
             return Ok(0);
         }
@@ -605,11 +636,7 @@ impl<B: AutodiffBackend> Trainer<B> {
     /// Forward обучающей модели с проверкой контракта `forward_logits`.
     ///
     /// Возвращает логиты и число визуальных токенов-префикса.
-    fn forward_train(
-        &self,
-        batch: &Batch<B>,
-        n_iter: Option<usize>,
-    ) -> Result<(Tensor<B, 3>, usize)> {
+    fn forward_train(&self, batch: &Batch, n_iter: Option<usize>) -> Result<(Tensor<3>, usize)> {
         let visual_prefix = self.visual_prefix(batch)?;
         let model = self.model()?;
         let logits = model.forward_logits(
@@ -635,24 +662,20 @@ impl<B: AutodiffBackend> Trainer<B> {
         Ok((logits, visual_prefix))
     }
 
-    /// Сохранить чекпоинт текущего состояния.
+    /// Сохранить чекпоинт текущего состояния (веса + полное состояние AdamW).
     ///
     /// После записи модель читается обратно из файла: это проверка, что
     /// чекпоинт действительно загружается (а не только пишется), ценой одного
     /// чтения на `ckpt_every` шагов.
-    pub fn save_checkpoint(&mut self, name: Option<&str>) -> Result<CheckpointMeta>
-    where
-        SpatialIntel<B>: Record,
-    {
+    pub fn save_checkpoint(&mut self, name: Option<&str>) -> Result<CheckpointMeta> {
         let dir = self
             .ckpt_dir
             .clone()
             .ok_or_else(|| TrainError::Checkpoint("каталог чекпоинтов не задан".into()))?;
-        let manager = CheckpointManager::<B>::new(dir)?;
+        let manager = CheckpointManager::new(dir)?;
 
         let lr = self.lr_at(self.step);
-        let opt_state = OptimizerState::hyperparams_only(&self.cfg.train, self.step, lr);
-        let opt_path = manager.save_optimizer_state(&opt_state)?;
+        let opt_state = OptimizerState::full(&self.cfg.train, self.step, lr);
 
         let model = self
             .model
@@ -662,9 +685,11 @@ impl<B: AutodiffBackend> Trainer<B> {
             step: self.step,
             tokens_seen: self.tokens_seen,
             model,
-            optimizer_state_path: opt_path,
+            optimizer: Some(&self.optimizer),
+            optimizer_state: Some(opt_state),
             rng_state: self.rng_state,
             cfg_hash: self.cfg_hash.clone(),
+            model_config: self.cfg.model.clone(),
         };
         let step = self.step;
         let meta = manager.save(ckpt)?;
@@ -680,32 +705,44 @@ impl<B: AutodiffBackend> Trainer<B> {
     /// Продолжить с последнего чекпоинта каталога.
     ///
     /// Проверяется `cfg_hash`: resume на другой конфигурации запрещён.
-    /// Моменты AdamW не сохраняются (см. `checkpoint.rs`), о чём пишется
-    /// предупреждение — это осознанное ограничение, а не «тихий» сброс.
-    pub fn resume_from_latest(&mut self) -> Result<Option<CheckpointMeta>>
-    where
-        SpatialIntel<B>: Record,
-    {
+    /// Моменты AdamW восстанавливаются из `.opt.bpk` (формат v2, решение D5b):
+    /// resume продолжает оптимизацию, а не перезапускает её. Состояние
+    /// ключёвано по `ParamId`, а загрузка весов их сохраняет, поэтому моменты
+    /// попадают на те же параметры ([TRAIN] §10.6).
+    pub fn resume_from_latest(&mut self) -> Result<Option<CheckpointMeta>> {
         let dir = self
             .ckpt_dir
             .clone()
             .ok_or_else(|| TrainError::Checkpoint("каталог чекпоинтов не задан".into()))?;
-        let manager = CheckpointManager::<B>::new(dir)?;
+        let manager = CheckpointManager::new(dir)?;
         let Some(latest) = manager.latest()? else {
             return Ok(None);
         };
         let name = CheckpointMeta::name_for_step(latest.step);
         let (model, meta) = manager.load(&name, &self.device, Some(&self.cfg_hash))?;
+        // Клон дешёвый (Arc + состояния по ParamId), а `from_bytes` потребляет
+        // оптимизатор — поэтому клонируем текущий и заменяем восстановленным.
+        let optimizer = manager.load_optimizer(&name, self.optimizer.clone())?;
 
         self.model = Some(model);
+        self.optimizer = optimizer;
         self.step = meta.step;
         self.tokens_seen = meta.tokens_seen;
         self.rng_state = meta.rng_state;
-        warn!(
-            step = meta.step,
-            tokens_seen = meta.tokens_seen,
-            "resume: моменты AdamW перезапущены с нуля (Burn 0.20 не сериализует состояние оптимизатора)"
-        );
+        if meta.has_optimizer_state() {
+            info!(
+                step = meta.step,
+                tokens_seen = meta.tokens_seen,
+                optimizer_file = %meta.optimizer_file,
+                "resume: веса и моменты AdamW восстановлены из чекпоинта"
+            );
+        } else {
+            warn!(
+                step = meta.step,
+                tokens_seen = meta.tokens_seen,
+                "resume: в чекпоинте нет состояния AdamW — моменты начинаются с нуля"
+            );
+        }
         Ok(Some(meta))
     }
 }
@@ -719,11 +756,11 @@ impl<B: AutodiffBackend> Trainer<B> {
 ///
 /// `logits: [batch, seq, vocab]`, `targets: [batch, seq]`, `loss_mask: [batch, seq]`.
 /// Возвращает средний лосс по позициям с `mask > 0`.
-pub fn masked_cross_entropy<B: Backend>(
-    logits: Tensor<B, 3>,
-    targets: Tensor<B, 2, Int>,
-    loss_mask: Tensor<B, 2>,
-) -> Result<Tensor<B, 1>> {
+pub fn masked_cross_entropy(
+    logits: Tensor<3>,
+    targets: Tensor<2, Int>,
+    loss_mask: Tensor<2>,
+) -> Result<Tensor<1>> {
     let [batch, seq, vocab] = logits.dims();
     let [target_batch, target_seq] = targets.dims();
     let [mask_batch, mask_seq] = loss_mask.dims();
@@ -746,13 +783,14 @@ pub fn masked_cross_entropy<B: Backend>(
     }
 
     let logits = logits.reshape([flat, vocab]);
-    let log_probs = logits.log_softmax(1);
+    // В 0.22 активации — функции в `burn::tensor::activation`, методов больше нет.
+    let log_probs = log_softmax(logits, 1);
     // Защита от выхода за словарь: паддинг-индекс может быть больше vocab-1 при
     // рассинхронизации конфигурации — тогда позиция всё равно обнулена маской.
-    let safe_targets = targets.reshape([flat]).clamp(0, vocab as i32 - 1);
-    let picked = log_probs
-        .gather(1, safe_targets.unsqueeze::<2>())
-        .squeeze::<1>();
+    // `gather` требует индекс той же формы, что и результат: `[flat, 1]`,
+    // а не `[1, flat]` (unsqueeze добавляет ось в начало).
+    let safe_targets = targets.reshape([flat, 1]).clamp(0, vocab as i32 - 1);
+    let picked = log_probs.gather(1, safe_targets).squeeze::<1>();
     let mask = loss_mask.reshape([flat]);
     let nll = picked.mul(mask.clone()).sum().mul_scalar(-1.0);
     let denominator = mask.sum().clamp_min(1.0);
@@ -766,47 +804,109 @@ pub fn masked_cross_entropy<B: Backend>(
 /// сдвинулся бы на `n_visual` позиций и обучал бы модель предсказывать
 /// визуальный токен по предыдущему визуальному — классический тихий баг
 /// мультимодального SFT.
-pub fn align_targets<B: Backend>(
-    targets: Tensor<B, 2, Int>,
-    loss_mask: Tensor<B, 2>,
+pub fn align_targets(
+    targets: Tensor<2, Int>,
+    loss_mask: Tensor<2>,
     prefix: usize,
-    like: &Tensor<B, 2, Int>,
-) -> Result<(Tensor<B, 2, Int>, Tensor<B, 2>)> {
+    like: &Tensor<2, Int>,
+) -> Result<(Tensor<2, Int>, Tensor<2>)> {
     if prefix == 0 {
         return Ok((targets, loss_mask));
     }
     let [batch, _] = targets.dims();
     let device = like.device();
-    let pad_targets = Tensor::<B, 2, Int>::zeros([batch, prefix], &device);
-    let pad_mask = Tensor::<B, 2>::zeros([batch, prefix], &device);
+    let pad_targets = Tensor::<2, Int>::zeros([batch, prefix], &device);
+    let pad_mask = Tensor::<2>::zeros([batch, prefix], &device);
     Ok((
         Tensor::cat(vec![pad_targets, targets], 1),
         Tensor::cat(vec![pad_mask, loss_mask], 1),
     ))
 }
 
-/// Clip градиентов по общей L2-норме.
+/// Сумма квадратов норм всех градиентов модуля — как `Tensor<1>`.
 ///
-/// Вынесено в функцию, потому что это единственное место, зависящее от
-/// API `GradientsParams` в Burn 0.20 (`clip_by_norm`). Нефинитный или
-/// неположительный порог трактуется как «клип выключен»: это значение
-/// приходит из конфигурации и уже проверено [`TrainConfig::validate`].
-fn clip_gradients<B: AutodiffBackend>(
-    grads: GradientsParams<B>,
+/// Обход идёт по `ParamId` модели: `GradientsParams` в 0.22 не даёт итератора
+/// (только `get/remove/register` по id, [TRAIN] §3.7), поэтому список
+/// параметров берётся у модуля через [`ModuleVisitor`]. Сумма накапливается
+/// **тензором**, без синхронизации с хостом на каждый тензор.
+struct GradSqSum<'a> {
+    grads: &'a GradientsParams,
+    total: Option<Tensor<1>>,
+}
+
+impl ModuleVisitor for GradSqSum<'_> {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        let Some(grad) = self.grads.get::<D>(param.id) else {
+            return;
+        };
+        let sq = grad.clone().mul(grad).sum();
+        self.total = Some(match self.total.take() {
+            Some(acc) => acc + sq,
+            None => sq,
+        });
+    }
+}
+
+/// Умножить все градиенты модуля на общий коэффициент `scale`.
+struct GradScaler<'a> {
+    grads: &'a mut GradientsParams,
+    scale: f32,
+}
+
+impl ModuleVisitor for GradScaler<'_> {
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        if let Some(grad) = self.grads.remove::<D>(param.id) {
+            self.grads.register(param.id, grad.mul_scalar(self.scale));
+        }
+    }
+}
+
+/// Clip градиентов по **общей** L2-норме всех параметров шага.
+///
+/// В Burn 0.22 у `GradientsParams` нет `clip_by_norm`, а встроенный
+/// `GradientClipping::Norm` оптимизатора режет каждый тензор отдельно — это
+/// другая математика, поэтому клип считается здесь: глобальная норма, как
+/// требует SPEC §13.1 (`grad_clip` — один порог на шаг, а не на параметр).
+///
+/// Нефинитный или неположительный порог трактуется как «клип выключен»: это
+/// значение приходит из конфигурации и уже проверено
+/// [`si_core::config::TrainConfig::validate`].
+pub(crate) fn clip_gradients(
+    model: &SpatialIntel,
+    mut grads: GradientsParams,
     max_norm: f32,
-) -> GradientsParams<B> {
+) -> GradientsParams {
     if !(max_norm.is_finite() && max_norm > 0.0) {
         return grads;
     }
-    grads.clip_by_norm(max_norm)
+    let mut collector = GradSqSum {
+        grads: &grads,
+        total: None,
+    };
+    model.visit(&mut collector);
+    let Some(total_sq) = collector.total else {
+        // Градиентов нет вовсе (все параметры заморожены) — клип нечего делать.
+        return grads;
+    };
+    let norm: f32 = total_sq.sqrt().into_scalar::<f32>();
+    if !(norm.is_finite() && norm > max_norm) {
+        return grads;
+    }
+    let scale = max_norm / norm;
+    let mut scaler = GradScaler {
+        grads: &mut grads,
+        scale,
+    };
+    model.visit(&mut scaler);
+    grads
 }
 
 /// Прочитать скаляр `[1]` тензора на хост (f64).
 ///
 /// Возвращает `NaN` вместо паники: вызывающий код обязан проверить
 /// конечность (см. [`TrainError::NonFinite`]).
-fn read_scalar<B: Backend>(tensor: Tensor<B, 1>) -> f64 {
-    let value: f32 = tensor.into_scalar().elem();
+fn read_scalar(tensor: Tensor<1>) -> f64 {
+    let value: f32 = tensor.into_scalar::<f32>();
     f64::from(value)
 }
 
@@ -816,10 +916,16 @@ mod tests {
     use si_core::config::{LrSchedule, TrainConfig};
 
     /// Конфигурация с бюджетом ровно на 10 шагов.
+    ///
+    /// `Prototype`-модель имеет `max_seq_len = 1024`, а `TrainConfig::default()`
+    /// просит `seq_len = 2048`: такая пара не проходит `RunConfig::validate`
+    /// (это не связано с Burn — фикстура была несогласованной). Поэтому
+    /// `seq_len` приводится к контексту модели.
     fn run_cfg(rec: bool, warmup: usize) -> RunConfig {
         let mut model = ModelConfig::prototype();
         model.rec.enabled = rec;
         let mut train = TrainConfig::default();
+        train.seq_len = model.max_seq_len;
         train.warmup_steps = warmup;
         train.grad_accum = 2;
         train.recompute = if rec {
@@ -883,6 +989,125 @@ mod tests {
             cfg.train.tokens_per_step(),
             (cfg.train.seq_len * cfg.train.micro_batch * cfg.train.grad_accum) as u64
         );
+    }
+
+    /// Минимальная модель для сквозного теста шага: 4 токена контекста,
+    /// словарь 64 — считается на CPU за миллисекунды.
+    fn tiny_model() -> ModelConfig {
+        let mut model = ModelConfig::prototype();
+        model.vocab_size = 64;
+        model.d_model = 32;
+        model.max_seq_len = 64;
+        model.n_layers = 2;
+        model.full_attention_interval = 2;
+        model.n_heads = 2;
+        model.n_kv_heads = 1;
+        model.head_dim = 16;
+        model.mlp.hidden = 64;
+        model.dca.enabled = false;
+        model.dca.k_first = 0;
+        model.dca.k_last = 0;
+        model.rec.enabled = false;
+        model.rec.core_start = 1;
+        model.rec.core_end = 2;
+        model.vision = None;
+        model.gdn.n_heads = 2;
+        model.gdn.head_k_dim = 16;
+        model.gdn.head_v_dim = 16;
+        model
+    }
+
+    /// Сквозной шаг на реальных тензорах: forward → masked CE → backward →
+    /// глобальный clip → `ModuleOptimizer::step`. Проверяет, что клип по общей
+    /// норме (`clip_gradients`) и шаг оптимизатора работают на живом графе.
+    #[test]
+    fn train_step_updates_weights_and_reports_finite_loss() {
+        use crate::data_loader::{BatchSpec, Batcher, Document, PackingMode};
+
+        let mut model = tiny_model();
+        model.max_seq_len = 64;
+        let mut train = TrainConfig::default();
+        train.seq_len = 4;
+        train.micro_batch = 1;
+        train.grad_accum = 2;
+        train.ckpt_every = 0;
+        train.eval_every = 0;
+        train.log_every = 0;
+        train.recompute = Recompute::None;
+        // Шаг 0 при warmup = 1000 имеет lr ≈ 0: веса законно не меняются, и тест
+        // становится плавающим. Для проверки самого шага нужен ненулевой LR.
+        train.warmup_steps = 1;
+        train.lr = 1e-2;
+        let mut cfg = RunConfig {
+            name: "tiny".into(),
+            model,
+            train,
+            rl: None,
+            out_dir: "/tmp/si-train-test-step".into(),
+        };
+        cfg.train.tokens_budget = cfg.train.tokens_per_step() * 2;
+
+        let device = Device::flex().autodiff();
+        let mut trainer = Trainer::new(cfg.clone(), device.clone())
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let spec = BatchSpec {
+            seq_len: cfg.train.seq_len,
+            batch: cfg.train.micro_batch,
+            pad_token: 0,
+            eos_token: 1,
+            drop_last: false,
+            mode: PackingMode::DocumentAligned,
+        };
+        let docs: Vec<Document> = (0..8)
+            .map(|i| Document::text(vec![i as u32 + 2, i as u32 + 3, i as u32 + 4]))
+            .collect();
+        let mut batcher = Batcher::new(spec, docs, 7, device.clone())
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let before = collect_scalar_fingerprint(&trainer);
+        let stats = trainer
+            .train_step(&mut batcher)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stats.step, 0);
+        assert!(stats.loss.is_finite(), "лосс нефинитен: {}", stats.loss);
+        assert_eq!(stats.lr, trainer.config().train.lr_at(0, trainer.total_steps()));
+        assert!(stats.tokens > 0, "шаг не увидел токенов");
+        let after = collect_scalar_fingerprint(&trainer);
+        assert_ne!(before, after, "шаг не изменил веса");
+        assert_eq!(trainer.step(), 1);
+    }
+
+    /// Отпечаток весов — первые значения параметров.
+    ///
+    /// Сравниваем значения как `f32` без квантования: шаг AdamW с малым LR
+    /// меняет веса на ~1e-5, и любое округление при суммировании сделало бы
+    /// проверку ложно-отрицательной.
+    fn collect_scalar_fingerprint(trainer: &Trainer) -> Vec<f32> {
+        let model = trainer.model().unwrap_or_else(|e| panic!("{e}"));
+        collect_first_values(model)
+    }
+
+    fn collect_first_values(model: &SpatialIntel) -> Vec<f32> {
+        struct First {
+            out: Vec<f32>,
+        }
+        impl ModuleVisitor for First {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                if self.out.len() >= 16 {
+                    return;
+                }
+                let data = param.val().into_data();
+                if let Ok(values) = data.try_to_vec_as::<f32>() {
+                    if let Some(v) = values.first() {
+                        self.out.push(*v);
+                    }
+                }
+            }
+        }
+        let mut first = First { out: Vec::new() };
+        model.visit(&mut first);
+        first.out
     }
 
     #[test]

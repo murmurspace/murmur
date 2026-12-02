@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use si_eval::harness::Tokenizer as EvalTokenizer;
 use tokenizers::Tokenizer as HfTokenizer;
 
@@ -88,7 +88,7 @@ impl EvalTokenizer for HfTokenizerAdapter {
     fn decode(&self, tokens: &[u32]) -> String {
         self.inner
             .decode(tokens, true)
-            .with_context(|| format!("ошибка декодирования {} токенов", tokens.len()))
+            .map_err(|e| anyhow!("ошибка декодирования {} токенов: {e}", tokens.len()))
             .unwrap_or_default()
     }
 

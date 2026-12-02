@@ -14,3 +14,6 @@ thiserror = { workspace = true }
 default = []
 # Включает дополнительные проверки размерностей на каждом шаге (медленно).
 strict-shapes = []
+
+[lints]
+workspace = true

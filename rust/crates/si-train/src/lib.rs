@@ -21,15 +21,24 @@
 //!
 //! ```text
 //! SpatialIntel::init(&ModelConfig, &device)
-//! model.forward_logits(Tensor<B,2,Int>, Option<Tensor<B,4>>, Option<usize>, &ModelConfig) -> Tensor<B,3>
+//! model.forward_logits(Tensor<2, Int>, Option<Tensor<4>>, Option<usize>, &ModelConfig) -> Tensor<3>
 //! ```
 //!
-//! Плюс `Module`/`AutodiffModule` (оптимизатор) и `Record` (чекпоинты).
-//! Требование `SpatialIntel<B>: Record` вынесено в `where`-условия методов
-//! [`checkpoint`]; если `Record` не выводится вместе с `Module`, его нужно
-//! добавить в `#[derive(..)]` модели в `si-model` — это единственная точка
-//! связи с крейтом модели за пределами `forward_logits`. Всё, что тренер считает о модели (форму логитов, число токенов),
-//! проверяется и превращается в [`TrainError::Model`], а не в панику.
+//! Плюс `Module` (оптимизатор и чекпоинты). Бэкенда в типах нет: в Burn 0.22
+//! autodiff включается на устройстве (`Device::autodiff()`), поэтому
+//! [`Trainer`], [`data_loader::Batcher`] и [`Batch`] не-generic, а
+//! [`trainer::Trainer::new`] требует `device.is_autodiff()`. Всё, что тренер
+//! считает о модели (форму логитов, число токенов), проверяется и превращается
+//! в [`TrainError::Model`], а не в панику.
+//!
+//! ## Чекпоинты (Burn 0.22)
+//!
+//! Файловых рекордеров в 0.22 нет: веса пишутся burnpack-ом
+//! (`ModuleRecord::into_bytes`), состояние AdamW — `ModuleOptimizer::into_bytes`
+//! (моменты `m`/`v` теперь сериализуемы, [TRAIN] §5.5), мета — JSON. Формат — версия 2
+//! ([`CHECKPOINT_FORMAT_VERSION`]), расширения `.model.bpk` / `.opt.bpk`;
+//! чекпоинты v1 (`.mpk`, без моментов) несовместимы. Атомарность (`write_atomic`)
+//! остаётся за [`checkpoint`].
 //!
 //! ## Что здесь сознательно НЕ реализовано
 //!
@@ -39,8 +48,13 @@
 //!   подготовка данных стала бы неотделима от обучения.
 //! * **Кастомные ядра** — это `si-kernels`/`si-model`. Здесь только вызов
 //!   `forward_logits`.
-//! * **Состояние AdamW** — Burn 0.20 не сериализует моменты оптимизатора;
-//!   ограничение зафиксировано в [`checkpoint`] и логируется при resume.
+//!
+//! ## Ограничение оптимизатора
+//!
+//! `ModuleOptimizer` хранит состояние по `ParamId` и раскрывает ранг тензора
+//! через `dispatch_rank!`, который поддерживает ранг ≤ 8 ([TRAIN] §3.1). Наши
+//! веса — ранг ≤ 4, запас есть; если появится параметр ранга > 8, шаг
+//! оптимизатора паникует.
 //!
 //! ## Воспроизводимость
 //!

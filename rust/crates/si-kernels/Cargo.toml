@@ -14,3 +14,6 @@ cubecl = { workspace = true, optional = true }
 default = []
 # Собирает `#[cube]`-ядра и launcher-glue. Требует CUDA-рантайм cubecl.
 cuda = ["dep:cubecl"]
+
+[lints]
+workspace = true

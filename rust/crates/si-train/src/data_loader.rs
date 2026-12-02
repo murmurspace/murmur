@@ -34,7 +34,7 @@
 
 use std::path::Path;
 
-use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
+use burn::tensor::{Device, Int, Tensor, TensorData};
 use si_core::rng::{SplitMix64, derive_seed};
 
 use crate::error::{Result, TrainError};
@@ -285,17 +285,19 @@ fn pack_document_aligned(
 
 /// Один батч в тензорной форме.
 ///
-/// `Debug` реализован вручную: печатать тензоры целиком бессмысленно, а
-/// требовать `Debug` от `B::Device` — лишнее ограничение на бэкенд.
-pub struct Batch<B: Backend> {
+/// Не-generic: в Burn 0.22 бэкенд не является параметром типа, устройство
+/// выбирается в рантайме через [`Device`], который держит батчер.
+///
+/// `Debug` реализован вручную: печатать тензоры целиком бессмысленно.
+pub struct Batch {
     /// Входные токены `[batch, seq]`.
-    pub input: Tensor<B, 2, Int>,
+    pub input: Tensor<2, Int>,
     /// Цели (сдвиг на одну позицию) `[batch, seq]`.
-    pub targets: Tensor<B, 2, Int>,
+    pub targets: Tensor<2, Int>,
     /// Маска лосса `[batch, seq]` (0.0 — паддинг/нецелевая позиция).
-    pub loss_mask: Tensor<B, 2>,
+    pub loss_mask: Tensor<2>,
     /// Изображения `[batch, C, H, W]`, если батч мультимодальный.
-    pub images: Option<Tensor<B, 4>>,
+    pub images: Option<Tensor<4>>,
     /// Число токенов, реально участвующих в лоссе.
     pub n_tokens: usize,
     /// Номер эпохи, к которой относится батч.
@@ -306,9 +308,11 @@ pub struct Batch<B: Backend> {
 ///
 /// Трейт объекто-безопасен намеренно: тренер не должен быть параметризован
 /// типом корпуса (иначе `si-cli` тянул бы тип источника в сигнатуры всех команд).
-pub trait BatchProvider<B: Backend> {
+/// В 0.22 из трейта ушёл параметр-бэкенд: устройство живёт внутри реализации
+/// [`Batcher`], а не в типе.
+pub trait BatchProvider {
     /// Следующий батч. `None` — корпус пуст (обучение невозможно).
-    fn next_batch(&mut self) -> Result<Option<Batch<B>>>;
+    fn next_batch(&mut self) -> Result<Option<Batch>>;
 
     /// Текущая эпоха.
     fn epoch(&self) -> u64;
@@ -318,25 +322,25 @@ pub trait BatchProvider<B: Backend> {
 }
 
 /// Детерминированный батчер по in-memory корпусу документов.
-pub struct Batcher<B: Backend> {
+pub struct Batcher {
     spec: BatchSpec,
     docs: Vec<Document>,
     samples: Vec<PackedSample>,
     cursor: usize,
     epoch: u64,
     seed: u64,
-    device: B::Device,
+    device: Device,
     tokens_emitted: u64,
     image_dims: Option<(usize, usize, usize)>,
 }
 
-impl<B: Backend> Batcher<B> {
+impl Batcher {
     /// Создать батчер и упаковать первую эпоху.
     pub fn new(
         spec: BatchSpec,
         docs: Vec<Document>,
         seed: u64,
-        device: B::Device,
+        device: Device,
     ) -> Result<Self> {
         spec.validate()?;
         if docs.is_empty() {
@@ -399,7 +403,7 @@ impl<B: Backend> Batcher<B> {
     }
 
     /// Собрать батч из окон `[start, start + take)`.
-    fn build_batch(&self, start: usize, take: usize) -> Result<Batch<B>> {
+    fn build_batch(&self, start: usize, take: usize) -> Result<Batch> {
         let end = start + take;
         let slice = self
             .samples
@@ -435,9 +439,9 @@ impl<B: Backend> Batcher<B> {
         let images = self.stack_images(slice)?;
 
         Ok(Batch {
-            input: int_tensor_2d::<B>(inputs, take, seq, &self.device),
-            targets: int_tensor_2d::<B>(targets, take, seq, &self.device),
-            loss_mask: float_tensor_2d::<B>(masks, take, seq, &self.device),
+            input: int_tensor_2d(inputs, take, seq, &self.device),
+            targets: int_tensor_2d(targets, take, seq, &self.device),
+            loss_mask: float_tensor_2d(masks, take, seq, &self.device),
             images,
             n_tokens,
             epoch: self.epoch,
@@ -445,7 +449,7 @@ impl<B: Backend> Batcher<B> {
     }
 
     /// Сложить изображения батча в `[batch, C, H, W]`.
-    fn stack_images(&self, slice: &[PackedSample]) -> Result<Option<Tensor<B, 4>>> {
+    fn stack_images(&self, slice: &[PackedSample]) -> Result<Option<Tensor<4>>> {
         let with_image = slice.iter().filter(|s| s.image.is_some()).count();
         if with_image == 0 {
             return Ok(None);
@@ -475,14 +479,14 @@ impl<B: Backend> Batcher<B> {
             }
             data.extend_from_slice(&image.data);
         }
-        Ok(Some(Tensor::<B, 4>::from_data(
+        Ok(Some(Tensor::<4>::from_data(
             TensorData::new(data, [slice.len(), c, h, w]),
             &self.device,
         )))
     }
 }
 
-impl<B: Backend> std::fmt::Debug for Batch<B> {
+impl std::fmt::Debug for Batch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let [batch, seq] = self.input.dims();
         f.debug_struct("Batch")
@@ -495,7 +499,7 @@ impl<B: Backend> std::fmt::Debug for Batch<B> {
     }
 }
 
-impl<B: Backend> std::fmt::Debug for Batcher<B> {
+impl std::fmt::Debug for Batcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Batcher")
             .field("spec", &self.spec)
@@ -507,8 +511,8 @@ impl<B: Backend> std::fmt::Debug for Batcher<B> {
     }
 }
 
-impl<B: Backend> BatchProvider<B> for Batcher<B> {
-    fn next_batch(&mut self) -> Result<Option<Batch<B>>> {
+impl BatchProvider for Batcher {
+    fn next_batch(&mut self) -> Result<Option<Batch>> {
         if self.samples.is_empty() {
             return Ok(None);
         }
@@ -558,23 +562,23 @@ pub fn read_flat_tokens(path: &Path) -> Result<Vec<u32>> {
 }
 
 /// `[rows, cols]` целочисленный тензор.
-pub(crate) fn int_tensor_2d<B: Backend>(
+pub(crate) fn int_tensor_2d(
     values: Vec<i32>,
     rows: usize,
     cols: usize,
-    device: &B::Device,
-) -> Tensor<B, 2, Int> {
-    Tensor::<B, 2, Int>::from_data(TensorData::new(values, [rows, cols]), device)
+    device: &Device,
+) -> Tensor<2, Int> {
+    Tensor::<2, Int>::from_data(TensorData::new(values, [rows, cols]), device)
 }
 
 /// `[rows, cols]` float-тензор (f32).
-pub(crate) fn float_tensor_2d<B: Backend>(
+pub(crate) fn float_tensor_2d(
     values: Vec<f32>,
     rows: usize,
     cols: usize,
-    device: &B::Device,
-) -> Tensor<B, 2> {
-    Tensor::<B, 2>::from_data(TensorData::new(values, [rows, cols]), device)
+    device: &Device,
+) -> Tensor<2> {
+    Tensor::<2>::from_data(TensorData::new(values, [rows, cols]), device)
 }
 
 /// Перенести значения тензора на хост как `Vec<f32>`.
@@ -583,10 +587,15 @@ pub(crate) fn float_tensor_2d<B: Backend>(
 /// сэмплирования в GRPO (`Sampler` работает по срезу `f32`) и для сверки
 /// размеров. Для GPU это синхронизация — вызывать пореже.
 ///
-/// Burn 0.20: `TensorData::to_vec::<f32>()` возвращает `Vec<f32>` в
-/// row-major порядке; приведение типа выполняется `cast` на тензоре.
-pub(crate) fn host_f32<B: Backend, const D: usize>(tensor: Tensor<B, D>) -> Vec<f32> {
-    tensor.into_data().to_vec::<f32>()
+/// Burn 0.22: `TensorData::try_to_vec_as::<f32>()` возвращает значения в
+/// row-major порядке. Метод падающий (`Result`), поэтому ошибка чтения идёт
+/// вверх как [`TrainError::Model`], а не превращается в пустой срез: молчаливо
+/// «пустые логиты» в GRPO дали бы нулевые логвероятности и испорченный KL.
+pub(crate) fn host_f32<const D: usize>(tensor: Tensor<D>) -> Result<Vec<f32>> {
+    tensor
+        .into_data()
+        .try_to_vec_as::<f32>()
+        .map_err(|e| TrainError::Model(format!("чтение значений тензора на хост: {e}")))
 }
 
 #[cfg(test)]

@@ -921,7 +921,7 @@ fn qa_camera(
 ) -> Result<Vec<QAItem>> {
     let mut items = Vec::new();
     let [w, h] = cam.resolution;
-    let (cx, cy) = cam.principal_point();
+    let (cx, _cy) = cam.principal_point();
 
     items.push(scalar_item(
         format!(
