@@ -1,6 +1,7 @@
 import Mathlib
 import SpatialIntel.DeltaRule
 import SpatialIntel.Chunk
+import SpatialIntel.ChunkAppend
 
 /-!
 # Layer 2b — ChunkEquiv: ГЛАВНАЯ ТЕОРЕМА chunked_eq_recurrent (декомпозиция A/B/C).
@@ -10,7 +11,9 @@ import SpatialIntel.Chunk
 * **T2.A** `chunk_grouping` — scanl по `flatMap` чанков = последовательная композиция
   внутричанковых scanl-ов (`List.scanl_append` / `List.foldl_append`).
 * **T2.B** `wy_chunk_state` — `chunkTransition` чанка = токенный `foldl gdn2Step`.
-  Вехи: **M1** (`C=1`, доказано), **M2** (`C=2`, доказано), **M3/M4** (общий `C`) — см. отчёт.
+  Вехи: **M1** (`C=1`, доказано), **M2** (`C=2`, доказано), общий `C` — доказано индукцией
+  по списку через закон добавления шага `chunkTransition_append_singleton`
+  (`ChunkAppend.lean`).
 * **T2.C** `wy_chunk_outs` — попарные intra-chunk выходы совпадают с рекуррентными.
 * **T2.MAIN** `chunked_eq_recurrent` — `A ∘ B ∘ C`.
 
@@ -95,18 +98,6 @@ theorem vecMul_vecMulVec (q k : Vec dK) (z : Vec dV) :
   rw [Finset.sum_mul]
   exact Finset.sum_congr rfl (fun x _ => by ring)
 
-theorem vdot_comm (x y : Vec dK) : vdot x y = vdot y x := by
-  simp only [vdot]
-  exact Finset.sum_congr rfl (fun a _ => mul_comm _ _)
-
-theorem vdot_smul_right (x : Vec dK) (c : ℝ) (y : Vec dK) : vdot x (c • y) = c * vdot x y := by
-  simp only [vdot, Pi.smul_apply, smul_eq_mul, Finset.mul_sum]
-  exact Finset.sum_congr rfl (fun a _ => by ring)
-
-theorem vdot_smul_left (c : ℝ) (x y : Vec dK) : vdot (c • x) y = c * vdot x y := by
-  simp only [vdot, Pi.smul_apply, smul_eq_mul, Finset.mul_sum]
-  exact Finset.sum_congr rfl (fun x _ => by ring)
-
 /-- Один шаг GDN-2 в rank-1 форме: `e^g • S + k ⊗ (wv − e^g (u ᵥ* S))`. -/
 theorem gdn2Step_eq_rank_one (s : Step dK dV) (S : State dK dV) :
     gdn2Step s S = Real.exp s.g • S + vecMulVec s.k (s.wv - Real.exp s.g • (s.u ᵥ* S)) := by
@@ -145,9 +136,6 @@ theorem chunkVal_singleton (s : Step dK dV) : chunkVal [s] = rowOf s.wv := by
 
 @[simp] theorem chunkVal_row1 (s : Step dK dV) (b : dV) : chunkVal [s] 0 b = s.wv b := by
   simp [chunkVal]
-
-theorem totalDecay_singleton (s : Step dK dV) : totalDecay [s] = s.g := by
-  simp [totalDecay]
 
 /-- **T2.B, веха M1** (`C = 1`): `chunkTransition` одного шага = `gdn2Step`. -/
 theorem wy_chunk_state_len1 (s : Step dK dV) (S : State dK dV) :
@@ -450,51 +438,39 @@ theorem wy_chunk_state_len2 (s₀ s₁ : Step dK dV) (S : State dK dV) :
     module
   rw [htr, hrs]
 
-/-- **T2.C, веха M2** (`C = 2`): оба выхода чанка совпадают с рекуррентными.
+/-! **T2.C, веха M2** (`C = 2`) доказана в `SpatialIntel/ChunkOuts.lean`
+как `ChunkOuts.wy_chunk_outs_len2` (файл импортирует этот модуль, поэтому обратная
+ссылка здесь невозможна). -/
 
-Сводится к двум уже доказанным фактам:
-* `j = 0`: `wy_chunk_outs_len1`-вычисление (out шага 0 = `readOut (gdn2Step s₀ S) q`);
-* `j = 1`: `readOut X₁ q = e^{g₁}•(readOut X₀ q) + (q ⬝ k₁) • (wv₁ − e^{g₁}•(u₁ ᵥ* X₀))`
-  (`X₀ = gdn2Step s₀ S`) против `chunkOut … 1`, где используются `hM0/hM1` из
-  `wy_chunk_state_len2`; обе стороны равны `e^{σ₁}•Sᵀq + e₁(k̃₀⬝q)•z₀ + (q ⬝ k₁)•z₁`.
+/-! ## Общий случай T2.B (`wy_chunk_state`)
+
+Общий `C` получается из **закона добавления шага в конец чанка**
+`chunkTransition_append_singleton` (`ChunkAppend.lean`) тривиальной индукцией по списку
+(`List.reverseRecOn`): чанк восстанавливается как `[]` или `c' ++ [s]`, а
+`List.foldl` по конкатенации распадается на `foldl` по `c'` и один `gdn2Step`.
+
+Этого достаточно, потому что сам закон append-singleton доказан ровно на том блоке
+инфраструктуры, который был намечен ниже: блочная форма `T' = [[T, 0], [−aT, 1]]`
+(`chunkTM_append_singleton`), строки нового шага `W'_n`/`U'_n` (`chunkW_incLast`,
+`chunkU_incLast`) и переписывание `T'Ũ'`/`T'V'` в rank-1 сумму. Никаких `Matrix.inv`,
+`fromBlocks`-алгебры и индукции по степеням нильпотентной матрицы не понадобилось:
+роль «строки `n`» играет `blockB_last_*`, а суммирование по `Fin (n+1)` расщепляется
+через `sum_append_split`.
 -/
-theorem wy_chunk_outs_len2 (s₀ s₁ : Step dK dV) (q : Vec dK) (S : State dK dV) :
-    chunkOuts [s₀, s₁] q S
-      = (recurrent [s₀, s₁] S).tail.map (fun S' => readOut S' q) := by
-  sorry
 
-/-! ## Общий случай (T2.B / T2.C)
-
-**Статус: M3/M4 (общий `C`) — `sorry`, блокер ниже.**
-
-Обе теоремы сводятся к одному матричному тождеству WY (UT-преобразование):
-
-  `∏_{i=n-1}^{0} (1 − k̃ᵢ ũᵢᵀ) = 1 − K̃ᵀ · (T·Ũ)`,   `T = (I + A)^{-1} = Σ_{l<n} (−N)^l`,
-
-где `A i j = (ũᵢ ⬝ k̃ⱼ)` при `i > j`, `N = tril(A,−1)`. Индукция по `c.length`
-(добавление шага в конец) требует:
-
-1. блочного разложения `A' = [[A, 0], [a, 0]]` для `c ++ [s]` (`Fin (n+1)` разбивается
-   на `Fin n` и `last`): суммы по `Fin (n+1)` расщепляются через
-   `Fin.sum_univ_castSucc`, а `chunkA`/`chunkUt`/`chunkKt` на `castSucc` совпадают с
-   чанковыми (по `cumDecay_append_singleton` — уже доказано);
-2. блочного обращения `(1 + A')^{-1} = [[T, 0], [−aT, 1]]` (unit lower triangular);
-3. того, что `T'` в виде нильпотентной суммы имеет верхний левый блок `= T`
-   (нужны: `N^n = 0` (строго нижнетреугольная нильпотентность — `strictLower_nilpotent`
-   из `Warmup.lean`) и индукция по степеням для блочного произведения `(−N')^l`);
-4. сборки: `Π' = (1 − k̃ₙ ũₙᵀ)Π = 1 − K̃'ᵀ(T'Ũ')`, где последняя строка `T'Ũ'`
-   равна `ũₙ − (ũₙᵀK̃)T Ũ` (совпадает с `ũₙ − a · W`).
-
-Объём — примерно 600–900 строк матрично-блочной инфраструктуры (`Fin (n+1)` ↔ `Fin n ⊕ Unit`,
-`Matrix.fromBlocks`-алгебра, блочные степени нильпотентной матрицы). Ни ослабление
-формулировки, ни замена `T` на `Matrix.inv` не нужны — блокер чисто инженерный.
-Вехи M1/M2 (ниже/выше) доказывают, что *уравнения* в `Chunk.lean` верны.
--/
+/-- Переход по пустому чанку: state не меняется. -/
+@[simp] theorem chunkTransition_nil (S : State dK dV) :
+    chunkTransition ([] : Chunk dK dV) S = S := by
+  simp [chunkTransition]
 
 /-- T2.B: chunkTransition чанка = fold токенных шагов внутри чанка. -/
 theorem wy_chunk_state (c : Chunk dK dV) (S : State dK dV) :
     chunkTransition c S = c.foldl (fun S' s => gdn2Step s S') S := by
-  sorry
+  induction c using List.reverseRecOn generalizing S with
+  | nil => simp
+  | append_singleton c s ih =>
+    rw [chunkTransition_append_singleton, List.foldl_append, ih]
+    rfl
 
 /-- T2.C: попарные intra-chunk выходы совпадают с рекуррентными. -/
 theorem wy_chunk_outs (c : Chunk dK dV) (q : Vec dK) (S : State dK dV) :

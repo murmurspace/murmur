@@ -62,6 +62,21 @@ def vdot (x y : Vec dK) : ℝ := ∑ a, x a * y a
 
 @[simp] theorem vdot_apply (x y : Vec dK) : vdot x y = ∑ a, x a * y a := rfl
 
+/-- Симметрия `vdot`. -/
+theorem vdot_comm (x y : Vec dK) : vdot x y = vdot y x := by
+  simp only [vdot]
+  exact Finset.sum_congr rfl (fun a _ => mul_comm _ _)
+
+/-- `vdot` линеен по второму аргументу. -/
+theorem vdot_smul_right (x : Vec dK) (c : ℝ) (y : Vec dK) : vdot x (c • y) = c * vdot x y := by
+  simp only [vdot, Pi.smul_apply, smul_eq_mul, Finset.mul_sum]
+  exact Finset.sum_congr rfl (fun a _ => by ring)
+
+/-- `vdot` линеен по первому аргументу. -/
+theorem vdot_smul_left (c : ℝ) (x y : Vec dK) : vdot (c • x) y = c * vdot x y := by
+  simp only [vdot, Pi.smul_apply, smul_eq_mul, Finset.mul_sum]
+  exact Finset.sum_congr rfl (fun x _ => by ring)
+
 /-! ### Decay-маски -/
 
 /-- Включающая префиксная сумма decay-ов: `σ i = Σ_{l ≤ i} g_l`
@@ -84,6 +99,10 @@ theorem cumDecay_append_singleton (c : Chunk dK dV) (s : Step dK dV) {i : ℕ}
 theorem totalDecay_append (c₁ c₂ : Chunk dK dV) :
     totalDecay (c₁ ++ c₂) = totalDecay c₁ + totalDecay c₂ := by
   simp [totalDecay, List.map_append, List.sum_append]
+
+/-- Суммарный decay одношагового чанка. -/
+theorem totalDecay_singleton (s : Step dK dV) : totalDecay [s] = s.g := by
+  simp [totalDecay]
 
 /-- Для непустого чанка суммарный decay совпадает с `σ_{n-1}`. -/
 theorem totalDecay_eq_cumDecay (c : Chunk dK dV) (h : 0 < c.length) :

@@ -3,6 +3,8 @@ import SpatialIntel.Warmup
 import SpatialIntel.StateBounds
 import SpatialIntel.Chunk
 import SpatialIntel.ChunkEquiv
+import SpatialIntel.ChunkAppend
+import SpatialIntel.ChunkOuts
 import SpatialIntel.Loop
 import SpatialIntel.DCA
 import SpatialIntel.MainTheorem
