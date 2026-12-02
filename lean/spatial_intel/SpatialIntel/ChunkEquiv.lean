@@ -506,7 +506,7 @@ theorem wy_chunk_state (c : Chunk dK dV) (S : State dK dV) :
 
 Общий `C` получается той же индукцией по списку (`List.reverseRecOn`), что и T2.B, но
 законом добавления шага теперь для **выходов**. Разложение по последнему шагу опирается
-на три блока (все — из `ChunkAppend.lean`):
+на заготовки из `ChunkAppend.lean`:
 
 * строки старого префикса не меняются (`chunkKt_inc`, `chunkU_inc`, `chunkW_inc`), как и
   префиксные decay-суммы (`cumDecay_append_singleton`); отсюда `chunkOut_inc` — выход на

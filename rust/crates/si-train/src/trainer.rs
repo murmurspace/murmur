@@ -174,6 +174,8 @@ pub struct TrainSummary {
     pub skipped_steps: u64,
     /// Сколько раз за прогон вызывался `memory_cleanup()`.
     pub memory_cleanups: u64,
+    /// Шагов пропущено из-за нефинитных градиентов (watchdog).
+    pub nonfinite_grad_steps: u64,
     /// Пик памяти пула за прогон, байт (`None` — бэкенд не отчитывается).
     pub peak_bytes: Option<u64>,
     /// Источник измерения памяти (`None`-значения `peak_bytes` тоже надо подписывать).
@@ -395,6 +397,8 @@ pub struct Trainer {
     memory: MemoryWatch,
     /// Сколько раз применён `optimizer.step` (критерий «шаг = один step»).
     optimizer_steps: u64,
+    /// Шагов пропущено из-за нефинитных градиентов (watchdog, perf-plan §2.1 e).
+    nonfinite_grad_steps: u64,
 }
 
 impl std::fmt::Debug for Trainer {
@@ -516,6 +520,7 @@ impl Trainer {
             history: Vec::new(),
             memory: MemoryWatch::new(),
             optimizer_steps: 0,
+            nonfinite_grad_steps: 0,
         })
     }
 
@@ -596,6 +601,11 @@ impl Trainer {
     /// Правило «одна очистка на шаг» проверяется этим счётчиком: предохранитель
     /// может добавить очистку сверху, но только когда бэкенд сообщает о нехватке
     /// памяти (на `flex` отчёта нет, поэтому там ровно один вызов на шаг).
+    /// Сколько шагов пропущено из-за нефинитных градиентов.
+    pub fn nonfinite_grad_steps(&self) -> u64 {
+        self.nonfinite_grad_steps
+    }
+
     pub fn memory_cleanups(&self) -> u64 {
         self.memory.cleanups
     }
@@ -724,6 +734,9 @@ impl Trainer {
 
             let value = self.micro_batch_step(&batch, n_iter, accum, &mut accumulated)?;
             if !value.is_finite() {
+                // Перед остановом сохраняем прогресс (best-effort): при NaN-лоссе
+                // прогон дальше бессмыслен, но часы работы терять незачем.
+                self.save_before_abort(&format!("nonfinite-loss-{}", self.step));
                 return Err(TrainError::NonFinite {
                     step: self.step,
                     what: "loss",
@@ -744,8 +757,39 @@ impl Trainer {
             .model
             .take()
             .ok_or_else(|| TrainError::Model("модель изъята перед шагом оптимизатора".into()))?;
-        let params = clip_gradients(&model, accumulated, self.cfg.train.grad_clip as f32);
+        let (params, grads_finite) =
+            clip_gradients(&model, accumulated, self.cfg.train.grad_clip as f32);
         let lr = self.lr_at(self.step);
+        if !grads_finite {
+            // Watchdog: нефинитные градиенты не пускаем в оптимизатор.
+            // Шаг пропускается (веса целы), модель возвращается на место.
+            self.nonfinite_grad_steps = self.nonfinite_grad_steps.saturating_add(1);
+            warn!(
+                step = self.step,
+                skipped_total = self.nonfinite_grad_steps,
+                "нефинитные градиенты: шаг пропущен, веса не изменены"
+            );
+            self.model = Some(model);
+            self.memory.cleanup(&self.device);
+            let memory = pool_snapshot(&self.device);
+            self.memory.observe(self.step, memory);
+            let secs = started.elapsed().as_secs_f64().max(f64::MIN_POSITIVE);
+            let stats = StepStats {
+                step: self.step,
+                loss: loss_value,
+                perplexity: loss_value.exp(),
+                lr,
+                tokens,
+                epoch,
+                n_iter,
+                elapsed_ms: elapsed_ms(started),
+                tokens_per_sec: tokens as f64 / secs,
+                memory,
+                skipped: true,
+            };
+            self.advance_step(0);
+            return Ok(stats);
+        }
         let updated = self.optimizer.step(lr, model, params);
         self.model = Some(updated);
         self.optimizer_steps = self.optimizer_steps.saturating_add(1);
@@ -879,6 +923,7 @@ impl Trainer {
             wall_ms: wall_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
             skipped_steps: self.memory.skipped,
             memory_cleanups: self.memory.cleanups,
+            nonfinite_grad_steps: self.nonfinite_grad_steps,
             peak_bytes,
             memory_probe: PoolMemoryProbe::new(&self.device).name(),
         })
@@ -1169,6 +1214,22 @@ impl Trainer {
     /// После записи модель читается обратно из файла: это проверка, что
     /// чекпоинт действительно загружается (а не только пишется), ценой одного
     /// чтения на `ckpt_every` шагов.
+    /// Сохранить чекпоинт перед аварийной остановкой (best-effort).
+    ///
+    /// Ошибку сохранения не пробрасываем: она не должна подменять исходную
+    /// причину останова (NaN-лосс или нефинитные градиенты). Если каталог
+    /// чекпоинтов не задан, просто пишем WARN.
+    fn save_before_abort(&mut self, tag: &str) {
+        if self.ckpt_dir.is_none() {
+            warn!(tag, "чекпоинт перед остановом не сохранён: каталог не задан");
+            return;
+        }
+        match self.save_checkpoint(Some(tag)) {
+            Ok(meta) => info!(tag, step = meta.step, "чекпоинт перед остановом сохранён"),
+            Err(e) => warn!(tag, "не удалось сохранить чекпоинт перед остановом: {e}"),
+        }
+    }
+
     pub fn save_checkpoint(&mut self, name: Option<&str>) -> Result<CheckpointMeta> {
         let dir = self
             .ckpt_dir
@@ -1432,9 +1493,9 @@ pub(crate) fn clip_gradients(
     model: &SpatialIntel,
     mut grads: GradientsParams,
     max_norm: f32,
-) -> GradientsParams {
+) -> (GradientsParams, bool) {
     if !(max_norm.is_finite() && max_norm > 0.0) {
-        return grads;
+        return (grads, true);
     }
     let mut collector = GradSqSum {
         grads: &grads,
@@ -1443,11 +1504,17 @@ pub(crate) fn clip_gradients(
     model.visit(&mut collector);
     let Some(total_sq) = collector.total else {
         // Градиентов нет вовсе (все параметры заморожены) — клип нечего делать.
-        return grads;
+        return (grads, true);
     };
     let norm: f32 = total_sq.sqrt().into_scalar::<f32>();
-    if !(norm.is_finite() && norm > max_norm) {
-        return grads;
+    // Нефинитная норма означает NaN/Inf в самих градиентах: клип её не «исправит»
+    // (NaN не сравнивается), а `optimizer.step` записал бы NaN в веса — тихая
+    // порча, которая на 8.5 ч ночного прогона дороже пропущенного шага.
+    if !norm.is_finite() {
+        return (grads, false);
+    }
+    if norm <= max_norm {
+        return (grads, true);
     }
     let scale = max_norm / norm;
     let mut scaler = GradScaler {
@@ -1455,7 +1522,7 @@ pub(crate) fn clip_gradients(
         scale,
     };
     model.visit(&mut scaler);
-    grads
+    (grads, true)
 }
 
 /// Прочитать скаляр `[1]` тензора на хост (f64).
@@ -1635,7 +1702,6 @@ mod tests {
     /// Сквозной шаг на реальных тензорах: forward → masked CE → backward →
     /// глобальный clip → `ModuleOptimizer::step`. Проверяет, что клип по общей
     /// норме (`clip_gradients`) и шаг оптимизатора работают на живом графе.
-    #[test]
     /// Критерий приёмки R-T3 (интеграция в тренер): шаг по сегментному
     /// рекомпьюту исполняется, даёт финитный лосс и обновляет веса.
     ///
@@ -1689,7 +1755,7 @@ mod tests {
         cfg.train.grad_accum = 1;
         cfg.train.tokens_budget = cfg.train.tokens_per_step();
 
-        let mut trainer = Trainer::new(cfg, device).unwrap_or_else(|e| panic!("{e}"));
+        let trainer = Trainer::new(cfg, device).unwrap_or_else(|e| panic!("{e}"));
         let batch = batcher
             .next_batch()
             .unwrap_or_else(|e| panic!("{e}"))
@@ -1745,6 +1811,68 @@ mod tests {
         sum.total
     }
 
+    /// В-1: watchdog нефинитных градиентов.
+    ///
+    /// Клип обязан сообщить о NaN/Inf в градиентах (`false`), иначе
+    /// `optimizer.step` записал бы NaN в веса — на 8.5 ч ночного прогона это
+    /// тихая порча без единого признака в логе.
+    #[test]
+    fn clip_gradients_flags_nonfinite_gradients() {
+        let device = Device::flex().autodiff();
+        let cfg = tiny_model();
+        let model = SpatialIntel::init(&cfg, &device);
+
+        // Все параметры модели получают градиент: одни конечные, другие — NaN.
+        let mut fresh = GradientsParams::new();
+        {
+            struct Fill<'a> {
+                grads: &'a mut GradientsParams,
+                poisonous: bool,
+            }
+            impl ModuleVisitor for Fill<'_> {
+                fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                    let value = if self.poisonous {
+                        f32::NAN
+                    } else {
+                        1.0
+                    };
+                    // `zeros_like` даёт тензор той же формы и устройства, что
+                    // параметр: тип `Tensor<D>` выводится без явных размеров.
+                    let g = param.val().zeros_like().add_scalar(value);
+                    self.grads.register(param.id, g);
+                }
+            }
+            let mut fill = Fill {
+                grads: &mut fresh,
+                poisonous: true,
+            };
+            model.visit(&mut fill);
+        }
+
+        let (_, finite) = clip_gradients(&model, fresh, 1.0);
+        assert!(!finite, "watchdog не заметил NaN в градиентах");
+
+        // Контроль: конечные градиенты проходят и клип срабатывает (норма > 1).
+        let mut fresh_ok = GradientsParams::new();
+        {
+            struct Fill<'a> {
+                grads: &'a mut GradientsParams,
+            }
+            impl ModuleVisitor for Fill<'_> {
+                fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                    let g = param.val().zeros_like().add_scalar(1.0);
+                    self.grads.register(param.id, g);
+                }
+            }
+            let mut fill = Fill { grads: &mut fresh_ok };
+            model.visit(&mut fill);
+        }
+        let (clipped, finite_ok) = clip_gradients(&model, fresh_ok, 1.0);
+        assert!(finite_ok, "конечные градиенты ошибочно помечены нефинитными");
+        drop(clipped);
+    }
+
+    #[test]
     fn train_step_updates_weights_and_reports_finite_loss() {
         let (cfg, device, mut batcher) = step_fixture();
         let mut trainer = Trainer::new(cfg.clone(), device)

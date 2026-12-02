@@ -962,7 +962,20 @@ impl GrpoTrainer {
         // поэтому все сэмплы складываются в один лосс до вызова ([TRAIN] §4.3).
         let grads = loss.backward();
         let params = GradientsParams::from_grads(grads, &policy);
-        let params = crate::trainer::clip_gradients(&policy, params, RL_GRAD_CLIP);
+        let (params, grads_finite) =
+            crate::trainer::clip_gradients(&policy, params, RL_GRAD_CLIP);
+        if !grads_finite {
+            // Тот же watchdog, что в `Trainer`: нефинитные градиенты не пускаем
+            // в оптимизатор. В RL пропускать шаг «молча» нельзя — награда
+            // считается по сгенерированным сэмплам, поэтому честнее сообщить
+            // об ошибке: политика не изменена, вызывающий решает, что делать.
+            self.policy = Some(policy);
+            tracing::warn!(step = self.step, "нефинитные градиенты в GRPO");
+            return Err(TrainError::NonFinite {
+                step: self.step,
+                what: "rl-градиент",
+            });
+        }
         let updated = self.optimizer.step(self.cfg.lr, policy, params);
         self.policy = Some(updated);
         self.step += 1;

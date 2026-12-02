@@ -10,24 +10,31 @@
 | `Warmup.lean` | `strictLower_nilpotent`, `nil_geom_inv`, `erase_expand`, `erase_nonexpansive_symm` + ℚ-контрпримеры | алгебра нильпотентности UT-преобразования, оценки erase-оператора |
 | `StateBounds.lean` | `state_bound` (T1.3) | ограниченность state при ρ<1 (query-wise индукция) |
 | `Chunk.lean` | определения WY-формы | уравнения канонизированы (NumPy-референс зелёный) |
-| `ChunkEquiv.lean` | `chunk_grouping` (T2.A), `wy_chunk_state_len1/len2` (M1/M2), **`wy_chunk_state` (общий C)**, **`chunked_eq_recurrent` (T2.MAIN)** | chunked ≡ recurrent: главный результат |
-| `ChunkAppend.lean` | `sum_append_split`, блочные леммы, `one_add_chunkN'_mul_blockB`, **`chunkTM_append_singleton`** (`T' = [[T,0],[−aT,1]]`), `chunkW_inc/incLast`, `chunkU_inc/incLast`, **`chunkTransition_append_singleton`** | закон добавления шага; блочная форма T |
-| `ChunkOuts.lean` | `ChunkOuts.wy_chunk_outs_len2` (C=2) | эквивалентность выходов при C=2 |
+| `ChunkEquiv.lean` | `chunk_grouping` (T2.A), `wy_chunk_state_len1/len2` (M1/M2), **`wy_chunk_state` (общий C)**, `wy_chunk_outs_len1` (M1), **`wy_chunk_outs` (T2.C, общий C)**, **`chunked_eq_recurrent` (T2.MAIN)**, **`chunked_outs_eq_recurrent` (T2.C для прогона)** | chunked ≡ recurrent: главный результат (и по состояниям, и по выходам) |
+| `ChunkAppend.lean` | `sum_append_split`, блочные леммы, `one_add_chunkN'_mul_blockB`, **`chunkTM_append_singleton`** (`T' = [[T,0],[−aT,1]]`), `chunkW_inc/incLast`, `chunkU_inc/incLast`, **`chunkM_incLast`** (`M'_n = wv − e^g•(u ᵥ* S')`), **`chunkTransition_append_singleton`** | закон добавления шага (для state и для строки `M`); блочная форма T |
+| `ChunkOuts.lean` | `ChunkOuts.wy_chunk_outs_len2` (C=2) | независимая (без индукции) проверка выходов при C=2 |
 | `Loop.lean` | `loop_bound`, `loop_bound_one`, `loop_causal`, `loopIter_causal` | спецификация Recurrent Loop |
 | `DCA.lean` | `dca_init_identity` | DCA при init = identity |
 | `MainTheorem.lean` | `gdn2_main_spec`, `gdn2_forward_spec`, `gdn2_rollout_spec`, `gdn2_dca_spec` | агрегатор + audit |
 
-## Остаётся открытым (1 sorry)
+## Остаётся открытым
 
-- `ChunkEquiv.wy_chunk_outs` — общий случай C для intra-chunk выходов
-  (`o_j = e^{σ_j}(Sᵀq + Σ_{i≤j}(k̃_i·q)(U_i − W_i S))`), C=1 и C=2 доказаны.
+Ничего: незакрытых мест в библиотеке нет (`grep -rn sorry SpatialIntel/` пуст,
+`#print axioms` для всех теорем — подмножество `{propext, Classical.choice, Quot.sound}`).
 
-**Не влияет на главную теорему:** `chunked_eq_recurrent` (состояния) доказана для
-произвольного C и не зависит от этого `sorry`.
+Бывший последним пунктом `ChunkEquiv.wy_chunk_outs` (общий случай C для intra-chunk
+выходов, `o_j = e^{σ_j}(Sᵀq + Σ_{i≤j}(k̃_i·q)(U_i − W_i S))`) доказан индукцией по
+чанку через закон добавления шага для выходов `chunkOuts_append_singleton`
+(его ядро — `chunkOut_incLast` и `chunkM_incLast`), и поднят на весь прогон как
+`chunked_outs_eq_recurrent`. T2.C входит в агрегатор `gdn2_main_spec`
+(`GDN2Spec.outs_eq_spec`).
 
 ## Что это значит для Rust-порта
 
-Сертифицировано: chunked-переход состояния эквивалентен рекуррентной спецификации
-для чанка любого размера; state не расходится при гипотезе сжатия; Loop и DCA
-ведут себя как заявлено. Выходной путь (`o = Q Sᵀ + (QKᵀ⊙M)(U − W S)`) проверен
-на C=1,2 и численно (NumPy) для C=4/8.
+Сертифицировано: chunked-переход состояния **и** chunked-выходы эквивалентны
+рекуррентной спецификации для чанка любого размера; state не расходится при гипотезе
+сжатия; Loop и DCA ведут себя как заявлено. Выходной путь
+(`o = Q Sᵀ + (QKᵀ⊙M)(U − W S)`) сертифицирован формально для произвольного C,
+численно — `scripts/chunk_outs_sanity.py` (C = 1..6 и прогон из чанков C = 2,3,4)
+и Rust-тестом `si-core::tests::chunked_eq_recurrent::chunk_outs_equal_per_step_readouts`
+(C = 1..=6, `chunk_outs_equiv`).
