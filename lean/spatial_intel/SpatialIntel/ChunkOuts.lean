@@ -8,7 +8,7 @@ import SpatialIntel.ChunkAppend
 (`chunkOuts`) совпадает с выходами **рекуррентного** прохода по тому же
 начальному состоянию.
 
-Формулировка (в `ChunkEquiv.lean` она пока закрыта `sorry`):
+Формулировка (общий случай `C` доказан в `ChunkEquiv.wy_chunk_outs`):
 
 `chunkOuts [s₀, s₁] q S = (recurrent [s₀, s₁] S).tail.map (fun S' => readOut S' q)`
 
@@ -172,11 +172,11 @@ theorem chunkOut_len2_one (s₀ s₁ : Step dK dV) (q : Vec dK) (S : State dK dV
 
 /-- **T2.C, веха M2** (`C = 2`): оба выхода чанка совпадают с рекуррентными.
 
-Это ровно формулировка `wy_chunk_outs_len2` из `ChunkEquiv.lean` (там она закрыта
-`sorry`). Мы не правим `ChunkEquiv.lean`, поэтому теорема лежит в подпространстве
-имён `SpatialIntel.ChunkOuts`; подстановка в `ChunkEquiv.lean`:
-
-`exact ChunkOuts.wy_chunk_outs_len2 s₀ s₁ q S`. -/
+Это частный случай общей теоремы `ChunkEquiv.wy_chunk_outs` (доказана индукцией по
+чанку через `chunkOuts_append_singleton`). Здесь она оставлена как независимая веха
+`M2`: доказательство ниже не использует индукцию и опирается только на явные формулы
+для `C = 2` (`chunkOut_len2_zero`, `chunkOut_len2_one`), поэтому служит перекрёстной
+проверкой общего доказательства. -/
 theorem ChunkOuts.wy_chunk_outs_len2 (s₀ s₁ : Step dK dV) (q : Vec dK) (S : State dK dV) :
     chunkOuts [s₀, s₁] q S = (recurrent [s₀, s₁] S).tail.map (fun S' => readOut S' q) := by
   have hL : chunkOuts [s₀, s₁] q S
@@ -185,7 +185,8 @@ theorem ChunkOuts.wy_chunk_outs_len2 (s₀ s₁ : Step dK dV) (q : Vec dK) (S : 
       = [readOut (gdn2Step s₀ S) q, readOut (gdn2Step s₁ (gdn2Step s₀ S)) q] := rfl
   rw [hL, hR, chunkOut_len2_zero, chunkOut_len2_one]
 
-/-! Веха M1 (`C = 1`) в форме `chunkOuts` уже доказана в `ChunkEquiv.lean`
-как `wy_chunk_outs_len1` (в форме `chunkOut`). -/
+/-! Веха M1 (`C = 1`) доказана в `ChunkEquiv.lean` как `wy_chunk_outs_len1`
+(в форме `chunkOut`); общий случай `C` — `ChunkEquiv.wy_chunk_outs`, а его подъём
+на весь прогон — `ChunkEquiv.chunked_outs_eq_recurrent`. -/
 
 end SpatialIntel

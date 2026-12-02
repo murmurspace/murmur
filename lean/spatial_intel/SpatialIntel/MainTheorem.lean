@@ -20,6 +20,7 @@ import SpatialIntel.FpBounds
 | Часть | Теорема | Источник |
 |-------|---------|----------|
 | T2.MAIN | `chunked_eq_recurrent` — chunked WY-форма = рекуррентная | `ChunkEquiv.lean` |
+| T2.C | `wy_chunk_outs`, `chunked_outs_eq_recurrent` — intra-chunk выходы = `readOut` по рекуррентным состояниям | `ChunkEquiv.lean` |
 | T1.3 | `state_bound` — устойчивость state при `ρ < 1` | `StateBounds.lean` |
 | T3.1/T3.2 | `loop_bound`, `loop_causal` — рост и причинность rollout-а | `Loop.lean` |
 | T4.1 | `dca_init_identity` — DCA = id при init | `DCA.lean` |
@@ -29,19 +30,23 @@ import SpatialIntel.FpBounds
 
 ## Как части связываются в один statement
 
-Первые две части (`T2.MAIN` и `T1.3`) говорят про **один и тот же** объект — список
-чанков `cs` и начальный state `S₀`, поэтому они упакованы в Prop-структуру `GDN2Spec`.
+Первые три части (`T2.MAIN`, `T2.C` и `T1.3`) говорят про **один и тот же** объект —
+список чанков `cs` и начальный state `S₀`, поэтому они упакованы в Prop-структуру
+`GDN2Spec`.
 
 Пропозицию T2.MAIN приходится формулировать здесь явно (`ChunkedEqRecurrent`), потому
 что в Lean имя теоремы, применённое к аргументам, даёт *доказательство*, а не пропозицию:
 сослаться на «тип чужой теоремы» внутри `∧` нельзя (в позиции типа такое выражение
 не элаборируется). Своя формулировка совпадает с `ChunkEquiv.chunked_eq_recurrent`
-дословно, поэтому стыковка — это `chunked_eq_recurrent_bridge`, прямое применение T2.MAIN
-(ноль `sorry` в этом файле).
+дословно, поэтому стыковка — это `chunked_eq_recurrent_bridge`, прямое применение T2.MAIN.
+Так же устроена и T2.C: пропозиция `ChunkedOutsEqRecurrent` (выходы chunked-прогона
+`chunkedOuts` = `readOut` по рекуррентным состояниям для любого `q`) и мост
+`chunked_outs_eq_recurrent_bridge` — прямое применение `ChunkEquiv.chunked_outs_eq_recurrent`.
+Незакрытых мест в этом файле нет.
 
 Остальные части (`T3.1/T3.2`, `T4.1`, `L1`) — про обвязку (rollout `R` итераций блока,
 DCA-микширование слоёв и backward через суррогат); они входят в финальную конъюнкцию
-своими statement-ами и доказаны без `sorry`. Спецификация дифференциальной части (`L1`)
+своими statement-ами и доказаны полностью. Спецификация дифференциальной части (`L1`)
 упакована в Prop-структуру `RecomputeSpec` — по той же схеме, что `GDN2Spec`.
 
 Итог `gdn2_main_spec` — ровно то, что переносится в Rust/CubeCL-ядро:
@@ -95,21 +100,41 @@ theorem chunked_eq_recurrent_bridge (cs : List (Chunk dK dV)) (S₀ : State dK d
     ChunkedEqRecurrent cs S₀ :=
   chunked_eq_recurrent cs S₀
 
+/-- Пропозиция T2.C для всего прогона: **все** выходы chunked-реализации (`chunkedOuts`,
+`ChunkEquiv.lean`) совпадают с `readOut` по состояниям рекуррентного scan-а для любого
+запроса `q`.
+
+Это дословно стейтмент `ChunkEquiv.chunked_outs_eq_recurrent` (`chunkSteps cs` — тот же
+`flatMap id`); своя формулировка нужна по той же причине, что и `ChunkedEqRecurrent`:
+в позиции типа можно использовать пропозицию, а не имя теоремы. -/
+def ChunkedOutsEqRecurrent (cs : List (Chunk dK dV)) (S₀ : State dK dV) : Prop :=
+  ∀ q : Vec dK,
+    chunkedOuts cs q S₀ = (recurrent (chunkSteps cs) S₀).tail.map (fun S' => readOut S' q)
+
+/-- **Мост к T2.C** (`ChunkEquiv.chunked_outs_eq_recurrent`): формулировки совпадают
+дословно, поэтому мост — прямое применение T2.C для произвольного запроса `q`. -/
+theorem chunked_outs_eq_recurrent_bridge (cs : List (Chunk dK dV)) (S₀ : State dK dV) :
+    ChunkedOutsEqRecurrent cs S₀ :=
+  fun q => chunked_outs_eq_recurrent cs q S₀
+
 /-- Пакет спецификаций forward-pass-а: то, что должно быть верно про один проход по
 списку чанков `cs` из начального состояния `S₀` при параметрах устойчивости `ρ`, `B`.
 
 * `impl_eq_spec` — T2.MAIN: chunked-реализация = рекуррентная спецификация;
+* `outs_eq_spec` — T2.C: выходы chunked-реализации (`chunkOuts`) = `readOut` по
+  рекуррентным состояниям (для любого запроса `q`);
 * `state_bounded` — T1.3: действие любого состояния stream-а на запрос `q`
   ограничено `B/(1−ρ)·‖q‖`. -/
 structure GDN2Spec (cs : List (Chunk dK dV)) (S₀ : State dK dV) (ρ B : ℝ) : Prop where
-  /-- T2.MAIN: реализации (`chunkTransition`/`chunkOut`) = спецификация
-  (`gdn2Step`/`readOut`). -/
+  /-- T2.MAIN: реализация (`chunkTransition`) = спецификация (`gdn2Step`). -/
   impl_eq_spec : ChunkedEqRecurrent cs S₀
+  /-- T2.C: выходы chunked-реализации = `readOut` по состояниям рекуррентного scan-а. -/
+  outs_eq_spec : ChunkedOutsEqRecurrent cs S₀
   /-- T1.3: state ограничен в смысле действия на запрос. -/
   state_bounded : ∀ (t : ℕ) (q : EuclideanSpace ℝ dK),
     ‖readOut ((recurrent (chunkSteps cs) S₀).getD t 0) q‖ ≤ (B / (1 - ρ)) * ‖q‖
 
-/-- Композиция T2.MAIN и T1.3 над одним входом (список чанков + начальный state).
+/-- Композиция T2.MAIN, T2.C и T1.3 над одним входом (список чанков + начальный state).
 
 Гипотезы устойчивости берутся по «сплющенному» списку шагов `chunkSteps cs` — то есть
 по всем токенам всех чанков, ровно как их видит рекуррентная спецификация. -/
@@ -120,6 +145,7 @@ theorem gdn2_forward_spec (cs : List (Chunk dK dV)) (S₀ : State dK dV) (ρ B :
     (hS₀ : ∀ q : EuclideanSpace ℝ dK, ‖readOut S₀ q‖ ≤ (B / (1 - ρ)) * ‖q‖) :
     GDN2Spec cs S₀ ρ B where
   impl_eq_spec := chunked_eq_recurrent_bridge cs S₀
+  outs_eq_spec := chunked_outs_eq_recurrent_bridge cs S₀
   state_bounded t q := state_bound (chunkSteps cs) ρ B hρ hρ1 hB hE hW S₀ hS₀ t q
 
 end Forward
@@ -216,18 +242,22 @@ end Recompute
 
 1. `GDN2Spec.impl_eq_spec` (T2.MAIN, `chunked_eq_recurrent`) — chunked WY-реализация
    (`chunkedRun`) равна рекуррентной спецификации на `cs`/`S₀`;
-2. `GDN2Spec.state_bounded` (T1.3, `state_bound`) — при `ρ < 1` и границе записи `B`
+2. `GDN2Spec.outs_eq_spec` (T2.C, `wy_chunk_outs` + `chunked_outs_eq_recurrent`) — **все**
+   выходы chunked-реализации (`chunkedOuts`, т.е. `chunkOut` по каждой позиции каждого
+   чанка) совпадают с `readOut` по состояниям рекуррентного scan-а, для любого запроса `q`;
+3. `GDN2Spec.state_bounded` (T1.3, `state_bound`) — при `ρ < 1` и границе записи `B`
    `‖S_tᵀ q‖ ≤ B/(1−ρ)·‖q‖`;
-3. `loop_bound` (T3.1) — `R` итераций липшицева блока (`κ < 1`, смещение `C`) растут
+4. `loop_bound` (T3.1) — `R` итераций липшицева блока (`κ < 1`, смещение `C`) растут
    не быстрее `κ^R‖h₀‖ + C(1−κ^R)/(1−κ)`;
-4. `loop_causal` (T3.2) — rollout детерминирован (причинность по входам);
-5. `dca_init_identity` (T4.1) — DCA = identity при init-весах;
-6. `RecomputeSpec` (L1, `perf-plan` §5) — суррогат `⟨fwd₁ ·, grad⟩` и лосс `loss ∘ fwd₁`
+5. `loop_causal` (T3.2) — rollout детерминирован (причинность по входам);
+6. `dca_init_identity` (T4.1) — DCA = identity при init-весах;
+7. `RecomputeSpec` (L1, `perf-plan` §5) — суррогат `⟨fwd₁ ·, grad⟩` и лосс `loss ∘ fwd₁`
    дифференцируются одинаково (и это `⟨fderiv ℝ fwd₁ θ ·, grad⟩`), а пересчёт
    детерминированного forward-а (`fwd₂`) даёт тот же градиент.
 
-`sorry` в этом файле нет вообще: все компоненты — применения соответствующих теорем
-(`chunked_eq_recurrent_bridge` — прямое применение T2.MAIN). -/
+Заглушек в этом файле нет: все компоненты — применения соответствующих теорем
+(`chunked_eq_recurrent_bridge` — прямое применение T2.MAIN, `chunked_outs_eq_recurrent_bridge`
+— прямое применение T2.C). -/
 theorem gdn2_main_spec
     {dK dV : Type*} [Fintype dK] [Fintype dV] [DecidableEq dK] [DecidableEq dV]
     {H : Type*} [NormedAddCommGroup H] [NormedSpace ℝ H]
@@ -451,13 +481,14 @@ end TrilSolve
 
 Статус на момент сдачи: чисто (`propext`, `Classical.choice`, `Quot.sound`) у всех
 перечисленных ниже теорем — в том числе у `chunked_eq_recurrent_bridge → gdn2_forward_spec
-→ gdn2_*` (T2.MAIN закрыт) и у новых `gdn2_surrogate_grad_eq`, `gdn2_surrogate_grad`,
-`gdn2_recompute_eq_grad`, `gdn2_recompute_spec` (L1, `Recompute.lean`); `loop_causal` и
-`loopIter_causal` не зависят ни от каких аксиом, `ce_*` (L2–L5, `CE.lean`) — тоже
-`{propext, Classical.choice, Quot.sound}`. `sorryAx` в цепочках этого файла не
-возникает: единственный оставшийся в библиотеке `sorry`
-(`ChunkEquiv.wy_chunk_outs`, общий случай `C` для intra-chunk выходов) в эти цепочки не
-входит.
+→ gdn2_*` (T2.MAIN и T2.C закрыты) и у новых `gdn2_surrogate_grad_eq`,
+`gdn2_surrogate_grad`, `gdn2_recompute_eq_grad`, `gdn2_recompute_spec` (L1,
+`Recompute.lean`); `loop_causal` и `loopIter_causal` не зависят ни от каких аксиом,
+`ce_*` (L2–L5, `CE.lean`) — тоже `{propext, Classical.choice, Quot.sound}`.
+
+Незакрытых мест в библиотеке больше нет: последнее из них —
+`ChunkEquiv.wy_chunk_outs` (общий случай `C` для intra-chunk выходов) — доказано, так что
+аксиома-заглушка не возникает ни в одной из цепочек этого файла.
 -/
 
 #print axioms SpatialIntel.loop_bound
@@ -467,6 +498,12 @@ end TrilSolve
 #print axioms SpatialIntel.dca_init_identity
 #print axioms SpatialIntel.dca_init_identity'
 #print axioms SpatialIntel.chunked_eq_recurrent_bridge
+-- T2.C: общий случай `C` (intra-chunk выходы) и подъём на весь прогон
+#print axioms SpatialIntel.wy_chunk_outs
+#print axioms SpatialIntel.chunkOuts_append_singleton
+#print axioms SpatialIntel.chunkOut_incLast
+#print axioms SpatialIntel.chunked_outs_eq_recurrent
+#print axioms SpatialIntel.chunked_outs_eq_recurrent_bridge
 #print axioms SpatialIntel.gdn2_forward_spec
 #print axioms SpatialIntel.gdn2_rollout_spec
 #print axioms SpatialIntel.gdn2_dca_spec

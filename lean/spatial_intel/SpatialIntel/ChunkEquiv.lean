@@ -15,6 +15,14 @@ import SpatialIntel.ChunkAppend
   по списку через закон добавления шага `chunkTransition_append_singleton`
   (`ChunkAppend.lean`).
 * **T2.C** `wy_chunk_outs` — попарные intra-chunk выходы совпадают с рекуррентными.
+  Вехи: **M1** (`C=1`, `wy_chunk_outs_len1`), **M2** (`C=2`,
+  `ChunkOuts.wy_chunk_outs_len2`), общий `C` — доказано той же индукцией по списку через
+  закон добавления шага для выходов (`chunkOuts_append_singleton`, см. раздел «Общий
+  случай T2.C»): выходы старого префикса не меняются (`chunkOut_inc`), а выход нового шага
+  — это `readOut` состояния после него (`chunkOut_incLast`), потому что строка
+  `M'_n = U'_n − W'_n S` нового шага равна приращению записи `wv − e^g • (u ᵥ* S')`
+  (`ChunkAppend.chunkM_incLast`). На весь прогон T2.C поднята как
+  `chunked_outs_eq_recurrent`.
 * **T2.MAIN** `chunked_eq_recurrent` — `A ∘ B ∘ C`.
 
 Ориентация state (DeltaRule.lean): `S : Matrix dK dV ℝ`, шаг
@@ -660,7 +668,20 @@ theorem chunkOuts_append_singleton (c : Chunk dK dV) (s : Step dK dV) (q : Vec d
 /-- T2.C: попарные intra-chunk выходы совпадают с рекуррентными. -/
 theorem wy_chunk_outs (c : Chunk dK dV) (q : Vec dK) (S : State dK dV) :
     chunkOuts c q S = (recurrent c S).tail.map (fun S' => readOut S' q) := by
-  sorry
+  induction c using List.reverseRecOn generalizing S with
+  | nil => simp [chunkOuts, recurrent]
+  | append_singleton c s ih =>
+    -- `recurrent c S` всегда непуст (это `scanl`, он начинается с `S`)
+    have hne : recurrent c S ≠ [] := by
+      cases c with
+      | nil => simp [recurrent]
+      | cons a t => simp [recurrent]
+    -- хвост `scanl`-а по одношаговому чанку — ровно состояние после шага
+    have hsingle : ∀ X : State dK dV,
+        (recurrent [s] X).tail.map (fun S' => readOut S' q) = [readOut (gdn2Step s X) q] :=
+      fun X => rfl
+    rw [chunkOuts_append_singleton, ih, chunkOut_incLast, wy_chunk_state c S,
+      recurrent_append, List.tail_append_of_ne_nil hne, List.map_append, hsingle]
 
 /-- Вспомогательное к T2.MAIN: fold чанков = токенный fold по конкатенации. -/
 theorem chunkTransition_foldl_eq_token (cs : List (Chunk dK dV)) (S₀ : State dK dV) :
@@ -677,5 +698,32 @@ theorem chunked_eq_recurrent (cs : List (Chunk dK dV)) (S₀ : State dK dV) :
     cs.foldl (fun S c => chunkTransition c S) S₀
       = (recurrent (cs.flatMap id) S₀).getLast?.getD S₀ := by
   rw [recurrent_eq_scanl, List.getLast?_scanl, Option.getD_some, chunkTransition_foldl_eq_token]
+
+/-! ## T2.C для всего прогона (`chunked_outs_eq_recurrent`)
+
+T2.C, поднятая с одного чанка на весь прогон: список выходов chunked-реализации (по всем
+чанкам, с прокидыванием state через `chunkTransition`) — это ровно `readOut` по состояниям
+рекуррентного `scanl`-а по «сплющенному» списку токенов. Доказательство — индукция по
+списку чанков: `wy_chunk_outs` даёт совпадение на одном чанке, `recurrent_append` —
+склейку `scanl`-ов. -/
+
+/-- Выходы chunked-прогона (реализация): по каждому чанку — его `chunkOuts`, state
+прокидывается через `chunkTransition`. -/
+noncomputable def chunkedOuts : List (Chunk dK dV) → Vec dK → State dK dV → List (Vec dV)
+  | [], _, _ => []
+  | c :: cs, q, S => chunkOuts c q S ++ chunkedOuts cs q (chunkTransition c S)
+
+/-- **T2.C для прогона**: выходы chunked-реализации = `readOut` по рекуррентным состояниям. -/
+theorem chunked_outs_eq_recurrent (cs : List (Chunk dK dV)) (q : Vec dK) (S₀ : State dK dV) :
+    chunkedOuts cs q S₀ = (recurrent (cs.flatMap id) S₀).tail.map (fun S' => readOut S' q) := by
+  induction cs generalizing S₀ with
+  | nil => rfl
+  | cons c cs ih =>
+    have hne : recurrent c S₀ ≠ [] := by
+      cases c with
+      | nil => simp [recurrent]
+      | cons a t => simp [recurrent]
+    rw [chunkedOuts, ih, List.flatMap_cons, id_eq, recurrent_append,
+      List.tail_append_of_ne_nil hne, List.map_append, ← wy_chunk_state c S₀, wy_chunk_outs]
 
 end SpatialIntel
