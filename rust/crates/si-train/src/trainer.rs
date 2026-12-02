@@ -906,8 +906,16 @@ pub(crate) fn clip_gradients(
 /// Возвращает `NaN` вместо паники: вызывающий код обязан проверить
 /// конечность (см. [`TrainError::NonFinite`]).
 fn read_scalar(tensor: Tensor<1>) -> f64 {
-    let value: f32 = tensor.into_scalar::<f32>();
-    f64::from(value)
+    // `try_into_scalar` вместо `into_scalar`: при ошибке исполнения (например,
+    // OOM или развалившийся JIT-кернел) паника Burn прячет исходную причину,
+    // а нам нужен текст ошибки, чтобы понять, что именно не так на устройстве.
+    match tensor.try_into_scalar::<f32>() {
+        Ok(value) => f64::from(value),
+        Err(err) => {
+            tracing::error!(error = %err, "чтение скаляра лосса не удалось");
+            f64::NAN
+        }
+    }
 }
 
 #[cfg(test)]

@@ -262,10 +262,11 @@ pub fn run(args: BenchArgs) -> Result<()> {
         cfg.train.grad_accum,
         cfg.train.tokens_per_step()
     );
+    let trainable = params.trainable(&cfg.model);
     println!(
-        "параметры:     {:.1}M trainable / {:.1}M всего (vision {:.1}M)",
+        "параметры:     {:.1}M trainable / {:.1}M в графе (из них vision {:.1}M, заморожен)",
+        trainable as f64 / 1e6,
         params.total as f64 / 1e6,
-        (params.total + 0) as f64 / 1e6,
         params.vision as f64 / 1e6
     );
     println!(
@@ -298,7 +299,7 @@ pub fn run(args: BenchArgs) -> Result<()> {
     );
     println!(
         "токенов на параметр за горизонт: {:.1} (Chinchilla-ориентир ≈ 20)",
-        tokens_horizon / params.total as f64
+        tokens_horizon / trainable as f64
     );
     Ok(())
 }

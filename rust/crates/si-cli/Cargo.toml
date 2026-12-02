@@ -41,6 +41,9 @@ flex = ["burn/flex"]
 cpu = ["burn/cpu"]
 wgpu = ["burn/wgpu"]
 cuda = ["burn/cuda"]
+# Fusion-проход Burn склеивает элементwise-операции в один кернел: без него
+# маленькая модель упирается в накладные расходы на запуск ядер (MFU < 1%).
+fusion = ["burn/fusion"]
 
 [lints]
 workspace = true
