@@ -7,7 +7,15 @@ use burn::module::Module;
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
 
-use crate::nn::mlp_sealed::Kind;
+
+/// Схема feed-forward (внутренний перечень поддерживаемых вариантов).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// SwiGLU (три матрицы).
+    SwiGlu,
+    /// GELU (две матрицы).
+    Gelu,
+}
 
 /// SwiGLU / GELU MLP.
 #[derive(Module, Debug)]
@@ -59,20 +67,6 @@ impl<B: Backend> SwiGlu<B> {
                 self.down.forward(u)
             }
         }
-    }
-}
-
-mod mlp_sealed {
-    //! Внутренний enum, чтобы явно перечислить поддерживаемые схемы
-    //! (и не тащить в публичный API ничего лишнего).
-
-    /// Схема feed-forward.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Kind {
-        /// SwiGLU (три матрицы).
-        SwiGlu,
-        /// GELU (две матрицы).
-        Gelu,
     }
 }
 

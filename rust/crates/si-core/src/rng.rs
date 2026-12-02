@@ -111,7 +111,7 @@ impl SplitMix64 {
 ///
 /// Простое смешивание гарантирует, что потоки разных объектов не совпадают.
 pub fn derive_seed(root: u64, channel: u64, index: u64) -> u64 {
-    let mut r = SplitMix64::new(root ^ channel.wrapping_mul(0xD1B5_4A32_D192_ED03));
+    let r = SplitMix64::new(root ^ channel.wrapping_mul(0xD1B5_4A32_D192_ED03));
     r.state ^ index.wrapping_mul(0xA076_1D64_78BD_642F)
 }
 

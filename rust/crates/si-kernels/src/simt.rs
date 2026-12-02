@@ -227,8 +227,10 @@ mod tests {
         .unwrap();
         let q: Vec<f64> = (0..dk).map(|_| rng.uniform(-1.0, 1.0)).collect();
 
+        // Выход шага читается из состояния ПОСЛЕ записи (как в decode-ядре:
+        // `h += k v'ᵀ; o = hᵀq`), поэтому эталон — readOut обновлённого state.
         let reference = core::gdn2_step(&s, &s0).unwrap();
-        let ref_out = core::read_out(&s0, &q).unwrap();
+        let ref_out = core::read_out(&reference, &q).unwrap();
 
         let mut state = to_f32(s0.as_slice());
         let mut out = vec![0.0f32; dv];

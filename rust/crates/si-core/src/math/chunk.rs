@@ -310,13 +310,18 @@ pub fn chunk_equiv(chunks: &[Vec<Step>], s0: &Matrix, tol: f64) -> Result<()> {
 
 /// Выходы чанка против рекуррентной спецификации (для C = 1 и C = 2 доказано
 /// формально; общий случай — численная проверка, см. `STATUS.md`).
+///
+/// Важно про индексацию: выход шага `j` читается из состояния **после** записи
+/// шага `j` — ровно как в decode-ядре (`h += k v'ᵀ; o = hᵀq`) и как в
+/// `Chunk.chunkOut` (`e^{σ_j}(Sᵀq + Σ_{i≤j}(k̃_i·q)E_i)`, где вклад `i = j`
+/// уже включён). `recurrent` возвращает `scanl`-состояния с `S₀` в нулевой
+/// позиции, поэтому шагу `j` соответствует `states[j + 1]`.
 pub fn chunk_outs_equiv(chunk: &Chunk, q: &[f64], state: &Matrix, tol: f64) -> Result<()> {
     let chunked = chunk_outs(chunk, q, state)?;
     let states = crate::math::step::recurrent(chunk, state)?;
     let mut max_err = 0.0f64;
     for j in 0..chunk.len() {
-        // выход шага j считается по состоянию ПЕРЕД шагом j
-        let expect = crate::math::step::read_out(&states[j], q)?;
+        let expect = crate::math::step::read_out(&states[j + 1], q)?;
         for (a, b) in chunked.row(j).iter().zip(expect.iter()) {
             max_err = max_err.max((a - b).abs());
         }
