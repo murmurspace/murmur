@@ -56,7 +56,10 @@ pub fn beta_guard(k: &[f64], beta: f64) -> f64 {
         let n = l2(k);
         n * n
     };
-    if !(kk > 0.0) || !beta.is_finite() {
+    // Вырожденное направление (`‖k‖ = 0`, нефинитный `k`) — проекция в ноль:
+    // `kk.is_nan() || kk <= 0.0` в точности повторяет `!(kk > 0.0)` (NaN тоже
+    // отсекается), иначе `beta_max` стал бы NaN и `clamp` запаниковал.
+    if kk.is_nan() || kk <= 0.0 || !beta.is_finite() {
         return 0.0;
     }
     let beta_max = 2.0 / kk;
@@ -143,6 +146,7 @@ mod tests {
     #[test]
     fn decay_is_contraction_for_positive_a() {
         let g = log_decay(0.0, 1.0, 0.0, -20.0, 0.0);
-        assert!(g < 0.0 && g >= -20.0);
+        // `contains` = `g >= -20.0 && g < 0.0`; для NaN оба варианта дают `false`.
+        assert!((-20.0..0.0).contains(&g));
     }
 }

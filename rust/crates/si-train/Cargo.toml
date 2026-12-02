@@ -11,6 +11,12 @@ description = "Обучение SPATIAL INTELLIGENCE: SFT-шаг с grad-accum, 
 [dependencies]
 si-core = { workspace = true }
 si-model = { workspace = true }
+# Нужен ради [`si_eval::metrics::MemoryProbe`] и снимков пула
+# (`MemorySnapshot`, `pool_snapshot`): гигиена памяти шага и `StepStats` живут
+# в тренере, а измерение — в `si-eval`. Зависимость односторонняя:
+# `si-eval` НЕ зависит от `si-train` (оценка не должна тянуть тренер), поэтому
+# цикла нет.
+si-eval = { workspace = true }
 # `optim` (= burn-optim + autodiff) даёт `ModuleOptimizer`, `AdamWConfig`,
 # `GradientsParams`; `autodiff` — `Device::autodiff()`, `backward()`, `Gradients`.
 # `train` (Learner/SupervisedTraining) намеренно не включается: цикл свой.
@@ -22,6 +28,16 @@ tracing = { workspace = true }
 
 [features]
 default = []
+# R-T1 (rust/docs/perf-plan.md §2.1-b): chunked cross-entropy с суррогатным
+# (линеаризованным) backward — `src/loss_ce.rs`. **Выключено по умолчанию**:
+# математика доказана (Lean `CE.chunked_ce_eq`, `CE.ce_grad`, `CE.ce_grad_E`,
+# `Recompute.surrogate_grad_eq`) и эквивалентность проверена тестом, но
+# поведение шага меняется (два прохода головы, другой пик памяти), поэтому
+# включается осознанно на прогоне, а не «само». Откат = снять фичу: старый
+# `masked_cross_entropy` остаётся в дереве и в дефолтной сборке.
+# Тесты модуля собираются и без фичи (через `cfg(test)`), чтобы
+# `cargo test -p si-train` проверял математику всегда.
+ce_chunked = []
 # Оставлено для совместимости CLI; чекпоинты 0.22 пишутся burnpack (burn-store),
 # `FullPrecisionSettings` из 0.21 больше не существует.
 hf-settings = []

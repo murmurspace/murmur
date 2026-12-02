@@ -17,6 +17,12 @@
 //! Первое равенство проверяется тестами этого файла, второе — `si-cli verify-math`
 //! на реальной GPU.
 
+// Сигнатура здесь — это раскладка ядра: `state`, `out`, `q`, `k`, `u`, `wv`, `g`
+// и три длины идут отдельными параметрами ровно так же, как в `#[cube]`-версии
+// (`cuda/mod.rs`). Собирать их в структуру значило бы разойтись с контрактом
+// `LaunchArg`, поэтому «много аргументов» — следствие формы, а не небрежности.
+#![allow(clippy::too_many_arguments)]
+
 /// Рекуррентный шаг в раскладке ядра.
 ///
 /// * `state` — `[dk × dv]` row-major, обновляется на месте;
@@ -50,8 +56,7 @@ pub fn recurrent_step(
 
     // r[j] = e^g Σ_a u[a] S[a][j]
     let mut r = vec![0.0f32; dv];
-    for a in 0..dk {
-        let ua = u[a];
+    for (a, &ua) in u.iter().enumerate() {
         if ua == 0.0 {
             continue;
         }
@@ -65,8 +70,7 @@ pub fn recurrent_step(
     }
 
     // S[i][j] ← e^g S − k_i r_j + k_i wv_j   (как в ядре: один поток на (i,j))
-    for i in 0..dk {
-        let ki = k[i];
+    for (i, &ki) in k.iter().enumerate() {
         let row = i * dv;
         for j in 0..dv {
             state[row + j] = decay * state[row + j] - ki * r[j] + ki * wv[j];
@@ -77,8 +81,7 @@ pub fn recurrent_step(
     for o in out.iter_mut() {
         *o = 0.0;
     }
-    for i in 0..dk {
-        let qi = q[i];
+    for (i, &qi) in q.iter().enumerate() {
         if qi == 0.0 {
             continue;
         }
@@ -194,6 +197,129 @@ pub fn chunk_state_step(
     }
 }
 
+/// `(W, U) = (T Ũ, T V)` (Lean `Chunk.chunkWU`) в раскладке ядра.
+///
+/// * `t` — `[c × c]`, готовая `T = (I + N)^{-1}`;
+/// * `ut` — `[c × dk]` (`Ũ`), `v` — `[c × dv]` (`V`);
+/// * `w` — `[c × dk]`, `u` — `[c × dv]` (результат, row-major).
+///
+/// Порядок суммирования совпадает с `si_core::chunk_wu`: внешний индекс `i`,
+/// внутри — `l` по возрастанию (`Matrix::mul`, `matrix.rs:192-204`).
+/// Отдельного CUDA-ядра у этой операции нет: в `cuda::chunk_state_step` матрица
+/// `W` не materialize-ится, а `E = U − W S` считается тем же обходом `l`.
+pub fn chunk_wu(
+    w: &mut [f32],
+    u: &mut [f32],
+    t: &[f32],
+    ut: &[f32],
+    v: &[f32],
+    c: usize,
+    dk: usize,
+    dv: usize,
+) {
+    assert_eq!(t.len(), c * c);
+    assert_eq!(ut.len(), c * dk);
+    assert_eq!(v.len(), c * dv);
+    assert_eq!(w.len(), c * dk);
+    assert_eq!(u.len(), c * dv);
+
+    // W = T Ũ
+    for i in 0..c {
+        for a in 0..dk {
+            let mut acc = 0.0f32;
+            for l in 0..c {
+                acc += t[i * c + l] * ut[l * dk + a];
+            }
+            w[i * dk + a] = acc;
+        }
+    }
+    // U = T V
+    for i in 0..c {
+        for b in 0..dv {
+            let mut acc = 0.0f32;
+            for l in 0..c {
+                acc += t[i * c + l] * v[l * dv + b];
+            }
+            u[i * dv + b] = acc;
+        }
+    }
+}
+
+/// Выходы чанка `o_j` (Lean `Chunk.chunkOut`) в раскладке ядра.
+///
+/// Уравнение:
+/// ```text
+/// E_i = U_i − W_i S
+/// o_j = e^{σ_j} • (Sᵀ q + Σ_{i ≤ j} (k̃_i · q) E_i)
+/// ```
+///
+/// * `kt` — `[c × dk]` (`K̃`), `w` — `[c × dk]`, `u` — `[c × dv]`, `q` — `[dk]`,
+///   `sigma` — `[c]` (**включающая** префиксная сумма decay-ов),
+///   `state` — `[dk × dv]` (состояние **до** чанка), `outs` — `[c × dv]`.
+///
+/// Порядок совпадает с `si_core::chunk_outs`: `E` целиком, затем накопление
+/// `acc` по `i ≤ j` в возрастании `j`, внутри — возрастание `a`/`b`.
+pub fn chunk_out(
+    outs: &mut [f32],
+    kt: &[f32],
+    w: &[f32],
+    u: &[f32],
+    q: &[f32],
+    sigma: &[f32],
+    state: &[f32],
+    c: usize,
+    dk: usize,
+    dv: usize,
+) {
+    assert_eq!(kt.len(), c * dk);
+    assert_eq!(w.len(), c * dk);
+    assert_eq!(u.len(), c * dv);
+    assert_eq!(q.len(), dk);
+    assert_eq!(sigma.len(), c);
+    assert_eq!(state.len(), dk * dv);
+    assert_eq!(outs.len(), c * dv);
+
+    // E = U − W S  (c × dv)
+    let mut e = vec![0.0f32; c * dv];
+    for i in 0..c {
+        for b in 0..dv {
+            let mut ws = 0.0f32;
+            for a in 0..dk {
+                ws += w[i * dk + a] * state[a * dv + b];
+            }
+            e[i * dv + b] = u[i * dv + b] - ws;
+        }
+    }
+
+    // base_b = (Sᵀ q)_b — вклад состояния до чанка.
+    let mut base = vec![0.0f32; dv];
+    for a in 0..dk {
+        let qa = q[a];
+        if qa == 0.0 {
+            continue;
+        }
+        for b in 0..dv {
+            base[b] += state[a * dv + b] * qa;
+        }
+    }
+
+    // o_j = e^{σ_j}(base + Σ_{i ≤ j} (k̃_i·q) E_i)
+    let mut acc = vec![0.0f32; dv];
+    for j in 0..c {
+        let mut kq = 0.0f32;
+        for a in 0..dk {
+            kq += kt[j * dk + a] * q[a];
+        }
+        for b in 0..dv {
+            acc[b] += kq * e[j * dv + b];
+        }
+        let f = sigma[j].exp();
+        for b in 0..dv {
+            outs[j * dv + b] = f * (base[b] + acc[b]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +422,77 @@ mod tests {
 
         for (x, y) in a.iter().zip(reference.as_slice()) {
             assert!((*x as f64 - y).abs() < 1e-4, "{x} vs {y}");
+        }
+    }
+
+    /// `(W, U) = (T Ũ, T V)` ядра совпадает с `si_core::chunk_wu`.
+    #[test]
+    fn simt_chunk_wu_matches_core() {
+        let (c, dk, dv) = (5usize, 3usize, 4usize);
+        let mut rng = SplitMix64::new(31);
+        let steps: Vec<core::Step> = (0..c).map(|_| random_step(&mut rng, dk, dv)).collect();
+        let (ref_w, ref_u) = core::chunk_wu(&steps).unwrap();
+        let t = core::chunk_t_m(&steps).unwrap();
+        let ut = core::chunk_u_t(&steps).unwrap();
+        let v = core::chunk_val(&steps).unwrap();
+
+        let mut w = vec![0.0f32; c * dk];
+        let mut u = vec![0.0f32; c * dv];
+        chunk_wu(
+            &mut w,
+            &mut u,
+            &to_f32(t.as_slice()),
+            &to_f32(ut.as_slice()),
+            &to_f32(v.as_slice()),
+            c,
+            dk,
+            dv,
+        );
+
+        for (x, y) in w.iter().zip(ref_w.as_slice()) {
+            assert!((*x as f64 - y).abs() < 1e-4, "W: {x} vs {y}");
+        }
+        for (x, y) in u.iter().zip(ref_u.as_slice()) {
+            assert!((*x as f64 - y).abs() < 1e-4, "U: {x} vs {y}");
+        }
+    }
+
+    /// Выходы чанка ядра совпадают с `si_core::chunk_outs` (и с рекуррентным
+    /// `readOut` — это же и есть T2.C).
+    #[test]
+    fn simt_chunk_out_matches_core() {
+        let (c, dk, dv) = (4usize, 3usize, 2usize);
+        let mut rng = SplitMix64::new(37);
+        let steps: Vec<core::Step> = (0..c).map(|_| random_step(&mut rng, dk, dv)).collect();
+        let s0 = core::Matrix::from_vec(
+            dk,
+            dv,
+            (0..dk * dv).map(|_| rng.uniform(-1.0, 1.0)).collect(),
+        )
+        .unwrap();
+        let q: Vec<f64> = (0..dk).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        let reference = core::chunk_outs(&steps, &q, &s0).unwrap();
+
+        let (w, u) = core::chunk_wu(&steps).unwrap();
+        let kt = core::chunk_k_t(&steps).unwrap();
+        let sigma = to_f32(&core::cum_decay(&steps));
+
+        let mut outs = vec![0.0f32; c * dv];
+        chunk_out(
+            &mut outs,
+            &to_f32(kt.as_slice()),
+            &to_f32(w.as_slice()),
+            &to_f32(u.as_slice()),
+            &to_f32(&q),
+            &sigma,
+            &to_f32(s0.as_slice()),
+            c,
+            dk,
+            dv,
+        );
+
+        for (x, y) in outs.iter().zip(reference.as_slice()) {
+            assert!((*x as f64 - y).abs() < 1e-4, "o: {x} vs {y}");
         }
     }
 

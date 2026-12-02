@@ -6,12 +6,16 @@ import SpatialIntel.Chunk
 import SpatialIntel.ChunkEquiv
 import SpatialIntel.Loop
 import SpatialIntel.DCA
+import SpatialIntel.Recompute
+import SpatialIntel.CE
+import SpatialIntel.SolveTril
+import SpatialIntel.FpBounds
 
 /-!
 # MainTheorem — агрегатор всех теорем + axiom audit.
 
 Финальная формулировка проекта SPATIAL INTELLIGENCE (LEAN_PLAN.md §2) — конъюнкция
-четырёх независимых результатов, каждый из которых доказан в своём слое:
+пяти независимых результатов, каждый из которых доказан в своём слое:
 
 | Часть | Теорема | Источник |
 |-------|---------|----------|
@@ -19,6 +23,9 @@ import SpatialIntel.DCA
 | T1.3 | `state_bound` — устойчивость state при `ρ < 1` | `StateBounds.lean` |
 | T3.1/T3.2 | `loop_bound`, `loop_causal` — рост и причинность rollout-а | `Loop.lean` |
 | T4.1 | `dca_init_identity` — DCA = id при init | `DCA.lean` |
+| K1 (L6–L9) | `blockSolve_eq_chunkT`, `inv_grad`, `solve_bound` — блочный солвер `solve_tril`, его градиент `−T·dN·T` и граница роста | `SolveTril.lean`, `FpBounds.lean` |
+| L1 | `surrogate_grad_eq`, `recompute_eq_grad` — суррогатный backward = градиент лосса, recompute даёт тот же градиент | `Recompute.lean` |
+| L2–L5 | `lse_append`, `lse_blocks`, `chunked_ce_eq`, `ce_grad` — блочный logsumexp, chunked CE, градиент CE | `CE.lean` |
 
 ## Как части связываются в один statement
 
@@ -32,13 +39,15 @@ import SpatialIntel.DCA
 дословно, поэтому стыковка — это `chunked_eq_recurrent_bridge`, прямое применение T2.MAIN
 (ноль `sorry` в этом файле).
 
-Остальные части (`T3.1/T3.2`, `T4.1`) — про обвязку (rollout `R` итераций блока и
-DCA-микширование слоёв); они входят в финальную конъюнкцию своими statement-ами и
-доказаны без `sorry`.
+Остальные части (`T3.1/T3.2`, `T4.1`, `L1`) — про обвязку (rollout `R` итераций блока,
+DCA-микширование слоёв и backward через суррогат); они входят в финальную конъюнкцию
+своими statement-ами и доказаны без `sorry`. Спецификация дифференциальной части (`L1`)
+упакована в Prop-структуру `RecomputeSpec` — по той же схеме, что `GDN2Spec`.
 
 Итог `gdn2_main_spec` — ровно то, что переносится в Rust/CubeCL-ядро:
 реализация = спецификация, state ограничен при гипотезе сжатия, rollout растёт
-геометрически и причинен, DCA при init — тождество.
+геометрически и причинен, DCA при init — тождество, суррогатный backward (и recompute)
+даёт тот же градиент лосса, что и честный backward через `ℓ`.
 
 Аудит аксиом (`#print axioms`) — в конце файла: ожидаемый набор
 `{propext, Classical.choice, Quot.sound}` и ничего больше.
@@ -146,11 +155,64 @@ theorem gdn2_dca_spec (hs : L → H) (hlast : L) :
 
 end DCAInit
 
+/-! ## Часть 4: L1 — суррогатный backward ≡ градиент лосса (и recompute)
+
+`perf-plan` §5, строка L1. Обозначения: `fwd : E → F` — forward до точки приложения
+лосса (`E` — все переменные выше по графу), `loss : F → ℝ`, `grad : F` — градиент лосса
+в точке `fwd θ` (теорема Рисса–Фреше, `InnerProductSpace.toDual`), `surrogate fwd grad` —
+суррогат `t ↦ ⟨fwd t, grad⟩`.
+
+Пакет утверждает: (1) суррогат и настоящий лосс имеют один дифференциал (`surrogate_eq`);
+(2) этот дифференциал — сопряжённый оператор `⟨fderiv ℝ fwd θ ·, grad⟩` (`surrogate_grad`);
+(3) две реализации одного forward-а с общим значением и общей производной дают один и тот
+же градиент лосса (`recompute_eq`) — то есть пересчёт детерминированного forward-а
+(recompute) градиент не меняет. -/
+
+section Recompute
+
+variable {RE RF : Type*}
+variable [NormedAddCommGroup RE] [NormedSpace ℝ RE]
+variable [NormedAddCommGroup RF] [InnerProductSpace ℝ RF] [CompleteSpace RF]
+
+/-- Пакет спецификаций дифференциального слоя (L1, `perf-plan` §5): то, что разрешено
+использовать в `si-train` при суррогатном backward-е и сегментном рекомпьюте.
+
+* `surrogate_eq` — L1 (`surrogate_grad_eq`): `ℓ ∘ fwd` и суррогат `⟨fwd ·, grad⟩`
+  имеют один полный дифференциал в `θ`;
+* `surrogate_grad` — этот дифференциал равен `⟨fderiv ℝ fwd θ ·, grad⟩`;
+* `recompute_eq` — следствие (`recompute_eq_grad`): пересчёт детерминированного forward-а
+  (`fwd₂` вместо `fwd₁` при общих значении и производной) даёт тот же градиент. -/
+structure RecomputeSpec (fwd₁ fwd₂ : RE → RF) (loss : RF → ℝ) (grad : RF) (θ : RE) : Prop where
+  /-- L1: суррогат и лосс дифференцируются одинаково. -/
+  surrogate_eq : fderiv ℝ (fun t => loss (fwd₁ t)) θ = fderiv ℝ (surrogate fwd₁ grad) θ
+  /-- L1 в явной форме: дифференциал — это `⟨fderiv ℝ fwd₁ θ ·, grad⟩`. -/
+  surrogate_grad : fderiv ℝ (fun t => loss (fwd₁ t)) θ = surrogateFDeriv (fderiv ℝ fwd₁ θ) grad
+  /-- Следствие: recompute (другая реализация того же forward-а) — тот же градиент. -/
+  recompute_eq : fderiv ℝ (fun t => loss (fwd₁ t)) θ = fderiv ℝ (fun t => loss (fwd₂ t)) θ
+
+/-- Композиция L1 и следствия recompute над одним входом (forward + лосс + точка `θ`).
+Гипотезы — ровно из `Recompute.surrogate_grad_eq` и `Recompute.recompute_eq_grad`;
+`hval`/`hderiv` — обязательства реализации (одинаковое значение и одинаковая производная
+у двух реализаций одного forward-а), их необходимость доказана контрпримером
+`recompute_eq_grad_needs_deriv`. -/
+theorem gdn2_recompute_spec (fwd₁ fwd₂ : RE → RF) (loss : RF → ℝ) (grad : RF) (θ : RE)
+    (hf₁ : HasFDerivAt fwd₁ (fderiv ℝ fwd₁ θ) θ)
+    (hf₂ : HasFDerivAt fwd₂ (fderiv ℝ fwd₂ θ) θ)
+    (hloss : HasFDerivAt loss (InnerProductSpace.toDual ℝ RF grad) (fwd₁ θ))
+    (hval : fwd₁ θ = fwd₂ θ) (hderiv : fderiv ℝ fwd₁ θ = fderiv ℝ fwd₂ θ) :
+    RecomputeSpec fwd₁ fwd₂ loss grad θ where
+  surrogate_eq := surrogate_grad_eq fwd₁ loss grad θ hf₁ hloss
+  surrogate_grad := by
+    rw [surrogate_grad_eq fwd₁ loss grad θ hf₁ hloss, fderiv_surrogate fwd₁ grad θ hf₁]
+  recompute_eq := recompute_eq_grad fwd₁ fwd₂ loss grad θ hf₁ hf₂ hloss hval hderiv
+
+end Recompute
+
 /-! ## Финальная сборка -/
 
 /-- **Главная теорема формализации SPATIAL INTELLIGENCE.**
 
-Один statement, покрывающий все четыре слоя:
+Один statement, покрывающий все пять слоёв:
 
 1. `GDN2Spec.impl_eq_spec` (T2.MAIN, `chunked_eq_recurrent`) — chunked WY-реализация
    (`chunkedRun`) равна рекуррентной спецификации на `cs`/`S₀`;
@@ -159,14 +221,19 @@ end DCAInit
 3. `loop_bound` (T3.1) — `R` итераций липшицева блока (`κ < 1`, смещение `C`) растут
    не быстрее `κ^R‖h₀‖ + C(1−κ^R)/(1−κ)`;
 4. `loop_causal` (T3.2) — rollout детерминирован (причинность по входам);
-5. `dca_init_identity` (T4.1) — DCA = identity при init-весах.
+5. `dca_init_identity` (T4.1) — DCA = identity при init-весах;
+6. `RecomputeSpec` (L1, `perf-plan` §5) — суррогат `⟨fwd₁ ·, grad⟩` и лосс `loss ∘ fwd₁`
+   дифференцируются одинаково (и это `⟨fderiv ℝ fwd₁ θ ·, grad⟩`), а пересчёт
+   детерминированного forward-а (`fwd₂`) даёт тот же градиент.
 
 `sorry` в этом файле нет вообще: все компоненты — применения соответствующих теорем
 (`chunked_eq_recurrent_bridge` — прямое применение T2.MAIN). -/
 theorem gdn2_main_spec
     {dK dV : Type*} [Fintype dK] [Fintype dV] [DecidableEq dK] [DecidableEq dV]
     {H : Type*} [NormedAddCommGroup H] [NormedSpace ℝ H]
-    {L : Type*} [Fintype L] [DecidableEq L]
+    {L RE RF : Type*} [Fintype L] [DecidableEq L]
+    [NormedAddCommGroup RE] [NormedSpace ℝ RE]
+    [NormedAddCommGroup RF] [InnerProductSpace ℝ RF] [CompleteSpace RF]
     (cs : List (Chunk dK dV)) (S₀ : State dK dV) (ρ B : ℝ)
     (hρ : 0 ≤ ρ) (hρ1 : ρ < 1) (hB : 0 ≤ B)
     (hE : ∀ s ∈ chunkSteps cs, Real.exp s.g * (1 + l2 s.k * l2 s.u) ≤ ρ)
@@ -174,15 +241,22 @@ theorem gdn2_main_spec
     (hS₀ : ∀ q : EuclideanSpace ℝ dK, ‖readOut S₀ q‖ ≤ (B / (1 - ρ)) * ‖q‖)
     (Block : H → H) (κ C : ℝ) (hκ : 0 ≤ κ) (hκ1 : κ < 1)
     (hBlock : ∀ h, ‖Block h‖ ≤ κ * ‖h‖ + C)
-    (hs : L → H) (hlast : L) (R : ℕ) (h₀ h₁ h₂ : H) (heq : h₁ = h₂) :
+    (hs : L → H) (hlast : L) (R : ℕ) (h₀ h₁ h₂ : H) (heq : h₁ = h₂)
+    (fwd₁ fwd₂ : RE → RF) (loss : RF → ℝ) (grad : RF) (θ : RE)
+    (hf₁ : HasFDerivAt fwd₁ (fderiv ℝ fwd₁ θ) θ)
+    (hf₂ : HasFDerivAt fwd₂ (fderiv ℝ fwd₂ θ) θ)
+    (hloss : HasFDerivAt loss (InnerProductSpace.toDual ℝ RF grad) (fwd₁ θ))
+    (hval : fwd₁ θ = fwd₂ θ) (hderiv : fderiv ℝ fwd₁ θ = fderiv ℝ fwd₂ θ) :
     GDN2Spec cs S₀ ρ B ∧
       (‖loop Block R h₀‖ ≤ κ ^ R * ‖h₀‖ + C * (1 - κ ^ R) / (1 - κ)) ∧
       (loop Block R h₁ = loop Block R h₂) ∧
-      (dcaCombine (dcaInit hlast) hs = hs hlast) :=
+      (dcaCombine (dcaInit hlast) hs = hs hlast) ∧
+      RecomputeSpec fwd₁ fwd₂ loss grad θ :=
   ⟨gdn2_forward_spec cs S₀ ρ B hρ hρ1 hB hE hW hS₀,
     (gdn2_rollout_spec Block κ C hκ hκ1 hBlock R h₀ h₁ h₂ heq).1,
     (gdn2_rollout_spec Block κ C hκ hκ1 hBlock R h₀ h₁ h₂ heq).2,
-    gdn2_dca_spec hs hlast⟩
+    gdn2_dca_spec hs hlast,
+    gdn2_recompute_spec fwd₁ fwd₂ loss grad θ hf₁ hf₂ hloss hval hderiv⟩
 
 /-! ### Следствия «в чистом виде» (для переноса в ядро) -/
 
@@ -207,16 +281,183 @@ theorem gdn2_state_bound (cs : List (Chunk dK dV)) (S₀ : State dK dV) (ρ B : 
 
 end Corollaries
 
+/-! ### Следствия L1 «в чистом виде» -/
+
+section RecomputeCorollaries
+
+variable {RE RF : Type*}
+variable [NormedAddCommGroup RE] [NormedSpace ℝ RE]
+variable [NormedAddCommGroup RF] [InnerProductSpace ℝ RF] [CompleteSpace RF]
+
+/-- L1 без упаковки: суррогат и лосс дифференцируются в `θ` одинаково. -/
+theorem gdn2_surrogate_grad_eq (fwd : RE → RF) (loss : RF → ℝ) (grad : RF) (θ : RE)
+    (hf : HasFDerivAt fwd (fderiv ℝ fwd θ) θ)
+    (hloss : HasFDerivAt loss (InnerProductSpace.toDual ℝ RF grad) (fwd θ)) :
+    fderiv ℝ (fun t => loss (fwd t)) θ = fderiv ℝ (surrogate fwd grad) θ :=
+  surrogate_grad_eq fwd loss grad θ hf hloss
+
+/-- L1 в явной форме: дифференциал лосса — это `⟨fderiv ℝ fwd θ ·, grad⟩`. -/
+theorem gdn2_surrogate_grad (fwd : RE → RF) (loss : RF → ℝ) (grad : RF) (θ : RE)
+    (hf : HasFDerivAt fwd (fderiv ℝ fwd θ) θ)
+    (hloss : HasFDerivAt loss (InnerProductSpace.toDual ℝ RF grad) (fwd θ)) :
+    fderiv ℝ (fun t => loss (fwd t)) θ = surrogateFDeriv (fderiv ℝ fwd θ) grad := by
+  rw [surrogate_grad_eq fwd loss grad θ hf hloss, fderiv_surrogate fwd grad θ hf]
+
+/-- Следствие без упаковки (recompute): пересчёт детерминированного forward-а даёт тот же
+градиент лосса. -/
+theorem gdn2_recompute_eq_grad (fwd₁ fwd₂ : RE → RF) (loss : RF → ℝ) (grad : RF) (θ : RE)
+    (hf₁ : HasFDerivAt fwd₁ (fderiv ℝ fwd₁ θ) θ)
+    (hf₂ : HasFDerivAt fwd₂ (fderiv ℝ fwd₂ θ) θ)
+    (hloss : HasFDerivAt loss (InnerProductSpace.toDual ℝ RF grad) (fwd₁ θ))
+    (hval : fwd₁ θ = fwd₂ θ) (hderiv : fderiv ℝ fwd₁ θ = fderiv ℝ fwd₂ θ) :
+    fderiv ℝ (fun t => loss (fwd₁ t)) θ = fderiv ℝ (fun t => loss (fwd₂ t)) θ :=
+  recompute_eq_grad fwd₁ fwd₂ loss grad θ hf₁ hf₂ hloss hval hderiv
+
+end RecomputeCorollaries
+
+/-! ### Следствия L2–L5 «в чистом виде» (блок CE, `perf-plan` §5)
+
+Все тождества — **точные в ℝ**. Порядок слияния блоков и чанков в f32 задаётся
+инженерным контрактом (`tolerance` в `si-kernels/src/plan.rs`), а не формализацией
+IEEE-754 (см. docstring `CE.lean`).
+-/
+
+section CECorollaries
+
+/-- **L2** без упаковки: `lse (v ++ w) = lsePair (lse v) (lse w)` для непустых блоков. -/
+theorem ce_lse_append (v w : List ℝ) (hv : v ≠ []) (hw : w ≠ []) :
+    lse (v ++ w) = lsePair (lse v) (lse w) :=
+  lse_append v w hv hw
+
+/-- **L3** без упаковки: `lse` по склейке блоков = `fold₁ lsePair` по блокам (слияние
+слева направо). -/
+theorem ce_lse_blocks (bs : List (List ℝ)) (hne : ∀ b ∈ bs, 0 < sumExp b) :
+    lse bs.flatten = lseMerge (bs.map lse) :=
+  lse_blocks bs hne
+
+/-- **L3** в устойчивой форме `(m, s)`: `m + log s` свёртки равен `lse` склейки блоков. -/
+theorem ce_lse_blocks_stable (bs : List (List ℝ)) (hne : ∀ b ∈ bs, 0 < sumExp b) :
+    (msMerge bs).1 + Real.log (msMerge bs).2 = lse bs.flatten :=
+  msMerge_eq_lse bs hne
+
+/-- **L4**: средний CE не зависит ни от разбиения суммы по токенам на чанки, ни от
+разбиения словаря на блоки. -/
+theorem ce_chunked_eq (chunks : List (List Token))
+    (hne : ∀ t ∈ chunks.flatten, ∀ b ∈ t.1, 0 < sumExp b) :
+    ceLossChunked chunks = ceLossFlat chunks :=
+  chunked_ce_eq chunks hne
+
+/-- **L5** (функциональная форма): дифференциал CE по `h` есть
+`weighted ((softmax (E h) − onehot y)ᵀ E)`. -/
+theorem ce_grad_fderiv {ι n : Type*} [Fintype ι] [DecidableEq ι] [Fintype n]
+    (E : n → ι → ℝ) (y : ι)
+    (h : n → ℝ) (hz : 0 < sumExpF (logits E h)) :
+    fderiv ℝ (fun h => lseVec (logits E h) - logits E h y) h = weighted (ceGrad E y h) :=
+  ce_grad E y h hz
+
+/-- **L5** (поточечно, «матричная» запись из `perf-plan` §5):
+`∇_h (lse (E h) − (E h)_y) · v = Σ_i ((softmax (E h) − onehot y)ᵀ E)_i v_i`. -/
+theorem ce_grad_matrix {ι n : Type*} [Fintype ι] [DecidableEq ι] [Fintype n]
+    (E : n → ι → ℝ) (y : ι)
+    (h v : n → ℝ) (hz : 0 < sumExpF (logits E h)) :
+    fderiv ℝ (fun h => lseVec (logits E h) - logits E h y) h v
+      = ∑ i, (∑ j, (softmax (logits E h) j - oneHot y j) * E i j) * v i :=
+  ce_grad_apply E y h v hz
+
+/-- **L5** (градиент по весам головы, `dE`): `∂L/∂E_{i j} = (p_j − δ_{j y}) h_i`, то есть
+`dL(E)[D] = Σ_i Σ_j (p_j − δ_{j y}) h_i D_{i j}`. -/
+theorem ce_grad_dE {ι n : Type*} [Fintype ι] [DecidableEq ι] [Fintype n]
+    (E : n → ι → ℝ) (y : ι) (h : n → ℝ) (hz : 0 < sumExpF (logits E h))
+    (D : n → ι → ℝ) :
+    fderiv ℝ (fun E => lseVec (logits E h) - logits E h y) E D
+      = ∑ i, ∑ j, (softmax (logits E h) j - oneHot y j) * h i * D i j :=
+  SpatialIntel.ce_grad_E E y h hz D
+
+/-- **L5**, невырожденность: на конкретном примере градиент равен `−1/(1+e) ≠ 0`
+(утверждение не «0 = 0»). -/
+theorem ce_grad_nonzero :
+    ceGrad (n := Fin 1) (E := fun _ j => if j = true then (0 : ℝ) else 1) false
+        (fun _ => 1) 0
+      = -(1 / (1 + Real.exp 1)) :=
+  ce_grad_example
+
+end CECorollaries
+
+
+/-! ## Часть 6: ядро `solve_tril` (L6–L7–L9) — блочный ход, градиент, граница роста
+
+Это спецификация кастомной операции K1 (`rust/docs/perf-plan.md` §5): блочная
+подстановка `blockSolve` (16×16-подблоки, рекурсия по блочным строкам) вместо
+`Matrix.inv`, её тождество с нильпотентной суммой `chunkT N = Σ_{l<C}(−N)^l` (L6),
+производная `dN ↦ −T·dN·T` с формулой ручного backward `dN = −TᵀGTᵀ` (L7) и граница
+роста `‖T‖ ≤ Σ‖N‖^l` (L9, отсутствие `Inf` в f32-ядре).
+-/
+
+section TrilSolve
+
+variable {m b : ℕ}
+
+/-- Пакет спецификаций ядра `solve_tril` (K1) на строго нижней блочной `N`:
+L6 (тождество блочной подстановки и геометрической суммы), L7 (производная и её
+сопряжённая форма для ручного backward), L9 (граница роста `T`). -/
+structure TrilSolveSpec (N dN G : Matrix (Fin m × Fin b) (Fin m × Fin b) ℝ)
+    (ρ : SubmultNorm (Matrix (Fin m × Fin b) (Fin m × Fin b) ℝ)) : Prop where
+  /-- L6: блочная подстановка равна `Σ_{l<C} (−N)^l`. -/
+  block_eq_chunkT : blockSolve N = chunkT N
+  /-- L6: `(1 + N) · blockSolve N = 1` (обратная без `Matrix.inv`). -/
+  one_add_mul : (1 + N) * blockSolve N = 1
+  /-- L7: производная `N ↦ (1+N)⁻¹` по направлению `dN` равна `dN ↦ −T·dN·T`. -/
+  grad : ∀ i j : Fin m × Fin b,
+    HasDerivAt (fun t : ℝ => chunkT (N + t • dN) i j) (-(chunkT N * dN * chunkT N) i j) 0
+  /-- L7 (следствие для реализации): `⟨G, dT⟩ = ⟨−Tᵀ·G·Tᵀ, dN⟩`. -/
+  adjoint : (∑ i, ∑ j, G i j * (-(chunkT N * dN * chunkT N)) i j)
+    = ∑ i, ∑ j, (-((chunkT N)ᵀ * G * (chunkT N)ᵀ)) i j * dN i j
+  /-- L9: `‖chunkT N‖ ≤ Σ_{l<C} ‖N‖^l` — без условий обратимости. -/
+  bound : ρ.nrm (chunkT N)
+    ≤ ∑ l ∈ Finset.range (Fintype.card (Fin m × Fin b)), ρ.nrm N ^ l
+
+/-- **Спецификация `solve_tril` (K1): L6 ∧ L7 ∧ L9.** Гипотезы — только строгая
+нижнетреугольность `N` (KKT-матрица чанка) и `dN` (касательное пространство);
+`ρ` — любая субмультипликативная норма с `‖1‖ ≤ 1` (операторная), см. `FpBounds.lean`. -/
+theorem gdn2_solve_tril_spec (N dN G : Matrix (Fin m × Fin b) (Fin m × Fin b) ℝ)
+    (hN : ∀ i j, ¬ blkLt j i → N i j = 0) (hdN : ∀ i j, ¬ blkLt j i → dN i j = 0)
+    (ρ : SubmultNorm (Matrix (Fin m × Fin b) (Fin m × Fin b) ℝ)) :
+    TrilSolveSpec N dN G ρ where
+  block_eq_chunkT := blockSolve_eq_chunkT N hN
+  one_add_mul := one_add_mul_blockSolve N hN
+  grad := inv_grad N dN hN hdN
+  adjoint := inv_grad_adjoint N dN G
+  bound := solve_bound ρ N
+
+/-- Следствие «в чистом виде»: обратная через блочную подстановку совпадает с
+нильпотентной суммой — то, что ядро `solve_tril` считает вместо `solve_unit_lower`. -/
+theorem gdn2_blockSolve_eq_chunkT (N : Matrix (Fin m × Fin b) (Fin m × Fin b) ℝ)
+    (hN : ∀ i j, ¬ blkLt j i → N i j = 0) : blockSolve N = chunkT N :=
+  blockSolve_eq_chunkT N hN
+
+/-- Следствие «в чистом виде»: градиент обратной в форме ручного backward
+(`dN = −TᵀGTᵀ`) — ровно то, что переносится в `K-T3`. -/
+theorem gdn2_inv_grad_adjoint (N dN G : Matrix (Fin m × Fin b) (Fin m × Fin b) ℝ) :
+    (∑ i, ∑ j, G i j * (-(chunkT N * dN * chunkT N)) i j)
+      = ∑ i, ∑ j, (-((chunkT N)ᵀ * G * (chunkT N)ᵀ)) i j * dN i j :=
+  inv_grad_adjoint N dN G
+
+end TrilSolve
+
 /-! ## Axiom audit
 
 `#print axioms` печатается при сборке. Для каждой теоремы ожидается подмножество
 `{propext, Classical.choice, Quot.sound}`.
 
-Статус на момент сдачи: чисто (`propext`, `Classical.choice`, `Quot.sound`) у `loop_*`,
-`dca_*`, `gdn2_rollout_spec`, `gdn2_dca_spec`. `sorryAx` в цепочке
-`chunked_eq_recurrent_bridge → gdn2_forward_spec → gdn2_*` наследуется **не из этого
-файла**, а из `ChunkEquiv.chunked_eq_recurrent` (T2.MAIN ещё не закрыт его кодером);
-после закрытия T2.MAIN аудит станет чистым автоматически, без правки MainTheorem.
+Статус на момент сдачи: чисто (`propext`, `Classical.choice`, `Quot.sound`) у всех
+перечисленных ниже теорем — в том числе у `chunked_eq_recurrent_bridge → gdn2_forward_spec
+→ gdn2_*` (T2.MAIN закрыт) и у новых `gdn2_surrogate_grad_eq`, `gdn2_surrogate_grad`,
+`gdn2_recompute_eq_grad`, `gdn2_recompute_spec` (L1, `Recompute.lean`); `loop_causal` и
+`loopIter_causal` не зависят ни от каких аксиом, `ce_*` (L2–L5, `CE.lean`) — тоже
+`{propext, Classical.choice, Quot.sound}`. `sorryAx` в цепочках этого файла не
+возникает: единственный оставшийся в библиотеке `sorry`
+(`ChunkEquiv.wy_chunk_outs`, общий случай `C` для intra-chunk выходов) в эти цепочки не
+входит.
 -/
 
 #print axioms SpatialIntel.loop_bound
@@ -231,6 +472,38 @@ end Corollaries
 #print axioms SpatialIntel.gdn2_dca_spec
 #print axioms SpatialIntel.gdn2_chunked_run_eq_recurrent
 #print axioms SpatialIntel.gdn2_state_bound
+-- L1 (`Recompute.lean`): сами леммы слоя, включая контрпример необходимости `hderiv`
+#print axioms SpatialIntel.surrogate_grad_eq
+#print axioms SpatialIntel.fderiv_surrogate
+#print axioms SpatialIntel.fderiv_surrogate_apply
+#print axioms SpatialIntel.recompute_eq_grad
+#print axioms SpatialIntel.recompute_eq_grad_needs_deriv
+#print axioms SpatialIntel.gdn2_surrogate_grad_eq
+#print axioms SpatialIntel.gdn2_surrogate_grad
+#print axioms SpatialIntel.gdn2_recompute_eq_grad
+#print axioms SpatialIntel.gdn2_recompute_spec
 #print axioms SpatialIntel.gdn2_main_spec
+#print axioms SpatialIntel.ce_lse_append
+#print axioms SpatialIntel.ce_lse_blocks
+#print axioms SpatialIntel.ce_lse_blocks_stable
+#print axioms SpatialIntel.ce_chunked_eq
+#print axioms SpatialIntel.ce_grad_fderiv
+#print axioms SpatialIntel.ce_grad_matrix
+#print axioms SpatialIntel.ce_grad_nonzero
+#print axioms SpatialIntel.ce_grad_dE
+#print axioms SpatialIntel.chunked_ce_eq
+#print axioms SpatialIntel.ce_grad
+
+-- L6–L7–L9 (`SolveTril.lean`, `FpBounds.lean`): ядро `solve_tril` (K1)
+#print axioms SpatialIntel.blockSolve_eq_chunkT
+#print axioms SpatialIntel.one_add_mul_blockSolve
+#print axioms SpatialIntel.inv_grad
+#print axioms SpatialIntel.chunkT_add_smul
+#print axioms SpatialIntel.inv_grad_adjoint
+#print axioms SpatialIntel.solve_bound
+#print axioms SpatialIntel.solve_bound_geometric
+#print axioms SpatialIntel.gdn2_solve_tril_spec
+#print axioms SpatialIntel.gdn2_blockSolve_eq_chunkT
+#print axioms SpatialIntel.gdn2_inv_grad_adjoint
 
 end SpatialIntel

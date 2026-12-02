@@ -7,13 +7,34 @@ license.workspace = true
 description = "SPATIAL INTELLIGENCE: fused CUDA-ядра GDN-2 (CubeCL) + SIMT-эталоны их раскладки"
 
 [dependencies]
+# `si-core` — эталон f64: `op::solve_tril_f64` вызывает `chunkT` напрямую,
+# `simt`-тесты сверяют с ним формулы раскладки.
+# Burn здесь намеренно НЕТ: крейт низкоуровневый (si-core + cubecl), а
+# tensor-адаптеры (`SiOps` и реализации на бэкендах) — уровень `si-model`.
 si-core = { workspace = true }
 cubecl = { workspace = true, optional = true }
 
 [features]
 default = []
-# Собирает `#[cube]`-ядра и launcher-glue. Требует CUDA-рантайм cubecl.
-cuda = ["dep:cubecl"]
+# Собирает `#[cube]`-ядра и launcher-glue под CUDA.
+#
+# Сабфичи cubecl 0.11.4 (`cuda`, `cpu`, `wgpu`, `hip`, `metal`, `std`, `stdlib`):
+#   * `cuda`   — тянет `cubecl-cuda` (nvrtc/PTX-генерация + CUDA-клиент).
+#                Без неё дерево ядер компилируется, но `Client`, на котором
+#                ядро реально исполняется, собрать не из чего;
+#   * `std`    — `cubecl-core/std` и `cubecl-cuda?/std` (ошибки/`io`).
+# `stdlib` (cubecl-std: `throughput`-пробы, `tensor`-views) здесь не нужен:
+# ядра не обращаются к `cubecl::std`, а при сборке из `si-cli` он и так
+# включён через `burn/cuda` (feature-унификация на весь граф).
+#
+# Замечание по политике: cubecl документирует «kernel library depends on this
+# crate with no runtime feature on», т.е. сами ядра рантайма не требуют.
+# Рантайм нужен вызывающему (launcher). Здесь он включён осознанно, чтобы
+# `--features cuda` означало «всё для CUDA» и не собиралось наполовину;
+# цена — `cubecl-cuda`/`cudarc` в сборке (нужен `CUDA_PATH`). Если понадобится
+# CUDA-free сборка ядер, достаточно `cuda = ["dep:cubecl"]`
+# (см. `docs/perf-kernels-port.md`, раздел «фичи»).
+cuda = ["dep:cubecl", "cubecl/cuda", "cubecl/std"]
 
 [lints]
 workspace = true

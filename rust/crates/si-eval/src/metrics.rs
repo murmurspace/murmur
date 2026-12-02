@@ -22,6 +22,7 @@
 
 use std::collections::BTreeMap;
 
+use burn::tensor::Device;
 use serde::{Deserialize, Serialize};
 use si_core::config::{ModelConfig, MlpKind};
 
@@ -320,6 +321,181 @@ impl MemoryProbe for NoMemoryProbe {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Память пула устройства (без CUDA-специфичных зависимостей)
+// ---------------------------------------------------------------------------
+
+/// Снимок состояния аллокатора Burn — то, что видно **без** `cudarc`.
+///
+/// Источники (burn 0.22.1, [`Device`]):
+///
+/// * `Device::memory_pool_usage()` — [`bytes_in_use`](Self::bytes_in_use),
+///   [`bytes_reserved`](Self::bytes_reserved),
+///   [`bytes_padding`](Self::bytes_padding),
+///   [`number_allocs`](Self::number_allocs);
+/// * `Device::memory_pool_report()` — `pages_peak` и `page_size` по каждому
+///   «страничному» пулу; у адаптивной раскладки пулов несколько и размеры
+///   страниц разные, поэтому суммируется `pages_peak · page_size`
+///   ([`pages_peak_bytes`](Self::pages_peak_bytes)).
+///
+/// Почему не `cuMemGetInfo`: `cudarc` в дереве есть, но только транзитивно
+/// (зависимость `cubecl-cuda`), а прямых зависимостей от CUDA у `si-eval`
+/// и `si-train` нет — тянуть его ради одного числа значит сломать контракт
+/// «метрики без CUDA» (perf-mem-ce §3). Поэтому [`pool_snapshot`] возвращает
+/// `Option`: `None` = «бэкенд не отчитывается» (например `flex`), и в отчёте
+/// это должно остаться `null`, а не нулём.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct MemorySnapshot {
+    /// Число живых аллокаций.
+    pub number_allocs: u64,
+    /// Байт в живых аллокациях, без паддинга.
+    pub bytes_in_use: u64,
+    /// Байт паддинга внутри живых аллокаций.
+    pub bytes_padding: u64,
+    /// Всего зарезервировано на устройстве: `bytes_in_use` + страницы под
+    /// повторное использование.
+    pub bytes_reserved: u64,
+    /// `Σ pages_peak · page_size` по страничным пулам — пик «страничного»
+    /// объёма за всю жизнь пулов.
+    pub pages_peak_bytes: u64,
+}
+
+impl MemorySnapshot {
+    /// Пик удержанного объёма: `max(bytes_reserved, pages_peak_bytes)`.
+    ///
+    /// `bytes_reserved` — что пул держит сейчас, `pages_peak_bytes` — самое
+    /// большое, что он держал когда-либо. Для отчёта «пик VRAM» нужен максимум
+    /// из двух: после `memory_cleanup()` первое падает, второе остаётся
+    /// историей прогона.
+    pub fn peak_bytes(&self) -> u64 {
+        self.bytes_reserved.max(self.pages_peak_bytes)
+    }
+
+    /// Доля паддинга в зарезервированном объёме (`0.0` — пул ничего не держит).
+    ///
+    /// Это индикатор фрагментации: padding растёт, когда пул нарезает страницы
+    /// под разнородные размеры аллокаций (perf-mem-ce §1.1).
+    pub fn padding_share(&self) -> f64 {
+        if self.bytes_reserved == 0 {
+            0.0
+        } else {
+            self.bytes_padding as f64 / self.bytes_reserved as f64
+        }
+    }
+}
+
+/// Минимальный запас свободной VRAM перед шагом обучения — 768 MiB.
+///
+/// perf-plan §2.1(e): ниже порога шаг не начинается, потому что первый же
+/// крупный forward-буфер (активации `[B·S, d]` плюс выходная голова) упирается
+/// в `device allocation failed`, а вторая неудача аллокатора — уже фатальная
+/// (perf-mem-ce §1.3: первая спасается `make_room()`, вторая возвращает ошибку).
+pub const MIN_FREE_BYTES_BEFORE_STEP: u64 = 768 * 1024 * 1024;
+
+/// Бюджет VRAM процесса по умолчанию — 6.5 GiB.
+///
+/// perf-plan §0: при ~7.1 GiB свободных на RTX 4060 Ti бюджет прогона — 6.5 GiB.
+/// Burn 0.22 не отдаёт наружу объём карты (единственный бюджет аллокатора —
+/// `MemoryDeviceProperties::max_memory`, а он равен `cuDeviceTotalMem`, то есть
+/// **всему** объёму, а не свободному; perf-mem-ce §1.1), поэтому «свободно»
+/// считается как `бюджет − bytes_reserved`. Бюджет переопределяется тренером
+/// (`Trainer::set_memory_budget_bytes`) для карт другого размера.
+pub const DEFAULT_MEMORY_BUDGET_BYTES: u64 = 6_979_321_856;
+
+/// Порог детектора утечки: рост `bytes_reserved` больше чем на 5 %.
+///
+/// perf-plan §2.1(d6): реальная утечка выглядит именно так — при неизменных
+/// формах батча зарезервированный объём растёт шаг за шагом (perf-mem-ce §6.5).
+pub const LEAK_GROWTH_RATIO: f64 = 0.05;
+
+/// Свободный остаток по меркам бюджета: `бюджет − bytes_reserved`, не меньше нуля.
+///
+/// Насыщающее вычитание обязательно: пул может держать больше бюджета
+/// (например, при смене бюджета на меньший), и «минус свободного» не должен
+/// превращаться в огромное `u64`.
+pub fn free_bytes(snapshot: &MemorySnapshot, budget_bytes: u64) -> u64 {
+    budget_bytes.saturating_sub(snapshot.bytes_reserved)
+}
+
+/// Запас бюджета под следующий шаг: `бюджет − peak_bytes`.
+///
+/// Именно этот запас проверяет предохранитель шага, а не `free_bytes`: после
+/// `memory_cleanup()` «свободно сейчас» (`бюджет − bytes_reserved`) выглядит
+/// большим, но следующий шаг снова дойдёт до исторического пика пула
+/// (`pages_peak_bytes`). Оценка по [`MemorySnapshot::peak_bytes`] не позволяет
+/// предохранителю обмануть самого себя.
+///
+/// **Ограничение:** `pages_peak_bytes` считается только по «страничным» пулам;
+/// крупные аллокации, владеющие своей страницей, в отчёт не попадают
+/// (perf-mem-ce §3). Поэтому пик процесса всё равно надо сверять с данными
+/// драйвера (`nvidia-smi`/`total − free`), как в критериях perf-plan §7.
+pub fn headroom_bytes(snapshot: &MemorySnapshot, budget_bytes: u64) -> u64 {
+    budget_bytes.saturating_sub(snapshot.peak_bytes())
+}
+
+/// Правило детектора утечки: вырос ли `bytes_reserved` относительно базы.
+///
+/// База берётся после прогрева (пулы вырастают под реальные формы и
+/// перестают расти). Пустая база утечкой не считается — рост с нуля означает
+/// первый прогрев, а не утечку. Нефинитный или неположительный допуск
+/// выключает правило.
+pub fn reserved_growth_exceeds(baseline_bytes: u64, current_bytes: u64, ratio: f64) -> bool {
+    if baseline_bytes == 0 || !ratio.is_finite() || ratio <= 0.0 {
+        return false;
+    }
+    let growth = (current_bytes as f64 - baseline_bytes as f64) / baseline_bytes as f64;
+    growth > ratio
+}
+
+/// Снять текущее состояние пула устройства (`None` — бэкенд не отчитывается).
+///
+/// Вызывать имеет смысл **на границах шага** (`memory_cleanup` → снимок), а не в
+/// середине backward: отчёт сам по себе синхронизирует пул и стоит времени.
+pub fn pool_snapshot(device: &Device) -> Option<MemorySnapshot> {
+    let usage = device.memory_pool_usage()?;
+    let pages_peak_bytes = device
+        .memory_pool_report()
+        .unwrap_or_default()
+        .iter()
+        .map(|pool| pool.pages_peak.saturating_mul(pool.page_size))
+        .sum();
+    Some(MemorySnapshot {
+        number_allocs: usage.number_allocs,
+        bytes_in_use: usage.bytes_in_use,
+        bytes_padding: usage.bytes_padding,
+        bytes_reserved: usage.bytes_reserved,
+        pages_peak_bytes,
+    })
+}
+
+/// [`MemoryProbe`] поверх пула Burn: пик — [`MemorySnapshot::peak_bytes`].
+///
+/// Держит ссылку на устройство, а не снимок: чтение происходит при каждом
+/// обращении, поэтому проба видит актуальное состояние пула, а не состояние на
+/// момент создания. Имя источника (`burn-pool`) попадает в отчёт рядом с
+/// числом, чтобы было видно, что это счётчик аллокатора, а не `cuMemGetInfo`.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolMemoryProbe<'a> {
+    device: &'a Device,
+}
+
+impl<'a> PoolMemoryProbe<'a> {
+    /// Проба для указанного устройства.
+    pub fn new(device: &'a Device) -> Self {
+        Self { device }
+    }
+}
+
+impl MemoryProbe for PoolMemoryProbe<'_> {
+    fn peak_bytes(&self) -> Option<u64> {
+        pool_snapshot(self.device).map(|snapshot| snapshot.peak_bytes())
+    }
+
+    fn name(&self) -> &'static str {
+        "burn-pool"
+    }
+}
+
 /// Разложение оценки FLOPs по источникам (forward-проход).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct FlopsBreakdown {
@@ -346,14 +522,6 @@ pub struct FlopsBreakdown {
 /// вывести его из `DcaConfig` без реализации GRN-v3 дало бы ложную точность.
 pub const DCA_OVERHEAD_SHARE: f64 = 0.005;
 
-/// FLOPs на токен для одного блока указанного типа.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct BlockFlops {
-    gdn2: f64,
-    attention: f64,
-    mlp: f64,
-}
-
 /// Число MAC-ов, умноженное на 2 (одна операция = 1 multiply + 1 add).
 fn linear_flops(in_dim: usize, out_dim: usize) -> f64 {
     2.0 * in_dim as f64 * out_dim as f64
@@ -373,7 +541,7 @@ fn mlp_flops(cfg: &ModelConfig) -> f64 {
 
 /// FLOPs GDN-2-микшера на токен (без loop-множителя).
 fn gdn2_flops_per_token(cfg: &ModelConfig) -> f64 {
-    let d = cfg.d_model as usize;
+    let d = cfg.d_model;
     let g = &cfg.gdn;
     let mut flops = 4.0 * linear_flops(d, d); // q, k, v, o
     if g.output_gate {
@@ -725,5 +893,84 @@ mod tests {
             Some(RTX_4060TI_BF16_PEAK_FLOPS),
         );
         assert!(with_peak.mfu.is_some_and(|m| m > 0.0 && m < 1.0));
+    }
+
+    #[test]
+    fn memory_snapshot_peak_takes_max_of_reserved_and_pages() {
+        // Пул держит 100 байт, но страничный пик был 300: пик — 300.
+        let snap = MemorySnapshot {
+            bytes_reserved: 100,
+            pages_peak_bytes: 300,
+            ..Default::default()
+        };
+        assert_eq!(snap.peak_bytes(), 300);
+        // После очистки страницы ушли, а «сейчас» больше пика быть не может —
+        // берём зарезервированное (защита от рассинхронизации отчётов).
+        let snap = MemorySnapshot {
+            bytes_reserved: 500,
+            pages_peak_bytes: 300,
+            ..Default::default()
+        };
+        assert_eq!(snap.peak_bytes(), 500);
+    }
+
+    #[test]
+    fn padding_share_guards_empty_pool() {
+        assert_eq!(MemorySnapshot::default().padding_share(), 0.0);
+        let snap = MemorySnapshot {
+            bytes_reserved: 1_000,
+            bytes_padding: 250,
+            ..Default::default()
+        };
+        assert!((snap.padding_share() - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn free_bytes_is_budget_minus_reserved_and_saturates() {
+        let nearly_full = MemorySnapshot {
+            bytes_reserved: DEFAULT_MEMORY_BUDGET_BYTES - 1024,
+            ..Default::default()
+        };
+        assert_eq!(free_bytes(&nearly_full, DEFAULT_MEMORY_BUDGET_BYTES), 1024);
+        // 1024 байта свободных — ниже порога предохранителя (768 MiB).
+        assert!(free_bytes(&nearly_full, DEFAULT_MEMORY_BUDGET_BYTES) < MIN_FREE_BYTES_BEFORE_STEP);
+        // Пул держит больше бюджета: свободного ноль, а не «минус».
+        let over = MemorySnapshot {
+            bytes_reserved: DEFAULT_MEMORY_BUDGET_BYTES + 1,
+            ..Default::default()
+        };
+        assert_eq!(free_bytes(&over, DEFAULT_MEMORY_BUDGET_BYTES), 0);
+        // Пустой пул: свободно всё.
+        let empty = MemorySnapshot::default();
+        assert_eq!(
+            free_bytes(&empty, DEFAULT_MEMORY_BUDGET_BYTES),
+            DEFAULT_MEMORY_BUDGET_BYTES
+        );
+    }
+
+    #[test]
+    fn headroom_uses_the_historical_peak_not_the_current_reservation() {
+        // После очистки занято мало, но пик был большим: запас считается по пику.
+        let after_cleanup = MemorySnapshot {
+            bytes_reserved: 1_000,
+            pages_peak_bytes: 5_000,
+            ..Default::default()
+        };
+        assert_eq!(headroom_bytes(&after_cleanup, 6_000), 1_000);
+        assert_eq!(free_bytes(&after_cleanup, 6_000), 5_000);
+        // Бюджет меньше исторического пика: запаса нет (0, а не «минус»).
+        assert_eq!(headroom_bytes(&after_cleanup, 4_000), 0);
+    }
+
+    #[test]
+    fn leak_rule_detects_only_five_percent_growth() {
+        // 4.9 % — в пределах допуска, 5.1 % — уже утечка.
+        assert!(!reserved_growth_exceeds(1_000, 1_049, LEAK_GROWTH_RATIO));
+        assert!(reserved_growth_exceeds(1_000, 1_051, LEAK_GROWTH_RATIO));
+        // Сжатие пула и пустая база утечкой не считаются.
+        assert!(!reserved_growth_exceeds(1_000, 900, LEAK_GROWTH_RATIO));
+        assert!(!reserved_growth_exceeds(0, 10_000, LEAK_GROWTH_RATIO));
+        // Нефинитный допуск выключает правило, а не паникует.
+        assert!(!reserved_growth_exceeds(1_000, 10_000, f64::NAN));
     }
 }

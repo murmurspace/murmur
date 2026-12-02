@@ -17,6 +17,12 @@ si-core = { workspace = true }
 si-model = { workspace = true }
 si-eval = { workspace = true }
 si-train = { workspace = true }
+# `verify-math` сверяет ядра с эталоном `si-core` по реестру `plan::KERNELS`
+# (SIMT-версии — всегда; `#[cube]`-ядра — только в cuda-сборке, см. фичу `cuda`).
+si-kernels = { workspace = true }
+# Клиент CubeCL нужен ровно одному месту — GPU-ветке `verify-math` (фича `cuda`):
+# создание буферов, запуск ядра, чтение результата. В остальных сборках не тянется.
+cubecl = { workspace = true, optional = true }
 # `gen-data` не дублирует генератор сцен: он вызывает `si-data` (единственный
 # источник истины для геометрии, ground truth и QA).
 si-data = { workspace = true }
@@ -40,7 +46,7 @@ default = ["flex"]
 flex = ["burn/flex"]
 cpu = ["burn/cpu"]
 wgpu = ["burn/wgpu"]
-cuda = ["burn/cuda"]
+cuda = ["burn/cuda", "si-kernels/cuda", "dep:cubecl", "cubecl/cuda"]
 # Fusion-проход Burn склеивает элементwise-операции в один кернел: без него
 # маленькая модель упирается в накладные расходы на запуск ядер (MFU < 1%).
 fusion = ["burn/fusion"]

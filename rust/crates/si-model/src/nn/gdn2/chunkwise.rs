@@ -56,6 +56,9 @@ mod masks {
     }
 
     /// `true` где `i == j`.
+    // С фичей `fused` тело `solve_unit_lower` уходит в `ops`, и в сборке без
+    // тестов функция нужна только тестам — глушим `dead_code` точечно.
+    #[cfg_attr(feature = "fused", allow(dead_code))]
     pub fn diagonal(c: usize, device: &Device) -> Tensor<4, Bool> {
         let mut data = Vec::with_capacity(c * c);
         for i in 0..c {
@@ -74,21 +77,33 @@ mod masks {
 /// Реализация — сумма нильпотентного ряда `Σ_{l<C} (−N)^l` (Lean
 /// `Warmup.nil_geom_inv`): это ровно то, что доказано, без `Matrix::inverse`,
 /// поэтому результат воспроизводим и не зависит от LAPACK-эвристик.
+///
+/// С фичей `fused` тело заменяется на [`crate::ops::solve_tril`] — f64-эталон
+/// `si_kernels::solve_tril_f64` (сертифицирован как `SolveTril.blockSolve_eq_chunkT`).
+/// Математика та же, совпадение путей проверяется тестом `ops`.
 pub fn solve_unit_lower(n: Tensor<4>) -> Tensor<4> {
-    let [b, h, c, c2] = n.dims();
-    assert_eq!(c, c2, "solve_unit_lower: matrix must be square");
-    let device = n.device();
-
-    let identity = masks::diagonal(c, &device).expand([b, h, c, c]).float();
-    let neg = n.neg();
-
-    let mut term = identity.clone();
-    let mut acc = identity;
-    for _ in 1..c {
-        term = term.matmul(neg.clone());
-        acc = acc + term.clone();
+    #[cfg(feature = "fused")]
+    {
+        crate::ops::solve_tril(n)
     }
-    acc
+
+    #[cfg(not(feature = "fused"))]
+    {
+        let [b, h, c, c2] = n.dims();
+        assert_eq!(c, c2, "solve_unit_lower: matrix must be square");
+        let device = n.device();
+
+        let identity = masks::diagonal(c, &device).expand([b, h, c, c]).float();
+        let neg = n.neg();
+
+        let mut term = identity.clone();
+        let mut acc = identity;
+        for _ in 1..c {
+            term = term.matmul(neg.clone());
+            acc = acc + term.clone();
+        }
+        acc
+    }
 }
 
 /// Прямой проход chunked-пути.
@@ -210,5 +225,39 @@ mod tests {
             .max()
             .into_scalar::<f32>();
         assert!(diff < 1e-5, "max |(I+N)T − I| = {diff}");
+    }
+
+    /// `solve_unit_lower` совпадает с эталонной нильпотентной суммой на боевых
+    /// размерах чанка — в обеих конфигурациях: без фичи тело и есть эталон,
+    /// с фичей `fused` оно делегируется в `ops::solve_tril` (f64-эталон
+    /// `si-kernels`). Допуск `1e-6` — уровень представления `f32`.
+    #[test]
+    fn solve_matches_reference_series() {
+        const TOL: f32 = 1e-6;
+        let device = Device::flex();
+
+        for (c, seed) in [(4usize, 0x5EED_u64), (16, 0xBEEF), (64, 0xC0FFEE)] {
+            // Детерминированный LCG: строго нижняя часть, верхняя — нули.
+            // Вход обязан быть strictly lower: эталон `si-kernels` маскирует
+            // верх сам, нильпотентная сумма — нет (она применяется как есть).
+            let mut state = seed;
+            let mut data = Vec::with_capacity(c * c);
+            for i in 0..c {
+                for j in 0..c {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let x = (((state >> 11) as f64) / ((1u64 << 53) as f64)) as f32 * 0.1;
+                    data.push(if j < i { x } else { 0.0 });
+                }
+            }
+            let n = Tensor::<4>::from_data(TensorData::new(data, [1, 1, c, c]), &device);
+
+            let got = solve_unit_lower(n.clone());
+            let want = crate::ops::solve_tril_series(n);
+
+            let d = (got - want).abs().max().into_scalar::<f32>();
+            assert!(d <= TOL, "C={c}: max |solve_unit_lower − Σ(−N)^l| = {d:e}");
+        }
     }
 }

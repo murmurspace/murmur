@@ -7,4 +7,7 @@ import SpatialIntel.ChunkAppend
 import SpatialIntel.ChunkOuts
 import SpatialIntel.Loop
 import SpatialIntel.DCA
+import SpatialIntel.CE
+import SpatialIntel.SolveTril
+import SpatialIntel.FpBounds
 import SpatialIntel.MainTheorem

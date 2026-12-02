@@ -148,7 +148,7 @@ pub fn run(args: EvalArgs) -> Result<()> {
     let seconds = started.elapsed().as_secs_f64();
 
     let tokens: u64 = outcomes.iter().map(|o| o.n_tokens as u64).sum();
-    let n_iter = args.n_iter.unwrap_or_else(|| {
+    let n_iter = args.n_iter.unwrap_or({
         if cfg.model.rec.enabled {
             cfg.model.rec.n_iter_eval
         } else {
@@ -241,6 +241,11 @@ fn load_model(
 }
 
 /// Проверить, что имя бенчмарка есть в реестре (используется в тестах CLI).
+///
+/// В бинаре вызывается только тестами, поэтому в не-тестовой сборке линт
+/// «мёртвый код» глушится осознанно: функция — часть проверяемой поверхности
+/// реестра, а не забытый код.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn known_benchmark(name: &str) -> bool {
     find(name).is_some()
 }

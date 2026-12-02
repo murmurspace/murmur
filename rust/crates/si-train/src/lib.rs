@@ -71,6 +71,12 @@ pub mod checkpoint;
 pub mod data_loader;
 pub mod error;
 pub mod grpo;
+// Chunked CE с суррогатным backward — R-T1 (`rust/docs/perf-plan.md` §2.1-b).
+// По умолчанию выключена: включается фичей `ce_chunked` (плюс всегда собирается
+// в тестовой сборке, чтобы критерий приёмки проверялся обычным
+// `cargo test -p si-train`). Откат — не включать фичу.
+#[cfg(any(test, feature = "ce_chunked"))]
+pub mod loss_ce;
 pub mod recompute;
 pub mod trainer;
 
@@ -87,6 +93,11 @@ pub use grpo::{
     Completion, GrpoReport, GrpoTrainer, NumericReward, Reference, RewardBreakdown, RlTask,
     SamplingConfig, Sampler, SymbolicReward, SymbolicVerifier, VerifiableReward, advantages,
     clipped_objective, generate, kl_k3,
+};
+#[cfg(any(test, feature = "ce_chunked"))]
+pub use loss_ce::{
+    CE_CHUNK_TOKENS, ChunkedCe, ChunkedCeStats, chunked_cross_entropy,
+    masked_cross_entropy_chunked, register_embedding_grad,
 };
 pub use recompute::{CoreRange, RecomputePlan, Segment, StepBoundaries};
 pub use trainer::{

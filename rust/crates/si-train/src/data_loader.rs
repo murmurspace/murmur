@@ -554,9 +554,10 @@ pub fn read_flat_tokens(path: &Path) -> Result<Vec<u32>> {
         )));
     }
     let mut out = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        let arr = [chunk[0], chunk[1], chunk[2], chunk[3]];
-        out.push(u32::from_le_bytes(arr));
+    // `as_chunks` вместо `chunks_exact(4)`: та же нарезка, но без повторной
+    // проверки длины слайса в массиве (длина уже проверена выше).
+    for chunk in bytes.as_chunks::<4>().0 {
+        out.push(u32::from_le_bytes(*chunk));
     }
     Ok(out)
 }

@@ -31,8 +31,11 @@
 
 #![warn(missing_debug_implementations)]
 
+pub mod op;
 pub mod plan;
 pub mod simt;
+
+pub use op::solve_tril_f64;
 
 #[cfg(feature = "cuda")]
 pub mod cuda;

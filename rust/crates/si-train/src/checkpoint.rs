@@ -637,7 +637,7 @@ mod tests {
             .load(&name, &device, Some("00000000000000bb"))
             .err()
             .map(|e| e.code());
-        assert_eq!(err.as_deref(), Some("cfg_hash_mismatch"));
+        assert_eq!(err, Some("cfg_hash_mismatch"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

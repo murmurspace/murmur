@@ -76,8 +76,10 @@ pub fn chunk_k_t(chunk: &Chunk) -> Result<Matrix> {
     let mut m = Matrix::zeros(chunk.len(), dk);
     for (i, s) in chunk.iter().enumerate() {
         let inv = (-sigma[i]).exp();
-        for a in 0..dk {
-            m.set(i, a, inv * s.k[a]);
+        // `s.k.len() == dk` гарантирован `chunk_dims`; обход по возрастанию `a`,
+        // как и в индексации, поэтому порядок записи элементов не меняется.
+        for (a, &ka) in s.k.iter().enumerate() {
+            m.set(i, a, inv * ka);
         }
     }
     Ok(m)
@@ -90,8 +92,9 @@ pub fn chunk_u_t(chunk: &Chunk) -> Result<Matrix> {
     let mut m = Matrix::zeros(chunk.len(), dk);
     for (i, s) in chunk.iter().enumerate() {
         let f = sigma[i].exp();
-        for a in 0..dk {
-            m.set(i, a, f * s.u[a]);
+        // `s.u.len() == dk` гарантирован `chunk_dims`; порядок `a` возрастающий.
+        for (a, &ua) in s.u.iter().enumerate() {
+            m.set(i, a, f * ua);
         }
     }
     Ok(m)
@@ -102,8 +105,9 @@ pub fn chunk_val(chunk: &Chunk) -> Result<Matrix> {
     let (_, dv) = chunk_dims(chunk)?;
     let mut m = Matrix::zeros(chunk.len(), dv);
     for (i, s) in chunk.iter().enumerate() {
-        for b in 0..dv {
-            m.set(i, b, s.wv[b]);
+        // `s.wv.len() == dv` гарантирован `chunk_dims`; порядок `b` возрастающий.
+        for (b, &wv) in s.wv.iter().enumerate() {
+            m.set(i, b, wv);
         }
     }
     Ok(m)
@@ -235,13 +239,15 @@ pub fn chunk_outs(chunk: &Chunk, q: &[f64], state: &Matrix) -> Result<Matrix> {
 
     let mut out = Matrix::zeros(chunk.len(), dv);
     let mut acc = vec![0.0f64; dv];
-    for j in 0..chunk.len() {
+    // `sigma.len() == chunk.len()`; `j` идёт по возрастанию, поэтому накопление
+    // `acc` (префикс по `i ≤ j`) идёт в том же порядке, что и раньше.
+    for (j, &sg) in sigma.iter().enumerate() {
         // добавляем вклад i = j, затем фиксируем o_j (маска i ≤ j)
         let kq = dot(kt.row(j), q);
         for (b, ab) in acc.iter_mut().enumerate() {
             *ab += kq * e.get(j, b);
         }
-        let f = sigma[j].exp();
+        let f = sg.exp();
         for (b, &bb) in base.iter().enumerate() {
             out.set(j, b, f * (bb + acc[b]));
         }

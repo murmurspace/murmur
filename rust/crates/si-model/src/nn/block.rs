@@ -68,7 +68,7 @@ impl TransformerBlock {
         // DCA включается, если механизм включён и слой попадает в политику
         // `every_n_layers`; история при этом — предыдущие слои модели.
         let dca = (cfg.dca.enabled && cfg.dca.every_n_layers.max(1) > 0
-            && index % cfg.dca.every_n_layers.max(1) == 0
+            && index.is_multiple_of(cfg.dca.every_n_layers.max(1))
             && index > 0)
             .then(|| {
                 let history = cfg.dca.history_len(cfg.n_layers);

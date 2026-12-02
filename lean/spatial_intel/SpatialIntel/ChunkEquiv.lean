@@ -54,6 +54,28 @@ theorem readOut_eq_vecMul (S : State dK dV) (q : Vec dK) : readOut S q = q ᵥ* 
   simp only [readOut, Matrix.vecMul, dotProduct]
   exact Finset.sum_congr rfl (fun i _ => mul_comm _ _)
 
+/-- `readOut` аддитивен по state. -/
+theorem readOut_add (A B : State dK dV) (q : Vec dK) :
+    readOut (A + B) q = readOut A q + readOut B q := by
+  ext j
+  simp only [readOut, Matrix.add_apply, Pi.add_apply]
+  rw [Finset.sum_congr rfl (fun i _ => add_mul _ _ _), Finset.sum_add_distrib]
+
+/-- `readOut` однороден по state. -/
+theorem readOut_smul (a : ℝ) (A : State dK dV) (q : Vec dK) :
+    readOut (a • A) q = a • readOut A q := by
+  ext j
+  simp only [readOut, Matrix.smul_apply, smul_eq_mul, Pi.smul_apply, Finset.mul_sum]
+  exact Finset.sum_congr rfl (fun i _ => by ring)
+
+/-- `readOut` от `Kᵀ · Y` — сумма rank-1 строк:
+`q ⬝ (Kᵀ Y) = Σ_i (q ⬝ K_i) • Y_i`. -/
+theorem readOut_transpose_mul {ι : Type*} [Fintype ι] (K : Matrix ι dK ℝ)
+    (Y : Matrix ι dV ℝ) (q : Vec dK) :
+    readOut (Kᵀ * Y) q = ∑ i, vdot q (K i) • Y i := by
+  rw [readOut_eq_vecMul, transpose_mul_eq_sum_vecMulVec]
+  exact vecMul_sum_vecMulVec q K Y
+
 /-- `vecMulVec k u * M = vecMulVec k (u ᵥ* M)` — rank-1 матрица × матрица. -/
 theorem vecMulVec_mul (k : Vec dK) (u : Vec dV) (M : Matrix dV dW ℝ) :
     vecMulVec k u * M = vecMulVec k (u ᵥ* M) := by
@@ -471,6 +493,169 @@ theorem wy_chunk_state (c : Chunk dK dV) (S : State dK dV) :
   | append_singleton c s ih =>
     rw [chunkTransition_append_singleton, List.foldl_append, ih]
     rfl
+
+/-! ## Общий случай T2.C (`wy_chunk_outs`)
+
+Общий `C` получается той же индукцией по списку (`List.reverseRecOn`), что и T2.B, но
+законом добавления шага теперь для **выходов**. Разложение по последнему шагу опирается
+на три блока (все — из `ChunkAppend.lean`):
+
+* строки старого префикса не меняются (`chunkKt_inc`, `chunkU_inc`, `chunkW_inc`), как и
+  префиксные decay-суммы (`cumDecay_append_singleton`); отсюда `chunkOut_inc` — выход на
+  любой старой позиции расширенного чанка тот же;
+* строка `M' = U' − W'S` нового шага — это приращение записи `wv − e^{g} • (u ᵥ* S')`
+  в состоянии `S' = chunkTransition c S` (`chunkM_incLast`);
+* поэтому выход на последней позиции — ровно `readOut (gdn2Step s S') q`
+  (`chunkOut_incLast`): множитель `e^{σ'}` сокращается с `k̃_n = e^{-σ'} • k`, а
+  `readOut` после шага читает `S'` только через `e^{g} • (u ᵥ* S')`.
+
+Отсюда `chunkOuts_append_singleton` — выходы расширенного чанка = старые выходы плюс
+выход последнего шага; вместе с `List.scanl_append` для `recurrent` (`recurrent_append`)
+это и есть шаг индукции T2.C. -/
+
+/-- `recurrent` по конкатенации: `scanl` по `l₁ ++ l₂` — это `scanl` по `l₁` плюс хвост
+`scanl`-а по `l₂`, запущенного из последнего состояния (`List.scanl_append`). -/
+theorem recurrent_append (l₁ l₂ : Chunk dK dV) (S : State dK dV) :
+    recurrent (l₁ ++ l₂) S
+      = recurrent l₁ S
+        ++ (recurrent l₂ (l₁.foldl (fun S' s => gdn2Step s S') S)).tail := by
+  rw [recurrent_eq_scanl, recurrent_eq_scanl, recurrent_eq_scanl, List.scanl_append]
+
+/-- Старые позиции: выход не меняется при добавлении шага в конец чанка. -/
+theorem chunkOut_inc (c : Chunk dK dV) (s : Step dK dV) (q : Vec dK) (S : State dK dV)
+    (i : Fin c.length) :
+    chunkOut (c ++ [s]) q S (inc c s i) = chunkOut c q S i := by
+  have hσ : cumDecay (c ++ [s]) (inc c s i) = cumDecay c i :=
+    cumDecay_append_singleton c s i.isLt
+  have hlast : ¬ (incLast c s ≤ inc c s i) := by
+    simp only [Fin.le_def, val_incLast, val_inc]
+    omega
+  have hS : (∑ k : Fin (c ++ [s]).length,
+        if k ≤ inc c s i then vdot (chunkKt (c ++ [s]) k) q •
+          (chunkU (c ++ [s]) k - stateAct (chunkW (c ++ [s]) k) S) else 0)
+      = ∑ k : Fin c.length,
+        if k ≤ i then vdot (chunkKt c k) q • (chunkU c k - stateAct (chunkW c k) S) else 0 := by
+    rw [sum_append_split c s (fun k => if k ≤ inc c s i then
+      vdot (chunkKt (c ++ [s]) k) q •
+        (chunkU (c ++ [s]) k - stateAct (chunkW (c ++ [s]) k) S) else 0),
+      ite_eq_right hlast, add_zero]
+    exact Finset.sum_congr rfl (fun k _ => by
+      by_cases hk : k ≤ i
+      · have hk' : inc c s k ≤ inc c s i := by
+          simp only [Fin.le_def, val_inc]; exact hk
+        rw [ite_eq_left hk, ite_eq_left hk', chunkKt_inc, chunkU_inc, chunkW_inc]
+      · have hk' : ¬ (inc c s k ≤ inc c s i) := by
+          simp only [Fin.le_def, val_inc]; exact hk
+        rw [ite_eq_right hk, ite_eq_right hk'])
+  rw [chunkOut, chunkOut, hσ, hS]
+
+/-- Последняя позиция: выход на новом шаге чанка — это `readOut` состояния после него. -/
+theorem chunkOut_incLast (c : Chunk dK dV) (s : Step dK dV) (q : Vec dK) (S : State dK dV) :
+    chunkOut (c ++ [s]) q S (incLast c s) = readOut (gdn2Step s (chunkTransition c S)) q := by
+  -- все индексы расширенного чанка не превосходят последнего
+  have hall : ∀ k : Fin (c ++ [s]).length, k ≤ incLast c s := by
+    intro k
+    simp only [Fin.le_def, val_incLast]
+    have hk := k.isLt
+    have hl := len_append_singleton c s
+    omega
+  -- строка `M' = U' − W' S` на последнем индексе
+  have hMlast : chunkU (c ++ [s]) (incLast c s)
+      - stateAct (chunkW (c ++ [s]) (incLast c s)) S
+      = s.wv - Real.exp s.g • (s.u ᵥ* chunkTransition c S) := by
+    rw [show chunkU (c ++ [s]) (incLast c s)
+          - stateAct (chunkW (c ++ [s]) (incLast c s)) S
+        = (chunkU (c ++ [s]) - chunkW (c ++ [s]) * S) (incLast c s) from rfl,
+      chunkM_incLast]
+  -- сумма по `i ≤ j` — это все индексы; расщепляем её на префикс и последний шаг
+  have hS : (∑ k : Fin (c ++ [s]).length,
+        if k ≤ incLast c s then vdot (chunkKt (c ++ [s]) k) q •
+          (chunkU (c ++ [s]) k - stateAct (chunkW (c ++ [s]) k) S) else 0)
+      = (∑ k : Fin c.length,
+          vdot (chunkKt c k) q • (chunkU c k - stateAct (chunkW c k) S))
+        + vdot (chunkKt (c ++ [s]) (incLast c s)) q •
+            (s.wv - Real.exp s.g • (s.u ᵥ* chunkTransition c S)) := by
+    have h1 : (∑ k' : Fin c.length,
+          (if inc c s k' ≤ incLast c s then
+            vdot (chunkKt (c ++ [s]) (inc c s k')) q •
+              (chunkU (c ++ [s]) (inc c s k') - stateAct (chunkW (c ++ [s]) (inc c s k')) S)
+          else 0))
+        = ∑ k : Fin c.length,
+            vdot (chunkKt c k) q • (chunkU c k - stateAct (chunkW c k) S) :=
+      Finset.sum_congr rfl (fun k _ => by
+        rw [ite_eq_left (hall _), chunkKt_inc, chunkU_inc, chunkW_inc])
+    have h2 : (if incLast c s ≤ incLast c s then
+          vdot (chunkKt (c ++ [s]) (incLast c s)) q •
+            (chunkU (c ++ [s]) (incLast c s) - stateAct (chunkW (c ++ [s]) (incLast c s)) S)
+        else 0)
+        = vdot (chunkKt (c ++ [s]) (incLast c s)) q •
+            (s.wv - Real.exp s.g • (s.u ᵥ* chunkTransition c S)) := by
+      rw [ite_eq_left (le_refl (incLast c s)), hMlast]
+    rw [sum_append_split c s (fun k => if k ≤ incLast c s then
+      vdot (chunkKt (c ++ [s]) k) q •
+        (chunkU (c ++ [s]) k - stateAct (chunkW (c ++ [s]) k) S) else 0), h1, h2]
+  -- `readOut` после шага: `e^g • readOut S' q + (q ⬝ k) • (wv − e^g • (u ᵥ* S'))`
+  have hstep : readOut (gdn2Step s (chunkTransition c S)) q
+      = Real.exp s.g • readOut (chunkTransition c S) q
+        + vdot q s.k • (s.wv - Real.exp s.g • (s.u ᵥ* chunkTransition c S)) := by
+    rw [gdn2Step_eq_rank_one, readOut_eq_vecMul, Matrix.vecMul_add, Matrix.vecMul_smul,
+      vecMul_vecMulVec, readOut_eq_vecMul]
+  -- `readOut` состояния чанка — сумма rank-1 строк `K̃ᵀ M`
+  have hlin : readOut (chunkTransition c S) q
+      = Real.exp (totalDecay c) • (readOut S q + ∑ i : Fin c.length,
+          vdot (chunkKt c i) q • (chunkU c i - stateAct (chunkW c i) S)) := by
+    rw [chunkTransition, readOut_smul, readOut_add, readOut_transpose_mul]
+    have hsum : (∑ i : Fin c.length,
+          vdot q (chunkKt c i) • (chunkU c - chunkW c * S) i)
+        = ∑ i : Fin c.length,
+          vdot (chunkKt c i) q • (chunkU c i - stateAct (chunkW c i) S) := by
+      refine Finset.sum_congr rfl (fun i _ => ?_)
+      rw [vdot_comm]
+      rfl
+    rw [hsum]
+  -- скаляр нового шага: `e^{σ'} · (k̃_n ⬝ q) = (q ⬝ k)`
+  have hk : Real.exp (totalDecay c + s.g) * vdot (chunkKt (c ++ [s]) (incLast c s)) q
+      = vdot q s.k := by
+    rw [chunkKt_incLast, vdot_smul_left, vdot_comm s.k q, ← mul_assoc,
+      mul_inv_cancel₀ (Real.exp_ne_zero _), one_mul]
+  have hσ : cumDecay (c ++ [s]) (incLast c s) = totalDecay c + s.g :=
+    cumDecay_append_singleton_last c s
+  rw [chunkOut, hσ, hstep, hlin, hS]
+  rw [smul_smul,
+    show Real.exp s.g * Real.exp (totalDecay c) = Real.exp (totalDecay c + s.g) from by
+      rw [Real.exp_add]; ring]
+  conv_lhs => rw [← add_assoc, smul_add, smul_smul, hk]
+
+/-- Закон добавления шага в конец чанка для выходов: `chunkOuts` расширенного чанка —
+это старые выходы плюс выход нового (последнего) шага. -/
+theorem chunkOuts_append_singleton (c : Chunk dK dV) (s : Step dK dV) (q : Vec dK)
+    (S : State dK dV) :
+    chunkOuts (c ++ [s]) q S = chunkOuts c q S ++ [chunkOut (c ++ [s]) q S (incLast c s)] := by
+  have h1 : chunkOuts (c ++ [s]) q S
+      = List.ofFn (fun i : Fin (c.length + 1) =>
+          chunkOut (c ++ [s]) q S (Fin.cast (len_append_singleton c s).symm i)) := by
+    rw [chunkOuts]
+    exact List.ofFn_congr (len_append_singleton c s) (chunkOut (c ++ [s]) q S)
+  rw [h1, List.ofFn_add (n := c.length) (m := 1)]
+  have hone : ∀ g : Fin 1 → Vec dV, List.ofFn g = [g 0] := fun g => by
+    simp [List.ofFn_succ]
+  have hA : List.ofFn (fun i : Fin c.length =>
+        chunkOut (c ++ [s]) q S
+          (Fin.cast (len_append_singleton c s).symm (Fin.castLE (by omega) i)))
+      = chunkOuts c q S := by
+    rw [chunkOuts, List.ofFn_inj]
+    funext i
+    rw [show Fin.cast (len_append_singleton c s).symm (Fin.castLE (by omega) i) = inc c s i
+        from Fin.ext rfl,
+      chunkOut_inc]
+  have hB : List.ofFn (fun i : Fin 1 =>
+        chunkOut (c ++ [s]) q S
+          (Fin.cast (len_append_singleton c s).symm (Fin.natAdd c.length i)))
+      = [chunkOut (c ++ [s]) q S (incLast c s)] := by
+    rw [hone,
+      show Fin.cast (len_append_singleton c s).symm (Fin.natAdd c.length (0 : Fin 1))
+          = incLast c s from Fin.ext rfl]
+  rw [hA, hB]
 
 /-- T2.C: попарные intra-chunk выходы совпадают с рекуррентными. -/
 theorem wy_chunk_outs (c : Chunk dK dV) (q : Vec dK) (S : State dK dV) :

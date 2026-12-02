@@ -17,7 +17,24 @@
 //! * [`StepBoundaries`] — границы узла графа (`enter`/`exit`), которые
 //!   `si-model` помечает `detach`-ом;
 //! * [`RecomputePlan::checkpoint_iterations`] — итерации recurrent core,
-//!   попадающие в один узел пересчёта (при `LoopOnly` — все).
+//!   попадающие в один узел пересчёта (при `LoopOnly` — все);
+//! * [`RecomputePlan::granularity`] / [`RecomputePlan::n_segments`] — как
+//!   политика режет forward на сегменты и сколько их получается.
+//!
+//! ## Политики и гранулярность (perf-plan §2.1-a)
+//!
+//! | Политика | Сегмент | Пик памяти |
+//! |---|---|---|
+//! | [`Recompute::None`] | нет сегментов, один граф | всё дерево активаций |
+//! | [`Recompute::LoopOnly`] | вся итерация loop-а (вариант (ii)) | один прогон итерации |
+//! | [`Recompute::EveryIteration`] | `(блок, итерация)` (вариант (iii)) | один прогон блока |
+//! | [`Recompute::Full`] | как `EveryIteration` (все блоки) | один прогон блока |
+//!
+//! Сам пересчёт выполняет `si-model`
+//! ([`si_model::SpatialIntel::forward_backward_recompute`]): pass-1 — под
+//! `without_autodiff()` (граф не строится), pass-2 — по сегментам в обратном
+//! порядке. Разрешение на приём — Lean `SpatialIntel/Recompute.lean`
+//! (`surrogate_grad_eq` L1, `recompute_eq_grad` с гипотезой `hderiv`).
 //!
 //! **[ГИПОТЕЗА]** Точная экономия памяти зависит от того, какие промежуточные
 //! тензоры `si-model` держит явно (короткая свёртка `k=4`, state `dK×dV` в fp32,
@@ -26,6 +43,8 @@
 //! из `si-eval`.
 
 use si_core::config::{ModelConfig, Recompute};
+use si_model::SpatialIntel;
+use si_model::model::Granularity;
 
 use crate::error::{Result, TrainError};
 
@@ -172,12 +191,11 @@ impl RecomputePlan {
     /// Построить план по явно заданному режиму (значение из `TrainConfig`).
     pub fn with_policy(cfg: &ModelConfig, policy: Recompute) -> Result<Self> {
         let mut plan = Self::new(cfg)?;
-        if matches!(policy, Recompute::LoopOnly) && !plan.loop_enabled {
-            return Err(TrainError::Config(
-                "recompute = LoopOnly, но rec.enabled = false: пересчитывать нечего; \
+        if matches!(policy, Recompute::LoopOnly | Recompute::EveryIteration) && !plan.loop_enabled {
+            return Err(TrainError::Config(format!(
+                "recompute = {policy:?}, но rec.enabled = false: пересчитывать нечего; \
                  используйте None или Full"
-                    .into(),
-            ));
+            )));
         }
         plan.policy = policy;
         Ok(plan)
@@ -205,8 +223,11 @@ impl RecomputePlan {
 
     /// Нужно ли пересчитывать сегмент `seg` слоя `layer`.
     ///
-    /// `Full` — всё, кроме головы; `LoopOnly` — только то, что лежит внутри
-    /// recurrent core (включая сами итерации); `None` — ничего.
+    /// `Full`/`EveryIteration` — всё, кроме головы; `LoopOnly` — только то, что
+    /// лежит внутри recurrent core (включая сами итерации); `None` — ничего.
+    ///
+    /// Различие `Full` и `EveryIteration` — не в наборе сегментов, а в их
+    /// **гранулярности** (см. [`Self::granularity`]).
     pub fn checkpoints(&self, seg: Segment, layer: usize) -> bool {
         if !seg.is_recomputable() {
             return false;
@@ -221,19 +242,27 @@ impl RecomputePlan {
                 _ => true,
             },
             Recompute::LoopOnly => in_core,
+            // (iii): каждый блок каждой итерации — отдельный узел пересчёта.
+            Recompute::EveryIteration => match seg {
+                Segment::Embedding => true,
+                Segment::CoreIteration(_) => self.loop_enabled,
+                _ => true,
+            },
         }
     }
 
     /// Границы узла пересчёта для сегмента `seg` слоя `layer`.
     ///
-    /// Для итерации цикла `exit` закрывается только на последней итерации:
-    /// все итерации до неё живут внутри одного узла, потому что state между
-    /// ними и так нужен рекуррентно (THEORY §2: activation checkpointing,
-    /// не TBPTB).
+    /// При `LoopOnly` для итерации цикла `exit` закрывается только на последней
+    /// итерации: все итерации до неё живут внутри одного узла, потому что state
+    /// между ними и так нужен рекуррентно (THEORY §2: activation checkpointing,
+    /// не TBPTT). При `EveryIteration` каждая итерация закрывает свой узел —
+    /// сегмент `(блок, итерация)` пересчитывается отдельно.
     pub fn boundaries(&self, seg: Segment, layer: usize) -> StepBoundaries {
         let cp = self.checkpoints(seg, layer);
-        let exit = match seg {
-            Segment::CoreIteration(index) => cp && index + 1 == self.n_iter_train,
+        let exit = match (seg, self.policy) {
+            (Segment::CoreIteration(_), Recompute::EveryIteration) => cp,
+            (Segment::CoreIteration(index), _) => cp && index + 1 == self.n_iter_train,
             _ => cp,
         };
         StepBoundaries {
@@ -242,11 +271,14 @@ impl RecomputePlan {
         }
     }
 
-    /// Итерации core, попадающие в один узел пересчёта.
+    /// Итерации core, попадающие в пересчёт.
+    ///
+    /// При `LoopOnly` все они живут в **одном** узле (граница закрывается
+    /// последней итерацией), при `EveryIteration` — каждая в своём.
     pub fn checkpoint_iterations(&self) -> Vec<usize> {
         match self.policy {
             Recompute::None => Vec::new(),
-            Recompute::LoopOnly | Recompute::Full => {
+            Recompute::LoopOnly | Recompute::Full | Recompute::EveryIteration => {
                 if self.loop_enabled {
                     (0..self.n_iter_train).collect()
                 } else {
@@ -287,8 +319,44 @@ impl RecomputePlan {
                 .core
                 .map(|c| (c.len() * self.n_iter_train) as u64)
                 .unwrap_or(0),
+            // (iii): каждый блок каждой итерации — свой сегмент.
+            Recompute::EveryIteration => self
+                .core
+                .map(|c| (c.len() * self.n_iter_train) as u64)
+                .unwrap_or(0)
+                .saturating_add(self.n_layers.saturating_sub(
+                    self.core.map(|c| c.len()).unwrap_or(0),
+                ) as u64),
         };
         per_segment.saturating_mul(segments)
+    }
+
+    /// Как политика режет forward на сегменты (`None` — рекомпьюта нет).
+    ///
+    /// Проброс из `si-model` ([`SpatialIntel::granularity`]): одно и то же
+    /// решение не должно переизобретаться в тренере и в бенче.
+    pub fn granularity(&self) -> Option<Granularity> {
+        SpatialIntel::granularity(self.policy)
+    }
+
+    /// Сколько сегментов даёт политика на этом плане.
+    ///
+    /// Считается по плану forward-а в `si-model`: вход (embedding + визуальный
+    /// адаптер) + по сегменту на блок вне core + сегменты core + голова. Внутри
+    /// core при `EveryIteration`/`Full` — `n_iter · (core_len блоков + хвост
+    /// итерации + модуляция)`, при `LoopOnly` — `n_iter · (итерация + модуляция)`.
+    pub fn n_segments(&self) -> usize {
+        let Some(granularity) = self.granularity() else {
+            return 0;
+        };
+        let core_len = self.core.map(|c| c.len()).unwrap_or(0);
+        let outer = self.n_layers.saturating_sub(core_len);
+        let inner = match granularity {
+            Granularity::BlockIteration => self.n_iter_train * (core_len + 2),
+            Granularity::Iteration => self.n_iter_train * 2,
+        };
+        // + вход и голова
+        outer + inner + 2
     }
 
     /// Человекочитаемое описание для логов и отчёта об абляции.
@@ -297,13 +365,163 @@ impl RecomputePlan {
             .core
             .map(|c| format!("core=[{}, {}) × {}", c.start, c.end, self.n_iter_train))
             .unwrap_or_else(|| "core=off".to_string());
-        format!("recompute={:?} layers={} {}", self.policy, self.n_layers, core)
+        let granularity = match self.granularity() {
+            None => "off",
+            Some(Granularity::Iteration) => "iteration",
+            Some(Granularity::BlockIteration) => "block-iteration",
+        };
+        format!(
+            "recompute={:?} layers={} {} granularity={} segments={}",
+            self.policy,
+            self.n_layers,
+            core,
+            granularity,
+            self.n_segments()
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------
+    // Политика `EveryIteration` (R-T3, perf-plan §2.1-a вариант (iii))
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn every_iteration_without_loop_is_config_error() {
+        let mut cfg = cfg_research();
+        cfg.rec.enabled = false;
+        assert!(matches!(
+            RecomputePlan::with_policy(&cfg, Recompute::EveryIteration),
+            Err(TrainError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn every_iteration_closes_each_iteration_boundary() {
+        let cfg = cfg_research();
+        let plan = RecomputePlan::with_policy(&cfg, Recompute::EveryIteration)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let core = plan.core().unwrap_or(CoreRange { start: 0, end: 0 });
+        // каждая итерация — свой узел: и `enter`, и `exit` у всех итераций
+        for index in 0..plan.n_iter_train() {
+            let b = plan.boundaries(Segment::CoreIteration(index), core.start);
+            assert!(
+                b.is_checkpointed(),
+                "итерация {index}: при EveryIteration граница обязана закрываться"
+            );
+        }
+    }
+
+    #[test]
+    fn every_iteration_is_finer_than_loop_only() {
+        let cfg = cfg_research();
+        let fine = RecomputePlan::with_policy(&cfg, Recompute::EveryIteration)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let coarse =
+            RecomputePlan::with_policy(&cfg, Recompute::LoopOnly).unwrap_or_else(|e| panic!("{e}"));
+        let none = RecomputePlan::with_policy(&cfg, Recompute::None).unwrap_or_else(|e| panic!("{e}"));
+
+        assert_eq!(fine.granularity(), Some(Granularity::BlockIteration));
+        assert_eq!(coarse.granularity(), Some(Granularity::Iteration));
+        assert_eq!(none.granularity(), None);
+        assert_eq!(none.n_segments(), 0);
+        assert!(
+            fine.n_segments() > coarse.n_segments(),
+            "сегмент (блок, итерация) мельче итерации целиком: {} против {}",
+            fine.n_segments(),
+            coarse.n_segments()
+        );
+        // Сегментов ровно по плану forward-а: вход + голова + блоки вне core
+        // + core-сегменты.
+        let core_len = fine.core().map(|c| c.len()).unwrap_or(0);
+        let expected = 1 + 1 + (cfg.n_layers - core_len) + cfg.rec.n_iter_train * (core_len + 2);
+        assert_eq!(fine.n_segments(), expected);
+        assert!(fine.describe().contains("granularity=block-iteration"));
+        let _ = RecomputePlan::with_policy(&cfg, Recompute::Full).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// Лосс и **все** градиенты `Recompute::None` и `Recompute::EveryIteration`
+    /// совпадают на реальном лоссе (`masked_cross_entropy`), flex-бэкенд.
+    ///
+    /// Допуск `rel ≤ 1e-6`, а не побитовое равенство: рекомпьют меняет структуру
+    /// графа (сегменты бэкаются по отдельности), поэтому вклады потребителей в
+    /// градиент общей вершины складываются в другом порядке — в f32 это меняет
+    /// последние биты. Значение forward-а при этом совпадает **побитово**
+    /// (проверяется ниже), то есть расхождение — только переассоциация сумм
+    /// (`recompute_eq_grad` даёт равенство в точной арифметике). Фактические
+    /// числа печатает сообщение об ошибке; на практике rel ≈ 1e-7.
+    #[test]
+    fn every_iteration_matches_none_on_real_loss() {
+        use burn::tensor::{Device, Int, Tensor};
+        use si_model::model::compare_gradients;
+
+        let mut cfg = ModelConfig::prototype();
+        cfg.vocab_size = 96;
+        cfg.d_model = 64;
+        cfg.n_heads = 1;
+        cfg.n_kv_heads = 1;
+        cfg.head_dim = 64;
+        cfg.n_layers = 4;
+        cfg.max_seq_len = 64;
+        cfg.full_attention_interval = 2;
+        cfg.mlp.hidden = 96;
+        cfg.gdn.n_heads = 1;
+        cfg.dca.enabled = true;
+        cfg.dca.n_heads = 1;
+        cfg.dca.k_first = 1;
+        cfg.dca.k_last = 1;
+        cfg.rec.enabled = true;
+        cfg.rec.core_start = 1;
+        cfg.rec.core_end = 3;
+        cfg.rec.n_iter_train = 2;
+        cfg.rec.n_iter_eval = 2;
+        cfg.rec.randomize_iterations = false;
+        cfg.validate().expect("тестовая конфигурация обязана быть валидной");
+
+        let device = Device::flex().autodiff();
+        let model = SpatialIntel::init(&cfg, &device);
+        let tokens = Tensor::<2, Int>::from_ints(
+            [[1i32, 2, 3, 4, 5, 6, 7, 8]],
+            &device,
+        );
+        // Цели и маска фиксированы: ГСЧ в шаге не участвует, поэтому два прогона
+        // на одном экземпляре модели сравнимы один в один.
+        let targets = Tensor::<2, Int>::from_ints(
+            [[2i32, 3, 4, 5, 6, 7, 8, 9]],
+            &device,
+        );
+        let loss_mask = Tensor::<2>::ones([1, 8], &device);
+
+        let run = |policy: Recompute| {
+            model.forward_backward_recompute(tokens.clone(), None, None, &cfg, policy, |logits| {
+                crate::trainer::masked_cross_entropy(logits, targets.clone(), loss_mask.clone())
+                    .expect("cross-entropy по валидным формам")
+            })
+        };
+
+        let (loss_plain, grads_plain) = run(Recompute::None);
+        let (loss_recompute, grads_recompute) = run(Recompute::EveryIteration);
+
+        assert_eq!(
+            loss_plain.to_bits(),
+            loss_recompute.to_bits(),
+            "лосс обязан совпасть побитово: {loss_plain} против {loss_recompute}"
+        );
+        let diff = compare_gradients(&model, &grads_plain, &grads_recompute);
+        assert!(diff.compared > 0, "ни одного параметра с градиентом");
+        assert_eq!(diff.presence_mismatch, 0, "набор параметров с градиентом разъехался");
+        assert!(
+            diff.within(1e-6),
+            "градиенты разошлись: rel = {:.3e}, abs = {:.3e}, побитово совпало {}/{}",
+            diff.max_rel,
+            diff.max_abs,
+            diff.exact,
+            diff.compared
+        );
+    }
 
     fn cfg_research() -> ModelConfig {
         ModelConfig::research()

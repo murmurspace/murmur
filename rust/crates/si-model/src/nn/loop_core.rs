@@ -149,6 +149,33 @@ impl LoopCore {
         }
     }
 
+    /// Хвост одной итерации: learnable post-norm → history state.
+    ///
+    /// Вынесен отдельным методом, потому что его вызывают **два** пути:
+    /// обычный forward ([`LoopCore::forward`]) и сегментный рекомпьют
+    /// (`model.rs`, политика [`si_core::config::Recompute::EveryIteration`]).
+    /// Гипотеза `hderiv` леммы `recompute_eq_grad` (`lean/…/Recompute.lean`)
+    /// требует, чтобы pass-1 и pass-2 шли **одним** вычислительным путём —
+    /// поэтому код хвоста живёт здесь в единственном экземпляре.
+    ///
+    /// * `x` — выход последнего core-блока итерации;
+    /// * `prev`/`prev2` — выходы прошлой и позапрошлой итераций (для
+    ///   [`HistoryStateMode::LagOneDifference`]);
+    /// * `lambda` — `λ_r` history state (`[1,1,1]`, из [`LoopCore::history_lambda`]).
+    pub fn iteration_tail(
+        &self,
+        x: Tensor<3>,
+        prev: Option<&Tensor<3>>,
+        prev2: Option<&Tensor<3>>,
+        lambda: &Tensor<3>,
+        mode: HistoryStateMode,
+    ) -> Tensor<3> {
+        // learnable нормировка после итерации
+        let x = self.post_norm.forward(x, None);
+        // history state
+        self.history_mix(x, prev, prev2, lambda, mode)
+    }
+
     /// Прямой проход `R` итераций.
     ///
     /// * `h : [B, S, D]` — вход ядра;
@@ -191,11 +218,8 @@ impl LoopCore {
                 history.push(x.clone());
             }
 
-            // learnable нормировка после итерации
-            x = self.post_norm.forward(x, None);
-
-            // history state
-            x = self.history_mix(
+            // хвост итерации: post-norm + history state (общий код с рекомпьютом)
+            x = self.iteration_tail(
                 x,
                 prev.as_ref(),
                 prev2.as_ref(),

@@ -370,12 +370,15 @@ fn write_qa_jsonl(path: &Path, qa: &[si_data::manifest::QAItem]) -> Result<()> {
     Ok(())
 }
 
-/// Проверка, что каталог принадлежит нашему формату (используется тестами).
+/// Проверка, что каталог принадлежит нашему формату (используется тестами
+/// и задумана для префлайта `--execute`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn looks_like_dataset(root: &Path) -> bool {
     root.join("manifest.json").is_file()
 }
 
 /// Проверка существования сцены (используется тестами и `--execute`-префлайтом).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn scene_dir(root: &Path, scene_id: u64) -> PathBuf {
     root.join("scenes").join(format!("scene_{scene_id:08}"))
 }
@@ -406,5 +409,14 @@ mod tests {
     fn scene_dir_is_zero_padded() {
         let p = scene_dir(Path::new("d"), 42);
         assert!(p.ends_with("scenes/scene_00000042"));
+    }
+
+    /// Формат датасета узнаётся по `manifest.json`; каталога без него
+    /// (и вообще несуществующего) — не узнаётся.
+    #[test]
+    fn looks_like_dataset_requires_manifest() {
+        assert!(!looks_like_dataset(Path::new(
+            "/nonexistent/si-dataset-for-test"
+        )));
     }
 }

@@ -8,7 +8,16 @@ description = "SPATIAL INTELLIGENCE: Burn-реализация GDN-2 + Loop + DC
 
 [dependencies]
 si-core = { workspace = true }
-burn = { workspace = true }
+# `autodiff` + `optim` нужны сегментному рекомпьюту (`model.rs`:
+# `SpatialIntel::forward_backward_recompute`): двухфазный backward требует
+# `Tensor::backward`/`Gradients::grad`, а аккумулятор градиентов по сегментам —
+# `GradientsParams` (в 0.22 `register` заменяет, а не складывает, поэтому
+# сегментные градиенты сливаются вручную). В тренировочной сборке эти фичи и так
+# включены через `si-train`, так что лишних зависимостей не появляется.
+burn = { workspace = true, features = ["std", "autodiff", "optim"] }
+# Эталонные f64-ядра (`solve_tril_f64`) — только под фичей `fused`:
+# по умолчанию `si-model` считает T тензорной нильпотентной суммой.
+si-kernels = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 
@@ -19,6 +28,10 @@ burn = { workspace = true, features = ["std", "flex"] }
 
 [features]
 default = []
+# Шаг 1 fused-пути: `ops::solve_tril` считает T эталоном `si-kernels`
+# (`solve_tril_f64`, f64) через чтение тензора на хост, вместо тензорной
+# нильпотентной суммы. По умолчанию путь выключен — эталонное поведение.
+fused = ["dep:si-kernels"]
 # Включает путь через fused-ядра CubeCL (см. крейт si-kernels). По умолчанию
 # используется чистый тензорный путь Burn — эталонное поведение.
 fused-kernels = []

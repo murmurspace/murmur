@@ -276,8 +276,8 @@ impl Matrix {
             });
         }
         let mut out = self.clone();
-        for i in 0..self.rows {
-            let di = d[i];
+        // `d.len() == rows` проверено выше; порядок (i, j) тот же, что в индексации.
+        for (i, &di) in d.iter().enumerate() {
             for j in 0..self.cols {
                 let v = out.get(i, j) * di;
                 out.set(i, j, v);
@@ -296,8 +296,8 @@ impl Matrix {
             });
         }
         let mut out = self.clone();
-        for j in 0..self.cols {
-            let dj = d[j];
+        // `d.len() == cols` проверено выше; порядок (j, i) тот же, что в индексации.
+        for (j, &dj) in d.iter().enumerate() {
             for i in 0..self.rows {
                 let v = out.get(i, j) * dj;
                 out.set(i, j, v);

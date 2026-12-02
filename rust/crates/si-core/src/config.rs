@@ -97,7 +97,12 @@ impl Gdn2Config {
         if self.conv_kernel < 2 {
             return Err(CoreError::Config("conv_kernel must be >= 2".into()));
         }
-        if !(self.decay_min < self.decay_max) {
+        // `is_nan() || >=` в точности повторяет `!(decay_min < decay_max)`:
+        // конфиг с NaN в границах decay обязан быть отвергнут, а не пройти.
+        if self.decay_min.is_nan()
+            || self.decay_max.is_nan()
+            || self.decay_min >= self.decay_max
+        {
             return Err(CoreError::Config(
                 "require decay_min < decay_max".into(),
             ));
@@ -311,12 +316,17 @@ impl VisionConfig {
 
     pub fn validate(&self) -> Result<()> {
         let g = self.grid();
-        if g == 0 || self.image_size % self.patch_size != 0 {
+        // `is_multiple_of` вместо `%` семантически тот же тест делимости; при
+        // нулевом делителе он даёт `x == 0` вместо паники, но `patch_size == 0`
+        // до этой строки не доживает — падает деление внутри `grid()`.
+        if g == 0 || !self.image_size.is_multiple_of(self.patch_size) {
             return Err(CoreError::Config(
                 "image_size must be a positive multiple of patch_size".into(),
             ));
         }
-        if self.pixel_shuffle == 0 || g % self.pixel_shuffle != 0 {
+        // Здесь нулевой `pixel_shuffle` отсекается левым операндом `||` (в старом
+        // виде — до вычисления `%`), так что порядок проверок и вердикт те же.
+        if self.pixel_shuffle == 0 || !g.is_multiple_of(self.pixel_shuffle) {
             return Err(CoreError::Config(
                 "pixel_shuffle must be positive and divide the patch grid".into(),
             ));
@@ -577,15 +587,33 @@ pub enum LrSchedule {
 }
 
 /// Политика gradient checkpointing.
+///
+/// Сегмент рекомпьюта — это участок forward-прохода, активации которого не
+/// удерживаются в графе, а пересчитываются на backward. Чем мельче сегмент, тем
+/// ниже пик памяти и тем дороже шаг (каждый сегмент считается дважды).
+///
+/// Разрешение на сам приём (пересчёт детерминированного forward-а даёт тот же
+/// градиент) — Lean `SpatialIntel/Recompute.lean`: `surrogate_grad_eq` (L1) и
+/// `recompute_eq_grad` (следствие, гипотеза `hderiv` — обе реализации forward-а
+/// обязаны быть одним и тем же вычислительным путём).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Recompute {
     /// Без рекомпьюта.
     None,
     /// Рекомпьют только итераций recurrent core (самый дорогой по активациям участок).
+    ///
+    /// Гранулярность — одна итерация целиком (все core-блоки разом, вариант (ii)
+    /// `perf-plan` §2.1-a): пик = один прогон итерации.
     LoopOnly,
     /// Полный рекомпьют блока.
     Full,
+    /// Рекомпьют **каждой** итерации отдельно: сегмент = `(блок, итерация)`.
+    ///
+    /// Вариант (iii) `perf-plan` §2.1-a (`perf-mem-ce` §6.3): пик определяется
+    /// одним прогоном блока, а не всеми `R` итерациями и не всеми слоями.
+    /// Требует включённого loop (`rec.enabled`) — иначе пересчитывать нечего.
+    EveryIteration,
 }
 
 /// Конфигурация обучения (SPEC §10, §13.3).
@@ -795,12 +823,13 @@ impl RunConfig {
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
         self.train.validate()?;
-        if let Some(rl) = &self.rl {
-            if rl.group_size < 2 {
-                return Err(CoreError::Config(
-                    "GRPO group_size must be >= 2 (relative advantage needs a group)".into(),
-                ));
-            }
+        // let-chain (edition 2024): то же, что вложенные `if let` + `if`.
+        if let Some(rl) = &self.rl
+            && rl.group_size < 2
+        {
+            return Err(CoreError::Config(
+                "GRPO group_size must be >= 2 (relative advantage needs a group)".into(),
+            ));
         }
         if self.train.seq_len > self.model.max_seq_len {
             return Err(CoreError::Config(format!(

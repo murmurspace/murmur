@@ -452,6 +452,43 @@ theorem chunkU_incLast (c : Chunk dK dV) (s : Step dK dV) :
   rw [Pi.sub_apply, hRHS, hLHS]
   ring
 
+/-- Строка нового шага матрицы `M = U − W S`: она равна приращению записи шага `s`
+в состоянии `S' = chunkTransition c S`, то есть `wv − e^{g} • (u ᵥ* S')`.
+
+Именно это тождество замыкает T2.C (`ChunkEquiv.wy_chunk_outs`): выход на последней
+позиции расширенного чанка — это `readOut` от `gdn2Step s S'`, а `readOut` читает `S'`
+только через `e^{g} • (u ᵥ* S')`. -/
+theorem chunkM_incLast (c : Chunk dK dV) (s : Step dK dV) (S : State dK dV) :
+    (chunkU (c ++ [s]) - chunkW (c ++ [s]) * S) (incLast c s)
+      = s.wv - Real.exp s.g • (s.u ᵥ* chunkTransition c S) := by
+  have hMsum : (∑ j : Fin c.length, aRow c s j • (chunkU c - chunkW c * S) j)
+      = (∑ j, aRow c s j • chunkU c j) - ∑ j, aRow c s j • (chunkW c j ᵥ* S) := by
+    rw [← Finset.sum_sub_distrib]
+    exact Finset.sum_congr rfl (fun j _ => smul_sub _ _ _)
+  have hM_step : (chunkU (c ++ [s]) - chunkW (c ++ [s]) * S) (incLast c s)
+      = s.wv - Real.exp (totalDecay c + s.g) • (s.u ᵥ* S)
+        - ∑ j, aRow c s j • (chunkU c - chunkW c * S) j := by
+    have hW : (chunkW (c ++ [s]) * S) (incLast c s)
+        = ((Real.exp (totalDecay c + s.g) • s.u
+            - ∑ j, aRow c s j • chunkW c j) ᵥ* S) := by
+      rw [show (chunkW (c ++ [s]) * S) (incLast c s)
+          = (chunkW (c ++ [s]) (incLast c s)) ᵥ* S from rfl, chunkW_incLast]
+    rw [show (chunkU (c ++ [s]) - chunkW (c ++ [s]) * S) (incLast c s)
+        = chunkU (c ++ [s]) (incLast c s) - (chunkW (c ++ [s]) * S) (incLast c s) from rfl,
+      chunkU_incLast, hW, Matrix.sub_vecMul, Matrix.smul_vecMul, Matrix.sum_vecMul]
+    simp only [Matrix.smul_vecMul, hMsum]
+    abel
+  have hYsplit : s.u ᵥ* (S + (chunkKt c)ᵀ * (chunkU c - chunkW c * S))
+      = s.u ᵥ* S + s.u ᵥ* ((chunkKt c)ᵀ * (chunkU c - chunkW c * S)) := by
+    rw [Matrix.vecMul_add]
+  have key : (chunkU (c ++ [s]) - chunkW (c ++ [s]) * S) (incLast c s)
+      = s.wv - Real.exp (totalDecay c + s.g) •
+          (s.u ᵥ* (S + (chunkKt c)ᵀ * (chunkU c - chunkW c * S))) := by
+    rw [hM_step, sum_aRow_smul, hYsplit, smul_add]
+    abel
+  rw [key, chunkTransition, Matrix.vecMul_smul, smul_smul,
+    mul_comm (Real.exp s.g) (Real.exp (totalDecay c)), ← Real.exp_add]
+
 /-- Закон добавления шага в конец чанка (append-singleton law) для `chunkTransition`. -/
 theorem chunkTransition_append_singleton (c : Chunk dK dV) (s : Step dK dV)
     (S : State dK dV) :
@@ -468,29 +505,10 @@ theorem chunkTransition_append_singleton (c : Chunk dK dV) (s : Step dK dV)
     intro j
     rw [hMc]
     rfl
-  have hMsum : (∑ j : Fin c.length, aRow c s j • Mc j)
-      = (∑ j, aRow c s j • chunkU c j) - ∑ j, aRow c s j • (chunkW c j ᵥ* S) := by
-    rw [← Finset.sum_sub_distrib]
-    exact Finset.sum_congr rfl (fun j _ => by rw [hMc_row j, smul_sub])
-  have hYsplit : s.u ᵥ* Y = s.u ᵥ* S + s.u ᵥ* ((chunkKt c)ᵀ * Mc) := by
-    rw [hY, Matrix.vecMul_add]
-  have hM_step : (chunkU (c ++ [s]) - chunkW (c ++ [s]) * S) (incLast c s)
-      = s.wv - Real.exp (totalDecay c + s.g) • (s.u ᵥ* S)
-        - ∑ j, aRow c s j • Mc j := by
-    have hW : (chunkW (c ++ [s]) * S) (incLast c s)
-        = ((Real.exp (totalDecay c + s.g) • s.u
-            - ∑ j, aRow c s j • chunkW c j) ᵥ* S) := by
-      rw [show (chunkW (c ++ [s]) * S) (incLast c s)
-          = (chunkW (c ++ [s]) (incLast c s)) ᵥ* S from rfl, chunkW_incLast]
-    rw [show (chunkU (c ++ [s]) - chunkW (c ++ [s]) * S) (incLast c s)
-        = chunkU (c ++ [s]) (incLast c s) - (chunkW (c ++ [s]) * S) (incLast c s) from rfl,
-      chunkU_incLast, hW, Matrix.sub_vecMul, Matrix.smul_vecMul, Matrix.sum_vecMul]
-    simp only [Matrix.smul_vecMul, hMsum]
-    abel
   have hM_last : (chunkU (c ++ [s]) - chunkW (c ++ [s]) * S) (incLast c s)
       = s.wv - Real.exp (totalDecay c + s.g) • (s.u ᵥ* Y) := by
-    rw [hM_step, sum_aRow_smul, hYsplit, smul_add]
-    abel
+    rw [chunkM_incLast, chunkTransition, Matrix.vecMul_smul, smul_smul, ← hY,
+      mul_comm (Real.exp s.g) (Real.exp (totalDecay c)), ← Real.exp_add]
   -- разложение `K̃'ᵀ · M'`
   have hKtT : (chunkKt (c ++ [s]))ᵀ * (chunkU (c ++ [s]) - chunkW (c ++ [s]) * S)
       = (chunkKt c)ᵀ * Mc
@@ -525,14 +543,17 @@ theorem chunkTransition_append_singleton (c : Chunk dK dV) (s : Step dK dV)
 * `chunkW_inc`, `chunkU_inc` — строки `W`/`U` на старых индексах не меняются;
 * **`chunkW_incLast`**, **`chunkU_incLast`** — строки нового шага:
   `W'_n = ũ_n − Σ_j a_j • W_j`, `U'_n = wv − Σ_j a_j • U_j`;
+* **`chunkM_incLast`** — строка нового шага матрицы `M = U − W S`:
+  `M'_n = wv − e^{g} • (u ᵥ* chunkTransition c S)` (приращение записи шага `s`);
 * **`chunkTransition_append_singleton`** — закон добавления шага в конец:
   `chunkTransition (c ++ [s]) S = gdn2Step s (chunkTransition c S)`.
 
 Из последнего в `ChunkEquiv.lean` индукцией по списку (`List.reverseRecOn`) получается
 `wy_chunk_state` — общий случай T2.B.
 
-Осталось (не доказано):
-* `wy_chunk_outs` / `wy_chunk_outs_len2` — выходы (`ChunkOuts.lean`, другой кодер).
+`chunkM_incLast` вместе с `chunkKt_inc`/`chunkU_inc`/`chunkW_inc` даёт в `ChunkEquiv.lean`
+закон добавления шага для **выходов** (`chunkOuts_append_singleton`, `chunkOut_incLast`),
+из которого индукцией получается общий случай T2.C — `wy_chunk_outs`.
 -/
 
 end SpatialIntel

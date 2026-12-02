@@ -32,8 +32,11 @@ use tracing_subscriber::EnvFilter;
 )]
 struct Cli {
     /// Уровень логирования (`error|warn|info|debug|trace`) или `EnvFilter`.
-    #[arg(long, global = true, default_value = "info", env = "SI_LOG")]
-    log: String,
+    ///
+    /// Без флага и без `SI_LOG`/`RUST_LOG` берётся [`default_log_level`]:
+    /// `info` для обычных команд, `warn` для `verify-math` (см. функцию).
+    #[arg(long, global = true, env = "SI_LOG")]
+    log: Option<String>,
 
     /// Подкоманда.
     #[command(subcommand)]
@@ -61,7 +64,11 @@ enum Command {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    init_tracing(&cli.log);
+    let level = cli
+        .log
+        .clone()
+        .unwrap_or_else(|| default_log_level(&cli.command).to_string());
+    init_tracing(&level);
 
     tracing::debug!(backend = backend::BACKEND_NAME, "старт si");
     match cli.command {
@@ -71,6 +78,20 @@ fn main() -> anyhow::Result<()> {
         Command::GenData(args) => commands::gen_data::run(args),
         Command::VerifyMath(args) => commands::verify_math::run(args),
         Command::Export(args) => commands::export::run(args),
+    }
+}
+
+/// Уровень логирования по умолчанию для подкоманды.
+///
+/// `verify-math` — ворота G3: его вывод читает ночной скрипт, а рантайм CubeCL
+/// пишет на `INFO` весь IR каждого ядра (тысячи строк на ядро,
+/// `cubecl-runtime`/`cubecl-llvm` через `tracing`). Поэтому по умолчанию здесь
+/// `warn`: в stdout остаются только таблица и сводка, а `--log info` или
+/// `SI_LOG=info` возвращают всё как есть.
+fn default_log_level(command: &Command) -> &'static str {
+    match command {
+        Command::VerifyMath(_) => "warn",
+        _ => "info",
     }
 }
 

@@ -39,6 +39,7 @@
 pub mod error;
 pub mod model;
 pub mod nn;
+pub mod ops;
 pub mod state;
 pub mod vision;
 

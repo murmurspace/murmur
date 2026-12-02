@@ -5,15 +5,14 @@
 //! 1. **Бюджет шагов** — [`TrainConfig::steps_from_budget`] (`max_steps`, иначе
 //!    `tokens_budget / токенов-за-шаг`), SPEC §9.
 //! 2. **LR** — [`TrainConfig::lr_at`] (warmup + cosine/constant/inv-sqrt).
-//! 3. **Gradient accumulation** — `TrainConfig::grad_accum` микро-батчей на один
-//!    оптимизационный шаг. Реализовано как сумма лоссов микро-батчей с весом
-//!    `1/grad_accum`: математически это ровно усреднение градиентов
-//!    (grad = ∂/∂θ Σ L_i / k), что и есть accumulation. Отличие от
-//!    «классического» accumulation только в памяти: граф держит все
-//!    микро-батчи сразу, поэтому для 8 GB (SPEC §13.2) включается
-//!    `Recompute::LoopOnly`. Обратное (пошаговый backward + слияние
-//!    `GradientsParams`) в 0.22 возможно (`GradientsAccumulator`, [TRAIN] §3.8),
-//!    но дороже по памяти графа; выбрана форма, не меняющая оптимизацию.
+//! 3. **Микро-батчи и backward на каждом** — `TrainConfig::grad_accum`
+//!    микро-батчей на один оптимизационный шаг. `backward()` вызывается
+//!    **внутри** цикла по микро-батчам, градиенты складываются в
+//!    [`GradientsParams`], `optimizer.step` — один раз в конце шага. Математика
+//!    та же, что у «суммы лоссов с весом `1/grad_accum`» (grad = ∂/∂θ Σ L_i / k),
+//!    но память — **один** граф, а не `accum` графов сразу (perf-plan §2.1 c;
+//!    в 0.22 нет `retain_graph`, поэтому старый вариант держал все графы до
+//!    единственного `backward`, см. P5 в perf-brief §4).
 //! 4. **Clip по норме** — `grad_clip` из конфигурации (SPEC §13.1). Реализован
 //!    своим проходом по `GradientsParams` (см. [`clip_gradients`]): в Burn 0.22
 //!    `GradientsParams::clip_by_norm` больше нет, а встроенный
@@ -22,6 +21,33 @@
 //!    выбран собственный глобальный клип.
 //! 5. **Логирование/валидация/чекпоинты** — по `log_every` / `eval_every` /
 //!    `ckpt_every`.
+//!
+//! ## Память шага (perf-plan §2.1 d–e)
+//!
+//! Правила, которые держат пик VRAM предсказуемым на 8 GB (SPEC §13.2):
+//!
+//! * **Ни одного forward под автодиффом без `backward`/`detach`.** Граф растёт
+//!   в глобальном `STATE` автодиффа, и «сиротские» подграфы живут там до
+//!   следующего `backward` (perf-mem-ce §2.3). Отсюда три конкретных правила:
+//!   обучающий forward — ровно один микро-батч до `backward` (п. 3 выше);
+//!   валидация идёт через [`Trainer::evaluate`] (`Module::valid()` плюс
+//!   `without_autodiff()` на входах — граф не строится вовсе); визуальный
+//!   энкодер заморожен и детачится внутри `si-model` (`vision/mod.rs`:
+//!   `x.detach()`), поэтому его активации в граф не попадают — на это
+//!   опирается оценка памяти мультимодального батча.
+//! * **`memory_cleanup()` в конце каждого шага** (после `optimizer.step`):
+//!   «детерминированное освобождение» в CubeCL 0.11.4 — это явная очистка
+//!   (`Cleanup::Explicit` + drain drop-queue + `clear_unpinned`), а не `sync()`
+//!   (perf-mem-ce §1.2). В середине backward её звать нельзя: она отдаёт
+//!   страницы, которые тут же понадобятся.
+//! * **Предохранитель перед шагом**: если свободной по бюджету VRAM меньше
+//!   [`MIN_FREE_BYTES_BEFORE_STEP`] — очистка и повторная проверка; если места
+//!   всё ещё нет, шаг пропускается с `WARN` и счётчиком (см.
+//!   [`StepStats::skipped`]), а не падением. Прогон останавливается только
+//!   после [`MAX_CONSECUTIVE_SKIPS`] пропусков подряд.
+//! * **Детектор утечки**: раз в [`LEAK_CHECK_EVERY`] шагов `bytes_reserved`
+//!   сравнивается с базой после прогрева; рост больше [`LEAK_GROWTH_RATIO`]
+//!   при неизменных формах — `WARN` с числами.
 //!
 //! ## Recurrent loop (THEORY §2)
 //!
@@ -47,6 +73,10 @@ use burn::tensor::activation::log_softmax;
 use burn::tensor::{Device, Int, Tensor};
 use si_core::config::{ModelConfig, Recompute, RunConfig};
 use si_core::rng::{SplitMix64, derive_seed};
+use si_eval::metrics::{
+    DEFAULT_MEMORY_BUDGET_BYTES, LEAK_GROWTH_RATIO, MIN_FREE_BYTES_BEFORE_STEP, MemoryProbe,
+    MemorySnapshot, PoolMemoryProbe, headroom_bytes, pool_snapshot, reserved_growth_exceeds,
+};
 use si_model::SpatialIntel;
 use tracing::{info, warn};
 
@@ -60,6 +90,24 @@ use crate::recompute::RecomputePlan;
 /// Канал `derive_seed` для числа итераций цикла.
 const CHANNEL_ITERATIONS: u64 = 0x1D;
 
+/// Сколько первых шагов считать «прогревом» аллокатора для детектора утечки.
+///
+/// Пул нарезает страницы под реальные формы аллокаций и перестаёт расти после
+/// 2–3 шагов (perf-plan §2.1 d3), поэтому база `bytes_reserved` берётся на
+/// последнем шаге прогрева, а не на нулевом: на нулевом пул ещё пуст.
+const MEMORY_BASELINE_STEPS: usize = 3;
+
+/// Период сравнения `bytes_reserved` с базой в детекторе утечки (perf-plan §2.1 d6).
+pub const LEAK_CHECK_EVERY: usize = 100;
+
+/// Сколько пропусков подряд по предохранителю считать аварийной ситуацией.
+///
+/// perf-plan §2.1(e): «>10 пропусков подряд → checkpoint-save и останов с
+/// отчётом». Ошибку возвращает [`Trainer::train_step`], цикл
+/// [`Trainer::run`] её пробрасывает: прогон завершается с сообщением, а не
+/// паникой и не бесконечным пропуском.
+pub const MAX_CONSECUTIVE_SKIPS: usize = 10;
+
 /// Верхняя граница числа батчей на одну валидацию по умолчанию.
 ///
 /// Валидация — не обучение: 32 батча по `micro_batch × seq_len` дают статистику
@@ -72,14 +120,17 @@ pub struct StepStats {
     /// Номер шага (0-based).
     pub step: usize,
     /// Средний masked cross-entropy лосс по микро-батчам шага.
+    ///
+    /// На пропущенном предохранителем шаге — `NaN` («не измерено», в JSON это
+    /// `null`): выдумывать число для шага, который не считался, нельзя.
     pub loss: f64,
     /// Perplexity (`exp(loss)`).
     pub perplexity: f64,
     /// Learning rate, применённый на этом шаге.
     pub lr: f64,
-    /// Участвовавших в лоссе токенов.
+    /// Участвовавших в лоссе токенов (`0` на пропущенном шаге: данных не было).
     pub tokens: u64,
-    /// Число батчей на эпоху, из которой пришли данные.
+    /// Число батчей на эпоху, из которой пришли данные (`0` на пропущенном шаге).
     pub epoch: u64,
     /// Число итераций цикла на шаге (`None` — loop выключен).
     pub n_iter: Option<usize>,
@@ -87,6 +138,10 @@ pub struct StepStats {
     pub elapsed_ms: u64,
     /// Пропускная способность шага, токенов/с.
     pub tokens_per_sec: f64,
+    /// Снимок памяти пула после шага (`None` — бэкенд не отчитывается, например `flex`).
+    pub memory: Option<MemorySnapshot>,
+    /// Шаг пропущен предохранителем памяти: ни данных, ни весов он не тронул.
+    pub skipped: bool,
 }
 
 /// Итог валидации.
@@ -115,6 +170,14 @@ pub struct TrainSummary {
     pub best_eval_ppl: Option<f64>,
     /// Время прогона, мс.
     pub wall_ms: u64,
+    /// Шагов пропущено предохранителем памяти (perf-plan §2.1 e).
+    pub skipped_steps: u64,
+    /// Сколько раз за прогон вызывался `memory_cleanup()`.
+    pub memory_cleanups: u64,
+    /// Пик памяти пула за прогон, байт (`None` — бэкенд не отчитывается).
+    pub peak_bytes: Option<u64>,
+    /// Источник измерения памяти (`None`-значения `peak_bytes` тоже надо подписывать).
+    pub memory_probe: &'static str,
 }
 
 /// Проверить конфигурацию запуска до инициализации модели.
@@ -176,6 +239,132 @@ pub fn validate_run(cfg: &RunConfig) -> Result<()> {
     Ok(())
 }
 
+/// Вердикт предохранителя памяти перед шагом (perf-plan §2.1 e).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardVerdict {
+    /// Места достаточно — либо бэкенд не отчитывается о пуле (`flex`).
+    Proceed,
+    /// После `memory_cleanup()` свободного всё ещё меньше порога: шаг не начинаем.
+    Skip {
+        /// Свободно по меркам бюджета после очистки, байт.
+        free_bytes: u64,
+    },
+}
+
+/// Гигиена памяти шага: очистка, предохранитель, счётчики, детектор утечки.
+///
+/// Отдельная структура, а не поля [`Trainer`]: правила не зависят ни от модели,
+/// ни от оптимизатора, и их можно менять (бюджет, порог) без пересборки шага.
+/// Все правила — из perf-plan §2.1 (d2, d3, d6, e).
+#[derive(Debug, Clone, Copy)]
+struct MemoryWatch {
+    /// Бюджет VRAM процесса, байт: «свободно» = бюджет − `bytes_reserved`.
+    budget_bytes: u64,
+    /// Сколько раз вызван `memory_cleanup()` (гигиена + предохранитель).
+    cleanups: u64,
+    /// Сколько шагов пропущено предохранителем за прогон.
+    skipped: u64,
+    /// Пропусков подряд — для порога [`MAX_CONSECUTIVE_SKIPS`].
+    consecutive_skips: usize,
+    /// `bytes_reserved` после прогрева — база детектора утечки.
+    baseline_reserved: Option<u64>,
+}
+
+impl MemoryWatch {
+    /// Гигиена памяти с бюджетом по умолчанию (6.5 GiB, perf-plan §0).
+    fn new() -> Self {
+        Self {
+            budget_bytes: DEFAULT_MEMORY_BUDGET_BYTES,
+            cleanups: 0,
+            skipped: 0,
+            consecutive_skips: 0,
+            baseline_reserved: None,
+        }
+    }
+
+    /// Явная очистка пула со счётчиком (perf-plan §2.1 d4).
+    ///
+    /// На бэкенде без пулов (`flex`) это no-op трейта, но счётчик всё равно
+    /// растёт: он меряет **вызовы** правила «очистка в конце шага», а не
+    /// освобождённые байты.
+    fn cleanup(&mut self, device: &Device) {
+        device.memory_cleanup();
+        self.cleanups = self.cleanups.saturating_add(1);
+    }
+
+    /// Предохранитель перед шагом (perf-plan §2.1 e).
+    ///
+    /// Порядок ровно как в плане: снимок пула → если запаса меньше
+    /// [`MIN_FREE_BYTES_BEFORE_STEP`] → `memory_cleanup()` → повторный снимок →
+    /// если места всё ещё нет, шаг пропускается.
+    ///
+    /// Запас считается по [`headroom_bytes`], то есть по `max(bytes_reserved,
+    /// pages_peak)`, а не по «свободно сейчас»: очистка в конце каждого шага
+    /// сбрасывает `bytes_reserved` до веса параметров, и проверка «сейчас
+    /// свободно» пропускала бы шаг, который снова дойдёт до пика.
+    fn guard(&mut self, device: &Device) -> GuardVerdict {
+        // Бэкенд не отчитывается о пуле (flex): измерять нечего — не мешаем шагу.
+        let Some(snapshot) = pool_snapshot(device) else {
+            return GuardVerdict::Proceed;
+        };
+        if headroom_bytes(&snapshot, self.budget_bytes) >= MIN_FREE_BYTES_BEFORE_STEP {
+            return GuardVerdict::Proceed;
+        }
+        // Первая мера — детерминированное освобождение (perf-mem-ce §1.2):
+        // drain drop-queue, release пустых страниц, `clear_unpinned`.
+        self.cleanup(device);
+        let Some(after) = pool_snapshot(device) else {
+            return GuardVerdict::Proceed;
+        };
+        let free = headroom_bytes(&after, self.budget_bytes);
+        if free >= MIN_FREE_BYTES_BEFORE_STEP {
+            GuardVerdict::Proceed
+        } else {
+            GuardVerdict::Skip { free_bytes: free }
+        }
+    }
+
+    /// Шаг применился: серия пропусков прервана.
+    fn note_applied_step(&mut self) {
+        self.consecutive_skips = 0;
+    }
+
+    /// База после прогрева и детектор утечки (perf-plan §2.1 d3, d6).
+    ///
+    /// Формы батча в прогоне постоянны (`seq_len`/`micro_batch` из конфигурации),
+    /// поэтому рост зарезервированного объёма — это утечка, а не новая форма
+    /// аллокации. Единственная законная причина роста — смена `n_iter` при
+    /// `randomize_iterations`; она даёт колебания в один-два тензора, а не 5 %.
+    fn observe(&mut self, step: usize, snapshot: Option<MemorySnapshot>) {
+        let Some(snapshot) = snapshot else {
+            return;
+        };
+        if step < MEMORY_BASELINE_STEPS {
+            self.baseline_reserved = Some(snapshot.bytes_reserved);
+            return;
+        }
+        if step == 0 || !step.is_multiple_of(LEAK_CHECK_EVERY) {
+            return;
+        }
+        let Some(baseline) = self.baseline_reserved else {
+            return;
+        };
+        if reserved_growth_exceeds(baseline, snapshot.bytes_reserved, LEAK_GROWTH_RATIO) {
+            let growth = (snapshot.bytes_reserved as f64 - baseline as f64)
+                / (baseline.max(1) as f64)
+                * 100.0;
+            warn!(
+                step,
+                baseline_bytes = baseline,
+                current_bytes = snapshot.bytes_reserved,
+                growth_percent = growth,
+                "рост bytes_reserved при неизменных формах: похоже на утечку памяти \
+                 (perf-plan §2.1 d6)"
+            );
+        }
+    }
+}
+
 /// Тренер SFT.
 ///
 /// Не-generic: в Burn 0.22 бэкенда в типах нет, autodiff включается на
@@ -202,6 +391,10 @@ pub struct Trainer {
     ckpt_dir: Option<PathBuf>,
     best_eval_ppl: Option<f64>,
     history: Vec<StepStats>,
+    /// Гигиена памяти шага: очистка, предохранитель, детектор утечки.
+    memory: MemoryWatch,
+    /// Сколько раз применён `optimizer.step` (критерий «шаг = один step»).
+    optimizer_steps: u64,
 }
 
 impl std::fmt::Debug for Trainer {
@@ -214,6 +407,10 @@ impl std::fmt::Debug for Trainer {
             .field("cfg_hash", &self.cfg_hash)
             .field("recompute", &self.recompute.describe())
             .field("best_eval_ppl", &self.best_eval_ppl)
+            .field("memory_budget_bytes", &self.memory.budget_bytes)
+            .field("memory_cleanups", &self.memory.cleanups)
+            .field("skipped_steps", &self.memory.skipped)
+            .field("optimizer_steps", &self.optimizer_steps)
             .finish_non_exhaustive()
     }
 }
@@ -259,6 +456,9 @@ impl Trainer {
         let model = SpatialIntel::init(&cfg.model, &device);
         let ckpt_dir = Some(PathBuf::from(&cfg.out_dir).join("ckpt"));
         let rng_state = derive_seed(cfg.train.seed, CHANNEL_ITERATIONS, 0);
+        // Проверка «бэкенд умеет отчитываться о пуле» — до цикла обучения:
+        // от неё зависит, работает ли предохранитель памяти (perf-plan §2.1 e).
+        let snapshot_usage = pool_snapshot(&device);
 
         info!(
             run = %cfg.name,
@@ -274,6 +474,19 @@ impl Trainer {
         );
         if cfg.train.bf16 {
             info!("bf16-вычисления: master-веса fp32 (SPEC §13.1)");
+        }
+        if let Some(usage) = &snapshot_usage {
+            info!(
+                memory_budget_bytes = DEFAULT_MEMORY_BUDGET_BYTES,
+                bytes_reserved = usage.bytes_reserved,
+                bytes_in_use = usage.bytes_in_use,
+                "аллокатор отчитывается о пуле: включены предохранитель шага и детектор утечки"
+            );
+        } else {
+            info!(
+                "бэкенд не отчитывается о пуле памяти: предохранитель шага выключен \
+                 (ожидаемо для flex)"
+            );
         }
         if let Some(v) = &cfg.model.vision {
             let total = cfg.train.seq_len.saturating_add(v.n_visual_tokens());
@@ -301,6 +514,8 @@ impl Trainer {
             ckpt_dir,
             best_eval_ppl: None,
             history: Vec::new(),
+            memory: MemoryWatch::new(),
+            optimizer_steps: 0,
         })
     }
 
@@ -361,6 +576,45 @@ impl Trainer {
         self.ckpt_dir = Some(dir.into());
     }
 
+    /// Задать бюджет VRAM процесса, байт (по умолчанию [`DEFAULT_MEMORY_BUDGET_BYTES`]).
+    ///
+    /// Бюджет нужен предохранителю памяти: Burn 0.22 не отдаёт свободный объём
+    /// карты (perf-mem-ce §1.1), поэтому «свободно» считается как
+    /// `бюджет − bytes_reserved`. Для карты другого размера бюджет задаётся
+    /// здесь — до первого [`Trainer::train_step`].
+    pub fn set_memory_budget_bytes(&mut self, bytes: u64) {
+        self.memory.budget_bytes = bytes;
+    }
+
+    /// Текущий бюджет VRAM процесса, байт.
+    pub fn memory_budget_bytes(&self) -> u64 {
+        self.memory.budget_bytes
+    }
+
+    /// Сколько раз за прогон вызывался `memory_cleanup()`.
+    ///
+    /// Правило «одна очистка на шаг» проверяется этим счётчиком: предохранитель
+    /// может добавить очистку сверху, но только когда бэкенд сообщает о нехватке
+    /// памяти (на `flex` отчёта нет, поэтому там ровно один вызов на шаг).
+    pub fn memory_cleanups(&self) -> u64 {
+        self.memory.cleanups
+    }
+
+    /// Сколько шагов пропущено предохранителем памяти.
+    pub fn skipped_steps(&self) -> u64 {
+        self.memory.skipped
+    }
+
+    /// Сколько раз применён `optimizer.step` (должен совпадать с числом шагов).
+    pub fn optimizer_steps(&self) -> u64 {
+        self.optimizer_steps
+    }
+
+    /// Снимок памяти пула прямо сейчас (`None` — бэкенд не отчитывается).
+    pub fn memory_snapshot(&self) -> Option<MemorySnapshot> {
+        pool_snapshot(&self.device)
+    }
+
     /// LR текущего шага.
     fn lr_at(&self, step: usize) -> f64 {
         self.cfg.train.lr_at(step, self.total_steps)
@@ -381,7 +635,28 @@ impl Trainer {
         }
     }
 
-    /// Один оптимизационный шаг (с accumulation внутри).
+    /// Один оптимизационный шаг: микро-батчи, backward на каждом, один `step`.
+    ///
+    /// ## Математика (не меняется)
+    ///
+    /// Лосс шага — среднее по микро-батчам: `L = Σ_i L_i / accum`, где `L_i` —
+    /// masked cross-entropy `i`-го микро-батча (деление на маску — внутри
+    /// [`masked_cross_entropy`]). Градиент шага — `∂L/∂θ = Σ_i ∂L_i/∂θ / accum`,
+    /// то есть то же, что давал один `backward()` по сумме лоссов: сложение
+    /// линейно и ассоциативно, порядок суммирования — по возрастанию `i`
+    /// (как и раньше).
+    ///
+    /// ## Память (perf-plan §2.1 c, e)
+    ///
+    /// * `backward()` — **внутри** цикла: живёт ровно один граф микро-батча.
+    ///   Старый вариант держал `accum` графов (P5 в perf-brief §4), потому что
+    ///   в 0.22 нет `retain_graph`.
+    /// * Градиенты складываются в [`GradientsParams`] через `accumulate_grads`
+    ///   (в 0.22 `register` **заменяет** тензор, а не складывает).
+    /// * `optimizer.step` — один раз, после цикла: число шагов оптимизатора
+    ///   равно числу вызовов этого метода (счётчик [`Trainer::optimizer_steps`]).
+    /// * `memory_cleanup()` — в конце шага, после `optimizer.step`.
+    /// * предохранитель памяти — до первого `forward`.
     pub fn train_step(&mut self, provider: &mut dyn BatchProvider) -> Result<StepStats> {
         if self.step >= self.total_steps {
             return Err(TrainError::Config(format!(
@@ -393,9 +668,52 @@ impl Trainer {
         let n_iter = self.n_iter_for_step();
         let accum = self.cfg.train.grad_accum.max(1);
 
-        let mut accumulated: Option<Tensor<1>> = None;
+        // Предохранитель (perf-plan §2.1 e) — до первого forward: иначе первая
+        // же крупная аллокация активаций упирается в `device allocation failed`.
+        if let GuardVerdict::Skip { free_bytes } = self.memory.guard(&self.device) {
+            self.memory.skipped = self.memory.skipped.saturating_add(1);
+            self.memory.consecutive_skips += 1;
+            let consecutive = self.memory.consecutive_skips;
+            warn!(
+                step = self.step,
+                free_bytes,
+                budget_bytes = self.memory.budget_bytes,
+                skipped_total = self.memory.skipped,
+                consecutive,
+                "шаг пропущен: свободной VRAM меньше порога предохранителя \
+                 (perf-plan §2.1 e)"
+            );
+            if consecutive > MAX_CONSECUTIVE_SKIPS {
+                return Err(TrainError::Config(format!(
+                    "предохранитель памяти: {consecutive} пропущенных шагов подряд \
+                     (свободно {free_bytes} Б из бюджета {} Б); сохраните чекпоинт и \
+                     остановите прогон — уменьшите micro_batch/seq_len или включите \
+                     recompute (perf-plan §2.1 e)",
+                    self.memory.budget_bytes
+                )));
+            }
+            let stats = StepStats {
+                step: self.step,
+                loss: f64::NAN,
+                perplexity: f64::NAN,
+                lr: self.lr_at(self.step),
+                tokens: 0,
+                epoch: 0,
+                n_iter,
+                elapsed_ms: elapsed_ms(started),
+                tokens_per_sec: 0.0,
+                memory: pool_snapshot(&self.device),
+                skipped: true,
+            };
+            self.advance_step(0);
+            return Ok(stats);
+        }
+
+        let mut accumulated = GradientsParams::new();
+        let mut loss_sum = 0.0f64;
         let mut tokens: u64 = 0;
         let mut epoch: u64 = 0;
+        let mut n_micro = 0usize;
 
         for _ in 0..accum {
             let batch = provider
@@ -404,45 +722,42 @@ impl Trainer {
             tokens = tokens.saturating_add(batch.n_tokens as u64);
             epoch = batch.epoch;
 
-            let (logits, visual_prefix) = self.forward_train(&batch, n_iter)?;
-            let (targets, loss_mask) =
-                align_targets(batch.targets, batch.loss_mask, visual_prefix, &batch.input)?;
-            // Деление на accum — чтобы градиент шага был средним по микро-батчам.
-            let loss = masked_cross_entropy(logits, targets, loss_mask)?
-                .div_scalar(accum as f32);
-            accumulated = Some(match accumulated {
-                Some(acc) => acc + loss,
-                None => loss,
-            });
+            let value = self.micro_batch_step(&batch, n_iter, accum, &mut accumulated)?;
+            if !value.is_finite() {
+                return Err(TrainError::NonFinite {
+                    step: self.step,
+                    what: "loss",
+                });
+            }
+            loss_sum += value;
+            n_micro += 1;
         }
 
-        let loss = accumulated.ok_or_else(|| {
-            TrainError::Config("ни один микро-батч не участвовал в шаге".into())
-        })?;
-        let loss_value = read_scalar(loss.clone());
-        if !loss_value.is_finite() {
-            return Err(TrainError::NonFinite {
-                step: self.step,
-                what: "loss",
-            });
+        if n_micro == 0 {
+            return Err(TrainError::Config(
+                "ни один микро-батч не участвовал в шаге".into(),
+            ));
         }
+        let loss_value = loss_sum;
 
-        // Один backward на суммарный лосс микро-батчей: в 0.22 `retain_graph`
-        // нет, граф потребляется одним вызовом ([TRAIN] §4.3).
-        let grads = loss.backward();
         let model = self
             .model
             .take()
-            .ok_or_else(|| TrainError::Model("модель изъята перед backward".into()))?;
-        let params = GradientsParams::from_grads(grads, &model);
-        let params = clip_gradients(&model, params, self.cfg.train.grad_clip as f32);
+            .ok_or_else(|| TrainError::Model("модель изъята перед шагом оптимизатора".into()))?;
+        let params = clip_gradients(&model, accumulated, self.cfg.train.grad_clip as f32);
         let lr = self.lr_at(self.step);
         let updated = self.optimizer.step(lr, model, params);
         self.model = Some(updated);
+        self.optimizer_steps = self.optimizer_steps.saturating_add(1);
 
-        let elapsed = started.elapsed();
-        let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
-        let secs = elapsed.as_secs_f64().max(f64::MIN_POSITIVE);
+        // Конец шага: детерминированное освобождение (perf-plan §2.1 d4).
+        // Только здесь — в середине backward очистка отдала бы страницы,
+        // которые понадобятся на этом же backward (perf-mem-ce §2.2).
+        self.memory.cleanup(&self.device);
+        let memory = pool_snapshot(&self.device);
+        self.memory.observe(self.step, memory);
+
+        let secs = started.elapsed().as_secs_f64().max(f64::MIN_POSITIVE);
         let stats = StepStats {
             step: self.step,
             loss: loss_value,
@@ -451,14 +766,26 @@ impl Trainer {
             tokens,
             epoch,
             n_iter,
-            elapsed_ms,
+            elapsed_ms: elapsed_ms(started),
             tokens_per_sec: tokens as f64 / secs,
+            memory,
+            skipped: false,
         };
 
+        self.memory.note_applied_step();
+        self.advance_step(tokens);
+        Ok(stats)
+    }
+
+    /// Сдвинуть счётчики прогона после шага (в том числе пропущенного).
+    ///
+    /// Номер итерации для следующего шага выводится из его номера
+    /// (`derive_seed`), поэтому повторный вывод после инкремента — не «двойной
+    /// расход» ГПСЧ, а восстановление того же счётного состояния.
+    fn advance_step(&mut self, tokens: u64) {
         self.step += 1;
         self.tokens_seen = self.tokens_seen.saturating_add(tokens);
         self.rng_state = derive_seed(self.cfg.train.seed, CHANNEL_ITERATIONS, self.step as u64);
-        Ok(stats)
     }
 
     /// Основной цикл обучения до исчерпания бюджета.
@@ -468,7 +795,9 @@ impl Trainer {
     ///
     /// Оба провайдера строятся на том же устройстве, что и тренер: в 0.22
     /// устройство — рантайм-значение, а не тип, поэтому «eval на inner-бэкенде»
-    /// выражается не типом, а `model.valid()` внутри [`Trainer::evaluate`].
+    /// выражается не типом, а `model.valid()` плюс `without_autodiff()` на
+    /// входах внутри [`Trainer::evaluate`] (правило orphan-графов, см. док
+    /// модуля).
     pub fn run(
         &mut self,
         train: &mut dyn BatchProvider,
@@ -476,15 +805,22 @@ impl Trainer {
     ) -> Result<TrainSummary> {
         let wall_start = Instant::now();
         let mut last_loss = f64::NAN;
+        // Пик памяти пула за прогон: `None`, пока бэкенд не отчитается ни разу.
+        let mut peak_bytes: Option<u64> = None;
 
         while self.step < self.total_steps {
             let stats = self.train_step(train)?;
             last_loss = stats.loss;
             self.history.push(stats);
+            // Проба создаётся на шаг: она держит `&self.device`, а `train_step`
+            // выше берёт `&mut self` (долгоживущая ссылка запретила бы вызов).
+            if let Some(peak) = PoolMemoryProbe::new(&self.device).peak_bytes() {
+                peak_bytes = Some(peak_bytes.map_or(peak, |prev| prev.max(peak)));
+            }
 
             let t = &self.cfg.train;
             let finished = self.step >= self.total_steps;
-            if t.log_every > 0 && (self.step % t.log_every == 0 || finished) {
+            if t.log_every > 0 && (self.step.is_multiple_of(t.log_every) || finished) {
                 info!(
                     step = stats.step,
                     total = self.total_steps,
@@ -496,30 +832,36 @@ impl Trainer {
                     epoch = stats.epoch,
                     n_iter = stats.n_iter,
                     step_ms = stats.elapsed_ms,
+                    skipped = stats.skipped,
+                    bytes_reserved = stats.memory.map(|m| m.bytes_reserved),
+                    bytes_in_use = stats.memory.map(|m| m.bytes_in_use),
+                    bytes_padding = stats.memory.map(|m| m.bytes_padding),
+                    pages_peak_bytes = stats.memory.map(|m| m.pages_peak_bytes),
                     "шаг обучения"
                 );
             }
 
-            if t.eval_every > 0 && self.step % t.eval_every == 0 {
-                if let Some(provider) = eval.as_mut() {
-                    let e = self.evaluate(*provider, DEFAULT_EVAL_BATCHES)?;
-                    let improved = self.best_eval_ppl.map(|b| e.perplexity < b).unwrap_or(true);
-                    if improved {
-                        self.best_eval_ppl = Some(e.perplexity);
-                    }
-                    info!(
-                        step = self.step,
-                        val_loss = e.loss,
-                        val_ppl = e.perplexity,
-                        val_tokens = e.n_tokens,
-                        val_batches = e.n_batches,
-                        best = ?self.best_eval_ppl,
-                        "валидация"
-                    );
+            if t.eval_every > 0
+                && self.step.is_multiple_of(t.eval_every)
+                && let Some(provider) = eval.as_mut()
+            {
+                let e = self.evaluate(*provider, DEFAULT_EVAL_BATCHES)?;
+                let improved = self.best_eval_ppl.map(|b| e.perplexity < b).unwrap_or(true);
+                if improved {
+                    self.best_eval_ppl = Some(e.perplexity);
                 }
+                info!(
+                    step = self.step,
+                    val_loss = e.loss,
+                    val_ppl = e.perplexity,
+                    val_tokens = e.n_tokens,
+                    val_batches = e.n_batches,
+                    best = ?self.best_eval_ppl,
+                    "валидация"
+                );
             }
 
-            if t.ckpt_every > 0 && self.step % t.ckpt_every == 0 {
+            if t.ckpt_every > 0 && self.step.is_multiple_of(t.ckpt_every) {
                 let meta = self.save_checkpoint(None)?;
                 info!(
                     step = meta.step,
@@ -535,14 +877,22 @@ impl Trainer {
             last_loss,
             best_eval_ppl: self.best_eval_ppl,
             wall_ms: wall_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            skipped_steps: self.memory.skipped,
+            memory_cleanups: self.memory.cleanups,
+            peak_bytes,
+            memory_probe: PoolMemoryProbe::new(&self.device).name(),
         })
     }
 
     /// Валидация на отдельном корпусе (без графа, fp32-арифметика бэкенда).
     ///
     /// `Module::valid()` в 0.22 заменяет трейт автодиффа модуля ([TRAIN] §4.4):
-    /// возвращается та же модель с выключенным требованием градиентов, поэтому
-    /// forward не строит граф и `backward` не нужен.
+    /// возвращается та же модель с выключенным требованием градиентов. Одного
+    /// `valid()` мало: входы приходят из батчера, построенного на autodiff-
+    /// устройстве, поэтому они дополнительно переносятся `without_autodiff()` —
+    /// иначе операция «константа с autodiff-устройства × параметр без графа» всё
+    /// равно прошла бы через диспетчер автодиффа. Правило: **ни одного forward
+    /// под автодиффом без `backward`** (см. док модуля, perf-mem-ce §2.3).
     pub fn evaluate(
         &self,
         provider: &mut dyn BatchProvider,
@@ -570,12 +920,10 @@ impl Trainer {
             // Префикс считаем ДО передачи `batch.images` в модель: поле
             // перемещается, и после вызова `batch.images` уже не прочитать.
             let visual_prefix = self.visual_prefix(&batch)?;
-            let logits = model.forward_logits(
-                batch.input.clone(),
-                batch.images,
-                n_iter,
-                &self.cfg.model,
-            );
+            // Входы — вне автодиффа: валидация не строит граф вовсе.
+            let input = batch.input.clone().without_autodiff();
+            let images = batch.images.map(|images| images.without_autodiff());
+            let logits = model.forward_logits(input, images, n_iter, &self.cfg.model);
             let (targets, loss_mask) =
                 align_targets(batch.targets, batch.loss_mask, visual_prefix, &batch.input)?;
             let loss = masked_cross_entropy(logits, targets, loss_mask)?;
@@ -636,6 +984,160 @@ impl Trainer {
     /// Forward обучающей модели с проверкой контракта `forward_logits`.
     ///
     /// Возвращает логиты и число визуальных токенов-префикса.
+    /// Один микро-батч: лосс, backward и накопление градиентов.
+    ///
+    /// Возвращает значение лосса микро-батча (уже с делением на `accum`).
+    /// Две ветки:
+    ///
+    /// * **обычная** — forward логитов целиком, `loss.backward()`, накопление
+    ///   (память — один граф микро-батча, perf-plan §2.1 c);
+    /// * **сегментный рекомпьют** (`Recompute::{LoopOnly, EveryIteration, EveryLayer}`)
+    ///   — [`SpatialIntel::forward_backward_recompute`]: forward без графа, затем
+    ///   пересчёт по сегментам и суррогатный backward по лемме
+    ///   `Recompute.surrogate_grad_eq`. Пик памяти определяется ОДНИМ сегментом,
+    ///   а не всей глубиной модели (perf-plan §2.1 a, замер: 3547 → 899 MiB на
+    ///   `research` при mb1).
+    ///
+    /// Масштаб: в обычной ветке деление на `accum` внутри лосса; в сегментной
+    /// ветке лосс считается один раз без деления (иначе `1/accum` попало бы и в
+    /// возвращаемое значение, и в градиент дважды), поэтому градиенты
+    /// домножаются на `1/accum` при накоплении.
+    fn micro_batch_step(
+        &self,
+        batch: &Batch,
+        n_iter: Option<usize>,
+        accum: usize,
+        accumulated: &mut GradientsParams,
+    ) -> Result<f64> {
+        let policy = self.cfg.train.recompute;
+        if self.recompute.granularity().is_none() {
+            let loss = self.micro_batch_loss(batch, n_iter, accum)?;
+            let value = read_scalar(loss.clone());
+            // Один граф — один backward: `retain_graph` в 0.22 нет.
+            let grads = loss.backward();
+            let model = self.model()?;
+            let fresh = GradientsParams::from_grads(grads, model);
+            accumulate_grads(accumulated, fresh, model, 1.0);
+            return Ok(value);
+        }
+
+        // Сегментный путь: лосс-замыкание получает логиты сегмента головы.
+        let visual_prefix = self.visual_prefix(batch)?;
+        let (targets, loss_mask) = align_targets(
+            batch.targets.clone(),
+            batch.loss_mask.clone(),
+            visual_prefix,
+            &batch.input,
+        )?;
+        let model = self.model()?;
+        let (loss, grads) = model.forward_backward_recompute(
+            batch.input.clone(),
+            batch.images.clone(),
+            n_iter,
+            &self.cfg.model,
+            policy,
+            |logits| {
+                // Формы уже проверены `align_targets`; ошибка здесь означала бы
+                // рассогласование батча с конфигурацией, то есть баг, а не данные.
+                masked_cross_entropy(logits, targets, loss_mask)
+                    .expect("cross-entropy по проверенным формам батча")
+            },
+        );
+        let scale = 1.0 / accum as f32;
+        accumulate_grads(accumulated, grads, model, scale);
+        Ok(loss as f64 * f64::from(scale))
+    }
+
+    /// Лосс одного микро-батча (с делением на `grad_accum`).
+    ///
+    /// Два варианта, выбираемых фичей `ce_chunked`:
+    ///
+    /// * **по умолчанию** — проекция в словарь целиком (`forward_logits`) плюс
+    ///   [`masked_cross_entropy`]: просто и предсказуемо, но материаллизует
+    ///   `[B·S, vocab]` под автодиффом (P1 в `perf-brief` §4);
+    /// * **`ce_chunked`** — [`masked_cross_entropy_chunked`] (`loss_ce`): та же
+    ///   математика (`CE.chunked_ce_eq`, `CE.ce_grad`, `Recompute.surrogate_grad_eq`),
+    ///   но лосс и градиенты считаются чанками по токенам, поэтому пик памяти
+    ///   не зависит от `vocab`. Включается только осознанно: на коротких
+    ///   последовательностях выигрыш мал, а лишний проход головы стоит времени.
+    #[cfg(not(feature = "ce_chunked"))]
+    fn micro_batch_loss(
+        &self,
+        batch: &Batch,
+        n_iter: Option<usize>,
+        accum: usize,
+    ) -> Result<Tensor<1>> {
+        let (logits, visual_prefix) = self.forward_train(batch, n_iter)?;
+        let (targets, loss_mask) = align_targets(
+            batch.targets.clone(),
+            batch.loss_mask.clone(),
+            visual_prefix,
+            &batch.input,
+        )?;
+        Ok(masked_cross_entropy(logits, targets, loss_mask)?.div_scalar(accum as f32))
+    }
+
+    /// Вариант с chunked cross-entropy (фича `ce_chunked`).
+    #[cfg(feature = "ce_chunked")]
+    fn micro_batch_loss(
+        &self,
+        batch: &Batch,
+        n_iter: Option<usize>,
+        accum: usize,
+    ) -> Result<Tensor<1>> {
+        let (hidden, weight, visual_prefix) = self.forward_hidden_train(batch, n_iter)?;
+        let (targets, loss_mask) = align_targets(
+            batch.targets.clone(),
+            batch.loss_mask.clone(),
+            visual_prefix,
+            &batch.input,
+        )?;
+        Ok(
+            crate::masked_cross_entropy_chunked(hidden, weight, targets, loss_mask, crate::CE_CHUNK_TOKENS)?
+                .div_scalar(accum as f32),
+        )
+    }
+
+    /// Скрытые состояния плюс матрица эмбеддинга (путь chunked-CE).
+    #[cfg(feature = "ce_chunked")]
+    fn forward_hidden_train(
+        &self,
+        batch: &Batch,
+        n_iter: Option<usize>,
+    ) -> Result<(Tensor<3>, Tensor<2>, usize)> {
+        let visual_prefix = self.visual_prefix(batch)?;
+        let model = self.model()?;
+        let (hidden, weight) = model.forward_hidden(
+            batch.input.clone(),
+            batch.images.clone(),
+            n_iter,
+            &self.cfg.model,
+        );
+        let [_, seq, dim] = hidden.dims();
+        let expected = self.cfg.train.seq_len + visual_prefix;
+        if seq != expected {
+            return Err(TrainError::Model(format!(
+                "seq скрытых состояний {seq} != train.seq_len {} + visual {visual_prefix}",
+                self.cfg.train.seq_len
+            )));
+        }
+        if dim != self.cfg.model.d_model {
+            return Err(TrainError::Model(format!(
+                "d_model скрытых состояний {dim} != {}",
+                self.cfg.model.d_model
+            )));
+        }
+        let [vocab, weight_dim] = weight.dims();
+        if vocab != self.cfg.model.vocab_size || weight_dim != dim {
+            return Err(TrainError::Model(format!(
+                "матрица эмбеддинга [{vocab}, {weight_dim}] не согласована с моделью"
+            )));
+        }
+        Ok((hidden, weight, visual_prefix))
+    }
+
+    /// Логиты целиком (путь по умолчанию); при фиче `ce_chunked` не используется.
+    #[cfg_attr(feature = "ce_chunked", allow(dead_code))]
     fn forward_train(&self, batch: &Batch, n_iter: Option<usize>) -> Result<(Tensor<3>, usize)> {
         let visual_prefix = self.visual_prefix(batch)?;
         let model = self.model()?;
@@ -823,6 +1325,61 @@ pub fn align_targets(
     ))
 }
 
+/// Длительность в миллисекундах, насыщающая `u64` (для `StepStats`).
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+/// Прибавить градиенты одного микро-батча к накопителю шага (perf-plan §2.1 c).
+///
+/// `GradientsParams::register` в burn 0.22 **заменяет** тензор по `ParamId`, а не
+/// складывает (документация метода это и говорит: «If a tensor is already
+/// registered [...] it will be replaced»), поэтому сложение делается здесь явно:
+/// `acc[id] = acc[id] + fresh[id]`. Порядок сложения — порядок обхода параметров
+/// модели, один и тот же на каждом шаге (детерминизм fp32).
+///
+/// Обходятся параметры **модели**, а не `fresh`: градиент, для которого в модели
+/// нет параметра, смысла не имеет (такого не бывает, но порядок обхода тогда
+/// тоже был бы неопределён).
+pub(crate) fn accumulate_grads(
+    acc: &mut GradientsParams,
+    mut fresh: GradientsParams,
+    model: &SpatialIntel,
+    scale: f32,
+) {
+    /// Сложение двух наборов градиентов по одному параметру.
+    struct Adder<'a> {
+        fresh: &'a mut GradientsParams,
+        acc: &'a mut GradientsParams,
+        scale: f32,
+    }
+
+    impl ModuleVisitor for Adder<'_> {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            let Some(new) = self.fresh.remove::<D>(param.id) else {
+                return;
+            };
+            let new = if (self.scale - 1.0).abs() < f32::EPSILON {
+                new
+            } else {
+                new.mul_scalar(self.scale)
+            };
+            let sum = match self.acc.remove::<D>(param.id) {
+                Some(prev) => prev + new,
+                None => new,
+            };
+            self.acc.register(param.id, sum);
+        }
+    }
+
+    let mut adder = Adder {
+        fresh: &mut fresh,
+        acc,
+        scale,
+    };
+    model.visit(&mut adder);
+}
+
 /// Сумма квадратов норм всех градиентов модуля — как `Tensor<1>`.
 ///
 /// Обход идёт по `ParamId` модели: `GradientsParams` в 0.22 не даёт итератора
@@ -957,7 +1514,7 @@ mod tests {
     fn loop_without_warmup_is_rejected() {
         let cfg = run_cfg(true, 999);
         let err = validate_run(&cfg).err().map(|e| e.code());
-        assert_eq!(err.as_deref(), Some("loop_warmup"));
+        assert_eq!(err, Some("loop_warmup"));
     }
 
     #[test]
@@ -977,7 +1534,7 @@ mod tests {
         let mut cfg = run_cfg(false, 0);
         cfg.train.recompute = Recompute::LoopOnly;
         let err = validate_run(&cfg).err().map(|e| e.code());
-        assert_eq!(err.as_deref(), Some("config"));
+        assert_eq!(err, Some("config"));
     }
 
     #[test]
@@ -986,7 +1543,7 @@ mod tests {
         cfg.model.gdn.state_f32 = false;
         cfg.train.bf16 = true;
         let err = validate_run(&cfg).err().map(|e| e.code());
-        assert_eq!(err.as_deref(), Some("config"));
+        assert_eq!(err, Some("config"));
     }
 
     #[test]
@@ -1025,27 +1582,30 @@ mod tests {
         model
     }
 
-    /// Сквозной шаг на реальных тензорах: forward → masked CE → backward →
-    /// глобальный clip → `ModuleOptimizer::step`. Проверяет, что клип по общей
-    /// норме (`clip_gradients`) и шаг оптимизатора работают на живом графе.
-    #[test]
-    fn train_step_updates_weights_and_reports_finite_loss() {
+    /// Фикстура сквозных тестов шага: конфигурация, устройство и батчер.
+    ///
+    /// `seq_len = 4`, `micro_batch = 1`, `grad_accum = 2` — два микро-батча на
+    /// шаг ловят правило «один backward на микро-батч, один `optimizer.step` на
+    /// шаг». Бюджет — 2 шага. Шаг 0 при `warmup = 1000` имеет lr ≈ 0: веса
+    /// законно не меняются, и тест становится плавающим, поэтому `warmup = 1`
+    /// и `lr = 1e-2`.
+    fn step_fixture() -> (RunConfig, Device, crate::data_loader::Batcher) {
         use crate::data_loader::{BatchSpec, Batcher, Document, PackingMode};
 
         let mut model = tiny_model();
         model.max_seq_len = 64;
-        let mut train = TrainConfig::default();
-        train.seq_len = 4;
-        train.micro_batch = 1;
-        train.grad_accum = 2;
-        train.ckpt_every = 0;
-        train.eval_every = 0;
-        train.log_every = 0;
-        train.recompute = Recompute::None;
-        // Шаг 0 при warmup = 1000 имеет lr ≈ 0: веса законно не меняются, и тест
-        // становится плавающим. Для проверки самого шага нужен ненулевой LR.
-        train.warmup_steps = 1;
-        train.lr = 1e-2;
+        let train = TrainConfig {
+            seq_len: 4,
+            micro_batch: 1,
+            grad_accum: 2,
+            ckpt_every: 0,
+            eval_every: 0,
+            log_every: 0,
+            recompute: Recompute::None,
+            warmup_steps: 1,
+            lr: 1e-2,
+            ..TrainConfig::default()
+        };
         let mut cfg = RunConfig {
             name: "tiny".into(),
             model,
@@ -1056,9 +1616,6 @@ mod tests {
         cfg.train.tokens_budget = cfg.train.tokens_per_step() * 2;
 
         let device = Device::flex().autodiff();
-        let mut trainer = Trainer::new(cfg.clone(), device.clone())
-            .unwrap_or_else(|e| panic!("{e}"));
-
         let spec = BatchSpec {
             seq_len: cfg.train.seq_len,
             batch: cfg.train.micro_batch,
@@ -1070,7 +1627,127 @@ mod tests {
         let docs: Vec<Document> = (0..8)
             .map(|i| Document::text(vec![i as u32 + 2, i as u32 + 3, i as u32 + 4]))
             .collect();
-        let mut batcher = Batcher::new(spec, docs, 7, device.clone())
+        let batcher = Batcher::new(spec, docs, 7, device.clone())
+            .unwrap_or_else(|e| panic!("{e}"));
+        (cfg, device, batcher)
+    }
+
+    /// Сквозной шаг на реальных тензорах: forward → masked CE → backward →
+    /// глобальный clip → `ModuleOptimizer::step`. Проверяет, что клип по общей
+    /// норме (`clip_gradients`) и шаг оптимизатора работают на живом графе.
+    #[test]
+    /// Критерий приёмки R-T3 (интеграция в тренер): шаг по сегментному
+    /// рекомпьюту исполняется, даёт финитный лосс и обновляет веса.
+    ///
+    /// Сравнить два независимых тренера с `None` и `EveryIteration` нельзя:
+    /// инициализация модели в burn 0.22 берёт рандом из устройства, а
+    /// `Device::seed` на `flex` его не фиксирует (проверено: два прогона одной
+    /// и той же конфигурации дают разные стартовые лоссы). Эквивалентность
+    /// математики проверяется там, где она достижима на ОДНОЙ модели:
+    /// `recompute::tests::every_iteration_matches_none_on_real_loss`
+    /// (`compare_gradients` на общих весах) и лемма
+    /// `Recompute.surrogate_grad_eq`.
+    #[test]
+    fn trainer_recompute_step_is_finite_and_updates_weights() {
+        let (mut cfg, device, mut batcher) = step_fixture();
+        cfg.model.rec.enabled = true;
+        cfg.model.rec.n_iter_train = 2;
+        cfg.model.rec.n_iter_eval = 2;
+        cfg.model.rec.randomize_iterations = false;
+        cfg.train.recompute = Recompute::EveryIteration;
+        cfg.train.warmup_steps = MIN_LOOP_WARMUP;
+        cfg.train.grad_accum = 2;
+        cfg.train.tokens_budget = cfg.train.tokens_per_step() * 2;
+
+        let mut trainer = Trainer::new(cfg, device).unwrap_or_else(|e| panic!("{e}"));
+        let before = collect_scalar_fingerprint(&trainer);
+        let stats = trainer
+            .train_step(&mut batcher)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(stats.loss.is_finite(), "лосс нефинитен: {}", stats.loss);
+        assert!(!stats.skipped, "шаг пропущен предохранителем");
+        assert_eq!(trainer.optimizer_steps(), 1);
+        let after = collect_scalar_fingerprint(&trainer);
+        assert_ne!(before, after, "шаг по рекомпьюту не изменил веса");
+    }
+
+    /// Деление градиентов на `grad_accum` в сегментной ветке.
+    ///
+    /// В обычной ветке `1/accum` входит в лосс (градиент масштабируется сам);
+    /// в сегментной лосс считается один раз без деления, поэтому масштаб
+    /// накладывается на градиенты при накоплении. Проверяем ровно это: сумма
+    /// модулей градиентов при `accum = 2` вдвое меньше, чем при `accum = 1`.
+    #[test]
+    fn recompute_scales_gradients_by_accum() {
+        let (mut cfg, device, mut batcher) = step_fixture();
+        cfg.model.rec.enabled = true;
+        cfg.model.rec.n_iter_train = 2;
+        cfg.model.rec.n_iter_eval = 2;
+        cfg.model.rec.randomize_iterations = false;
+        cfg.train.recompute = Recompute::EveryIteration;
+        cfg.train.warmup_steps = MIN_LOOP_WARMUP;
+        cfg.train.grad_accum = 1;
+        cfg.train.tokens_budget = cfg.train.tokens_per_step();
+
+        let mut trainer = Trainer::new(cfg, device).unwrap_or_else(|e| panic!("{e}"));
+        let batch = batcher
+            .next_batch()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("провайдер не выдал батч"));
+
+        let mut acc1 = GradientsParams::new();
+        let loss1 = trainer
+            .micro_batch_step(&batch, Some(2), 1, &mut acc1)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut acc2 = GradientsParams::new();
+        let loss2 = trainer
+            .micro_batch_step(&batch, Some(2), 2, &mut acc2)
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        assert!(loss1.is_finite() && loss2.is_finite());
+        let expected = loss1 / 2.0;
+        assert!(
+            (loss2 - expected).abs() <= 1e-4 * loss1.abs().max(1.0),
+            "лосс не поделён на accum: {loss2} против {expected}"
+        );
+
+        let model = trainer.model().unwrap_or_else(|e| panic!("{e}"));
+        let sum1 = grad_abs_sum(&mut acc1, model);
+        let sum2 = grad_abs_sum(&mut acc2, model);
+        assert!(sum1 > 0.0, "градиенты нулевые — проверка бессмысленна");
+        let expected = sum1 / 2.0;
+        assert!(
+            (sum2 - expected).abs() <= 1e-4 * sum1,
+            "градиенты не поделены на accum: |g| = {sum2}, ожидалось {expected}"
+        );
+    }
+
+    /// Сумма модулей всех градиентов (для сравнения масштаба).
+    fn grad_abs_sum(grads: &mut GradientsParams, model: &SpatialIntel) -> f64 {
+        struct Sum<'a> {
+            grads: &'a mut GradientsParams,
+            total: f64,
+        }
+
+        impl ModuleVisitor for Sum<'_> {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                if let Some(t) = self.grads.remove::<D>(param.id) {
+                    self.total += f64::from(t.abs().sum().into_scalar::<f32>());
+                }
+            }
+        }
+
+        let mut sum = Sum {
+            grads,
+            total: 0.0,
+        };
+        model.visit(&mut sum);
+        sum.total
+    }
+
+    fn train_step_updates_weights_and_reports_finite_loss() {
+        let (cfg, device, mut batcher) = step_fixture();
+        let mut trainer = Trainer::new(cfg.clone(), device)
             .unwrap_or_else(|e| panic!("{e}"));
 
         let before = collect_scalar_fingerprint(&trainer);
@@ -1084,6 +1761,206 @@ mod tests {
         let after = collect_scalar_fingerprint(&trainer);
         assert_ne!(before, after, "шаг не изменил веса");
         assert_eq!(trainer.step(), 1);
+    }
+
+    /// Предохранитель молчит на бэкенде без отчёта о пуле, а база детектора
+    /// утечки берётся на последнем шаге прогрева (perf-plan §2.1 d3, e).
+    #[test]
+    fn memory_watch_is_inert_without_pool_reports_and_takes_baseline() {
+        let device = Device::flex().autodiff();
+        let mut watch = MemoryWatch::new();
+        assert_eq!(watch.budget_bytes, DEFAULT_MEMORY_BUDGET_BYTES);
+        assert_eq!(watch.guard(&device), GuardVerdict::Proceed);
+        assert_eq!(
+            watch.cleanups, 0,
+            "предохранитель не чистит, если мерить нечего"
+        );
+
+        let snapshot = |reserved: u64| {
+            Some(MemorySnapshot {
+                bytes_reserved: reserved,
+                ..Default::default()
+            })
+        };
+        // Прогрев: база перезаписывается на каждом шаге прогрева…
+        watch.observe(0, snapshot(100));
+        watch.observe(1, snapshot(200));
+        // …и фиксируется после него.
+        watch.observe(MEMORY_BASELINE_STEPS, snapshot(300));
+        assert_eq!(
+            watch.baseline_reserved,
+            Some(200),
+            "база — последний шаг прогрева"
+        );
+        // Двукратный рост на контрольном шаге — только WARN, счётчики не меняются.
+        watch.observe(LEAK_CHECK_EVERY, snapshot(600));
+        assert_eq!(watch.skipped, 0);
+        // `None` (flex) базу не трогает.
+        watch.observe(0, None);
+        assert_eq!(watch.baseline_reserved, Some(200));
+
+        // Счётчик очисток растёт и от предохранителя, и от гигиены шага.
+        watch.cleanup(&device);
+        assert_eq!(watch.cleanups, 1);
+    }
+
+    /// Один «микро-батч» фиксированной формы `[1, 4]`: токены `start..start+4`.
+    ///
+    /// Цели равны входам (сдвиг на позицию модель делает сама — для проверки
+    /// градиентов это не важно), маска — все единицы.
+    fn micro_batch(device: &Device, start: i32) -> (Tensor<2, Int>, Tensor<2, Int>, Tensor<2>) {
+        let input = Tensor::<2, Int>::from_ints([[start, start + 1, start + 2, start + 3]], device);
+        let targets = input.clone();
+        let mask = Tensor::<2>::ones([1, 4], device);
+        (input, targets, mask)
+    }
+
+    /// Градиенты в порядке обхода параметров модели (по `ParamId`).
+    ///
+    /// `GradientsParams` не даёт итератора, поэтому порядок задаёт обход модуля;
+    /// он одинаков для двух путей вычисления на одной и той же модели.
+    fn grad_values(model: &SpatialIntel, grads: &GradientsParams) -> Vec<Vec<f32>> {
+        struct Collect<'a> {
+            grads: &'a GradientsParams,
+            out: Vec<Vec<f32>>,
+        }
+        impl ModuleVisitor for Collect<'_> {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                let values = self
+                    .grads
+                    .get::<D>(param.id)
+                    .map(|grad| grad.into_data().try_to_vec_as::<f32>().unwrap_or_default())
+                    .unwrap_or_default();
+                self.out.push(values);
+            }
+        }
+        let mut collect = Collect {
+            grads,
+            out: Vec::new(),
+        };
+        model.visit(&mut collect);
+        collect.out
+    }
+
+    /// Критерий приёмки R-T2 (б): при `grad_accum = 2` градиент шага совпадает с
+    /// суммой двух отдельных `backward` (rel 1e-4 на flex).
+    ///
+    /// Сравниваются две формы одной математики на **одной** модели (веса не
+    /// меняются — `optimizer.step` здесь не вызывается):
+    ///
+    /// * новый путь — `backward` на каждом микро-батче и сложение в
+    ///   [`GradientsParams`] через [`accumulate_grads`];
+    /// * старый путь — `backward` один раз по сумме лоссов микро-батчей
+    ///   (так работал `grad_accum` до R-T2, perf-brief §4 P5).
+    ///
+    /// Разница допустима только из-за переассоциации сложения в fp32, поэтому
+    /// допуск относительный: `|a − b| ≤ 1e-4 · max(1, |b|)`.
+    #[test]
+    fn micro_batch_backward_equals_single_graph_backward() {
+        let cfg = tiny_model();
+        let device = Device::flex().autodiff();
+        let model = SpatialIntel::init(&cfg, &device);
+        let batches = [[2, 3, 4, 5], [6, 7, 8, 9]];
+        let accum = batches.len() as f32;
+
+        // Новый путь: backward на каждом микро-батче + аккумуляция градиентов.
+        let mut accumulated = GradientsParams::new();
+        for tokens in batches {
+            let (input, targets, mask) = micro_batch(&device, tokens[0]);
+            let logits = model.forward_logits(input, None, None, &cfg);
+            let loss = masked_cross_entropy(logits, targets, mask)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .div_scalar(accum);
+            let fresh = GradientsParams::from_grads(loss.backward(), &model);
+            accumulate_grads(&mut accumulated, fresh, &model, 1.0);
+        }
+
+        // Старый путь: один backward по сумме лоссов микро-батчей.
+        let mut total: Option<Tensor<1>> = None;
+        for tokens in batches {
+            let (input, targets, mask) = micro_batch(&device, tokens[0]);
+            let logits = model.forward_logits(input, None, None, &cfg);
+            let loss = masked_cross_entropy(logits, targets, mask)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .div_scalar(accum);
+            total = Some(match total {
+                Some(sum) => sum + loss,
+                None => loss,
+            });
+        }
+        let reference = GradientsParams::from_grads(
+            total
+                .unwrap_or_else(|| panic!("ни одного микро-батча"))
+                .backward(),
+            &model,
+        );
+
+        let left = grad_values(&model, &accumulated);
+        let right = grad_values(&model, &reference);
+        assert_eq!(
+            left.len(),
+            right.len(),
+            "разное число параметров с градиентом"
+        );
+        assert!(!left.is_empty(), "градиентов нет вовсе");
+        let mut checked = 0usize;
+        for (index, (a, b)) in left.iter().zip(right.iter()).enumerate() {
+            assert_eq!(a.len(), b.len(), "параметр {index}: разная форма градиента");
+            for (x, y) in a.iter().zip(b.iter()) {
+                let diff = (x - y).abs();
+                let tol = 1e-4 * y.abs().max(1.0);
+                assert!(
+                    diff <= tol,
+                    "параметр {index}: |{x} − {y}| = {diff} > {tol} (rel 1e-4)"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "ни одного значения градиента не сверено");
+    }
+
+    /// Критерий приёмки R-T2 (б, в): один шаг = один `optimizer.step` и ровно
+    /// одна очистка памяти; на бэкенде без отчёта о пуле предохранитель молчит.
+    #[test]
+    fn one_step_is_one_optimizer_step_and_one_cleanup() {
+        let (cfg, device, mut batcher) = step_fixture();
+        let mut trainer = Trainer::new(cfg.clone(), device).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(trainer.optimizer_steps(), 0);
+        assert_eq!(trainer.memory_cleanups(), 0);
+
+        let first = trainer
+            .train_step(&mut batcher)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            !first.skipped,
+            "на flex предохранитель памяти срабатывать не должен"
+        );
+        assert_eq!(
+            trainer.optimizer_steps(),
+            1,
+            "grad_accum = {} микро-батча обязаны дать один optimizer.step",
+            cfg.train.grad_accum
+        );
+        assert_eq!(
+            trainer.memory_cleanups(),
+            1,
+            "memory_cleanup должен вызываться ровно раз на шаг"
+        );
+        // flex не реализует отчёты о пуле: «не измерено», а не ноль.
+        assert!(
+            first.memory.is_none(),
+            "flex не должен отчитываться о пуле: {:?}",
+            first.memory
+        );
+
+        let second = trainer
+            .train_step(&mut batcher)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(!second.skipped);
+        assert_eq!(trainer.optimizer_steps(), 2);
+        assert_eq!(trainer.memory_cleanups(), 2);
+        assert_eq!(trainer.skipped_steps(), 0);
+        assert_eq!(trainer.step(), 2);
     }
 
     /// Отпечаток весов — первые значения параметров.
@@ -1106,10 +1983,10 @@ mod tests {
                     return;
                 }
                 let data = param.val().into_data();
-                if let Ok(values) = data.try_to_vec_as::<f32>() {
-                    if let Some(v) = values.first() {
-                        self.out.push(*v);
-                    }
+                if let Ok(values) = data.try_to_vec_as::<f32>()
+                    && let Some(v) = values.first()
+                {
+                    self.out.push(*v);
                 }
             }
         }
@@ -1123,6 +2000,6 @@ mod tests {
         let mut cfg = run_cfg(false, 0);
         cfg.train.grad_accum = 0;
         let err = validate_run(&cfg).err().map(|e| e.code());
-        assert_eq!(err.as_deref(), Some("config"));
+        assert_eq!(err, Some("config"));
     }
 }

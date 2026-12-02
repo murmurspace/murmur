@@ -1,20 +1,35 @@
-//! Команда `verify-math` — исполняемая спецификация T2.MAIN.
+//! Команда `verify-math` — исполняемая спецификация T2.MAIN и ворота G3.
 //!
 //! Команда проверяет то, ради чего существует `si-core`: **chunked-WY форма
 //! GDN-2 (трейн) совпадает с рекуррентной формой (инференс)** на случайных
 //! конфигурациях. Это же число потом защищает порт в Burn/CubeCL: если ядро
 //! расходится с `si-core` больше допуска, виновато ядро, а не эталон.
 //!
-//! Проверяется:
+//! ## Что именно проверяется
 //!
-//! 1. `chunk_equiv` (T2.MAIN) — состояние после чанков против последнего
-//!    состояния рекуррентного scan-а, для `C = 1..=max_chunk` и разного числа
-//!    чанков;
-//! 2. `chunk_outs_equiv` (T2.C) — попарные выходы внутри чанка;
-//! 3. `dca_init_identity` (T4.1) — `dca_combine` с init-весами возвращает
-//!    последний слой стека (ретрофит-совместимость DCA);
-//! 4. `ContractionCertificate` (T1.3) — при `--all` печатается, применима ли
-//!    гипотеза `ρ < 1` к сгенерированным шагам.
+//! | Проверка | Что означает | Эталон |
+//! |---|---|---|
+//! | `T2.MAIN` (`chunked == recurrent`) | состояние после чанков против последнего состояния рекуррентного scan-а, для `C = 1..=max_chunk` и разного числа чанков | `si_core` (f64) |
+//! | `T2.C` (`chunkOuts == readOut`) | попарные выходы внутри чанка | `si_core` (f64) |
+//! | реестр ядер `[simt]` | каждое ядро из `si_kernels::plan::KERNELS` в по-поточной записи `si_kernels::simt` | `si_core` (f64) |
+//! | реестр ядер `[cuda]` | те же уравнения исполняет `#[cube]`-ядро на GPU (только фича `cuda`) | `si_core` (f64) |
+//! | `T4.1` (`dca_init_identity`) | `dca_combine` с init-весами возвращает последний слой стека (ретрофит-совместимость DCA) | `si_core` (f64) |
+//! | `T1.3` (`ρ < 1`) | при `--all` печатается, применима ли гипотеза `ρ < 1` к сгенерированным шагам | — |
+//!
+//! Реестр ядер — источник истины: ядро, зарегистрированное в `KERNELS` без
+//! сверки, получает в сводке `FAIL` «нет сверки», а не пропускается молча
+//! (инвариант §6.3 `perf-brief.md`). Сверка ядер живёт в
+//! `super::verify_kernels`, запуск на GPU — в `super::verify_gpu`
+//! (последний существует только в сборке с фичей `cuda`).
+//!
+//! ## Сводка и код возврата (ворота G3)
+//!
+//! В конце печатается таблица: по каждой проверке — имя, `lean_ref`, допуск,
+//! максимальное наблюдённое отклонение и вердикт `OK`/`FAIL`/`SKIP`. Код
+//! возврата `0` — только если ни одной `FAIL`; `SKIP` означает «проверка
+//! неприменима в этой сборке или на этой машине» (нет фичи `cuda`, нет карты,
+//! у ядра нет CUDA-реализации) и печатается вместе с `WARN` в stderr, чтобы
+//! ночной скрипт видел разницу между «зелено» и «не проверено».
 //!
 //! ## Почему decay ограничен
 //!
@@ -22,7 +37,7 @@
 //! (см. оговорку в шапке `math/chunk.rs`): при `|Σg| ≳ 80` f64 переполняется, и
 //! расхождение будет артефактом представления, а не ошибкой преобразования.
 //! Поэтому на шаг берётся `g ∈ [−0.05, 0]`, а чанк — не длиннее `max_chunk`.
-//! Проверка «быстрого пути» с под-чанковой нормировкой (`SubChunkScale`) —
+//! Проверка «быстрого пути» с под-чанковой нормировкой (`SubChunkScale`) — 
 //! задача сверки `si-model` vs `si-core`, а не этой команды.
 
 use anyhow::{anyhow, bail, Result};
@@ -31,6 +46,8 @@ use si_core::math::{
     chunked_run, dca_combine, dca_init_weights, recurrent,
 };
 use si_core::rng::{SplitMix64, derive_seed};
+
+use super::verify_kernels;
 
 /// Канал seed-а для генерации случаев.
 const CHANNEL_CASE: u64 = 0x7E;
@@ -58,12 +75,90 @@ pub struct VerifyMathArgs {
     #[arg(long, default_value_t = 6)]
     pub max_dim: usize,
 
+    /// Печатать только сводку ворот (без таблицы по случаям) — режим ночного скрипта.
+    #[arg(long)]
+    pub summary_only: bool,
+
     /// Дополнительно печатать анализ сертификата сжатия (T1.3).
     #[arg(long)]
     pub all: bool,
 }
 
-/// Итог одного случая.
+/// Вердикт одной проверки ворот G3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Отклонение в пределах допуска.
+    Ok,
+    /// Отклонение больше допуска (или сверки нет вовсе).
+    Fail,
+    /// Проверка неприменима в этой сборке/на этой машине: не `FAIL`, но и не «зелено».
+    Skip(String),
+}
+
+/// Строка сводки: имя проверки, ссылка на формальное определение, допуск,
+/// максимальное наблюдённое отклонение и вердикт.
+#[derive(Debug, Clone)]
+pub struct CheckRow {
+    /// Имя проверки (для ядер — `<имя ядра> [simt|cuda]`).
+    pub name: String,
+    /// `файл::имя` формального определения в `lean/spatial_intel`.
+    pub lean_ref: &'static str,
+    /// Допуск из контракта (для ядер — `plan::KERNELS[i].tolerance`).
+    pub tol: f64,
+    /// Максимальное наблюдённое отклонение (`NaN` — числа нет).
+    pub observed: f64,
+    /// Вердикт.
+    pub verdict: Verdict,
+    /// Пояснение для `FAIL` (что именно сломалось). Печатается под таблицей:
+    /// в колонку имени такие тексты не влезают, а терять их нельзя.
+    pub note: Option<String>,
+}
+
+impl CheckRow {
+    /// Проверка выполнена: вердикт по сравнению с допуском.
+    pub fn checked(name: String, lean_ref: &'static str, tol: f64, observed: f64) -> Self {
+        let verdict = if observed.is_finite() && observed <= tol {
+            Verdict::Ok
+        } else {
+            Verdict::Fail
+        };
+        Self {
+            name,
+            lean_ref,
+            tol,
+            observed,
+            verdict,
+            note: None,
+        }
+    }
+
+    /// Проверка не состоялась по причине, которая делает её `FAIL`
+    /// (нет сверки, сломалась генерация случая).
+    pub fn failed(name: String, lean_ref: &'static str, tol: f64, note: String) -> Self {
+        Self {
+            name,
+            lean_ref,
+            tol,
+            observed: f64::NAN,
+            verdict: Verdict::Fail,
+            note: Some(note),
+        }
+    }
+
+    /// Проверка неприменима (нет фичи/карты/ядра): `SKIP` с причиной.
+    pub fn skipped(name: String, lean_ref: &'static str, tol: f64, reason: String) -> Self {
+        Self {
+            name,
+            lean_ref,
+            tol,
+            observed: f64::NAN,
+            verdict: Verdict::Skip(reason),
+            note: None,
+        }
+    }
+}
+
+/// Итог одного случая T2.MAIN/T2.C.
 #[derive(Debug, Clone)]
 struct CaseResult {
     label: String,
@@ -90,46 +185,96 @@ pub fn run(args: VerifyMathArgs) -> Result<()> {
         "verify-math: cases={}, tol={:.1e}, max_chunk={}, max_dim={}",
         args.cases, args.tol, args.max_chunk, args.max_dim
     );
-    println!(
-        "{:<48} {:>12} {:>12} {:>10}",
-        "case", "|Δstate|", "|Δouts|", "chunk_equiv"
-    );
+
+    let mut rows = Vec::new();
+
+    // 1) T2.MAIN + T2.C: исполняемая спецификация `si-core`.
+    rows.push(chunked_gate(&args)?);
+
+    // 2) Реестр ядер `si-kernels`: SIMT-эталоны и (если есть) CUDA.
+    rows.extend(verify_kernels::check_registry()?);
+
+    // 3) T4.1: init-веса DCA дают identity.
+    let dca_err = check_dca_identity(args.seed)?;
+    println!("\nDCA.dca_init_identity (T4.1): max|Δ| = {dca_err:.3e}");
+    rows.push(CheckRow::checked(
+        "DCA init identity (T4.1)".to_string(),
+        "DCA.dcaCombine, DCA.dcaInit",
+        args.tol,
+        dca_err,
+    ));
+
+    // 4) T2.MAIN-сводка по случаям (в `--summary-only` не печатается).
+    print_summary(&rows);
+
+    // Код возврата — тоже часть контракта ворот, поэтому решение вынесено
+    // в [`gate_result`] и покрыто тестом: `bail!` здесь == `exit != 0`.
+    gate_result(&rows)
+}
+
+/// Итог ворот: `Err` (и значит `exit != 0`) тогда и только тогда, когда есть
+/// хотя бы одна `FAIL`. `SKIP` — «не проверено», а не провал, но и не успех:
+/// он печатается в сводке с причиной и `WARN`.
+fn gate_result(rows: &[CheckRow]) -> Result<()> {
+    let failed: Vec<&CheckRow> = rows
+        .iter()
+        .filter(|r| r.verdict == Verdict::Fail)
+        .collect();
+    if failed.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "ворота G3: {} проверок из {} провалено: {}",
+        failed.len(),
+        rows.len(),
+        failed
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// T2.MAIN + T2.C на случайных конфигурациях: таблица по случаям и одна строка сводки.
+fn chunked_gate(args: &VerifyMathArgs) -> Result<CheckRow> {
+    if !args.summary_only {
+        println!(
+            "{:<48} {:>12} {:>12} {:>10}",
+            "case", "|Δstate|", "|Δouts|", "chunk_equiv"
+        );
+    }
 
     let mut results = Vec::with_capacity(args.cases);
     let mut failures = Vec::new();
 
     for case in 0..args.cases {
-        let result = run_case(args.seed, case as u64, &args)?;
+        let result = run_case(args.seed, case as u64, args)?;
         let state_ok = result.state_err <= args.tol;
         let outs_ok = result.outs_err <= args.tol;
-        println!(
-            "{:<48} {:>12.3e} {:>12.3e} {:>10}",
-            result.label,
-            result.state_err,
-            result.outs_err,
-            if state_ok { "ok" } else { "FAIL" }
-        );
+        if !args.summary_only {
+            println!(
+                "{:<48} {:>12.3e} {:>12.3e} {:>10}",
+                result.label,
+                result.state_err,
+                result.outs_err,
+                if state_ok && outs_ok && result.contract_ok {
+                    "ok"
+                } else {
+                    "FAIL"
+                }
+            );
+        }
         if !state_ok || !outs_ok || !result.contract_ok {
             failures.push(result.label.clone());
         }
         results.push(result);
     }
 
-    let max_state = results
-        .iter()
-        .map(|r| r.state_err)
-        .fold(0.0f64, f64::max);
+    let max_state = results.iter().map(|r| r.state_err).fold(0.0f64, f64::max);
     let max_outs = results.iter().map(|r| r.outs_err).fold(0.0f64, f64::max);
 
-    // DCA T4.1: init-веса возвращают последний слой стека.
-    let dca_err = check_dca_identity(args.seed)?;
-    println!("\nDCA.dca_init_identity (T4.1): max|Δ| = {dca_err:.3e}");
-
     if args.all {
-        let applicable = results
-            .iter()
-            .filter(|r| r.certificate.is_some())
-            .count();
+        let applicable = results.iter().filter(|r| r.certificate.is_some()).count();
         println!(
             "T1.3 (ρ < 1): сертификат применим в {applicable} из {} случаев \
              (остальные — шаги вне области сжатия, это ожидаемо при β > 2/‖k‖²)",
@@ -140,27 +285,95 @@ pub fn run(args: VerifyMathArgs) -> Result<()> {
         }
     }
 
-    println!(
-        "\nитого: max|Δstate| = {max_state:.3e}, max|Δouts| = {max_outs:.3e}, допуск {:.1e}",
-        args.tol
-    );
-
     if !failures.is_empty() {
-        bail!(
-            "нарушена эквивалентность в {} случаях из {}: {:?}",
-            failures.len(),
-            args.cases,
-            &failures[..failures.len().min(5)]
-        );
+        return Ok(CheckRow::failed(
+            "T2.MAIN chunked == recurrent".to_string(),
+            "MainTheorem::chunked_eq_recurrent",
+            args.tol,
+            format!(
+                "{} случаев из {}, напр. {:?}",
+                failures.len(),
+                args.cases,
+                &failures[..failures.len().min(3)]
+            ),
+        ));
     }
-    if dca_err > args.tol {
-        bail!("DCA init не тождественен: max|Δ| = {dca_err:.3e}");
-    }
-    println!("T2.MAIN и T4.1 подтверждены на случайных конфигурациях");
-    Ok(())
+    println!("\nT2.MAIN: max|Δstate| = {max_state:.3e}, max|Δouts| = {max_outs:.3e}");
+    Ok(CheckRow::checked(
+        "T2.MAIN chunked == recurrent (state+outs)".to_string(),
+        "MainTheorem::chunked_eq_recurrent",
+        args.tol,
+        max_state.max(max_outs),
+    ))
 }
 
-/// Прогнать один случай.
+/// Печать сводки ворот G3 и счётчиков вердиктов.
+fn print_summary(rows: &[CheckRow]) {
+    const NAME_W: usize = 38;
+    const LEAN_W: usize = 42;
+
+    println!("\n=== ворота G3: сводка verify-math ===");
+    println!(
+        "{} {} {:>9} {:>11}  вердикт",
+        pad("проверка", NAME_W),
+        pad("lean_ref", LEAN_W),
+        "допуск",
+        "max|Δ|"
+    );
+    println!("{:-<width$}", "", width = NAME_W + LEAN_W + 9 + 11 + 12);
+    for row in rows {
+        let dev = if row.observed.is_finite() {
+            format!("{:.3e}", row.observed)
+        } else {
+            "—".to_string()
+        };
+        let verdict = match &row.verdict {
+            Verdict::Ok => "OK".to_string(),
+            Verdict::Fail => "FAIL".to_string(),
+            Verdict::Skip(reason) => format!("SKIP ({reason})"),
+        };
+        println!(
+            "{} {} {:>9.1e} {:>11}  {}",
+            pad(&row.name, NAME_W),
+            pad(row.lean_ref, LEAN_W),
+            row.tol,
+            dev,
+            verdict
+        );
+    }
+
+    // Пояснения к FAIL — под таблицей: в колонку имени они не влезают.
+    for row in rows.iter().filter(|r| r.note.is_some()) {
+        if let Some(note) = &row.note {
+            println!("  причина: {} — {note}", row.name);
+        }
+    }
+
+    let ok = rows.iter().filter(|r| r.verdict == Verdict::Ok).count();
+    let fail = rows.iter().filter(|r| r.verdict == Verdict::Fail).count();
+    let skip = rows.iter().filter(|r| matches!(r.verdict, Verdict::Skip(_))).count();
+    println!(
+        "\nитого: OK={ok}, FAIL={fail}, SKIP={skip} (из {})",
+        rows.len()
+    );
+    if skip > 0 {
+        println!(
+            "WARN: {skip} проверок не выполнялись — это не «зелено», а «не проверено»; \
+             причины выше в строках SKIP и в stderr"
+        );
+    }
+    println!("exit = {}", if fail == 0 { 0 } else { 1 });
+}
+
+/// Обрезка/дополнение строки до `w` символов: сводка должна оставаться таблицей.
+fn pad(s: &str, w: usize) -> String {
+    let mut out: String = s.chars().take(w).collect();
+    let len = out.chars().count();
+    out.push_str(&" ".repeat(w.saturating_sub(len)));
+    out
+}
+
+/// Прогнать один случай T2.MAIN/T2.C.
 fn run_case(seed: u64, case: u64, args: &VerifyMathArgs) -> Result<CaseResult> {
     let mut rng = SplitMix64::new(derive_seed(seed, CHANNEL_CASE, case));
     let dk = 1 + rng.below(args.max_dim as u64) as usize;
@@ -220,8 +433,10 @@ fn run_case(seed: u64, case: u64, args: &VerifyMathArgs) -> Result<CaseResult> {
             let outs = si_core::math::chunk_outs(first, &q, &warm_state)?;
             let states = recurrent(first, &warm_state)?;
             let mut err = 0.0f64;
-            for j in 0..first.len() {
-                let expect = si_core::math::read_out(&states[j], &q)?;
+            // `states` — это `scanl`-состояния: шагу `j` соответствует `states[j + 1]`
+            // (см. `chunk_outs_equiv`), поэтому первый элемент пропускается.
+            for (j, state) in states.iter().skip(1).enumerate() {
+                let expect = si_core::math::read_out(state, &q)?;
                 for (a, b) in outs.row(j).iter().zip(expect.iter()) {
                     err = err.max((a - b).abs());
                 }
@@ -230,8 +445,8 @@ fn run_case(seed: u64, case: u64, args: &VerifyMathArgs) -> Result<CaseResult> {
         }
     };
 
-    let certificate = ContractionCertificate::from_steps(&steps)
-        .map(|c| (c.rho_max, c.state_bound()));
+    let certificate =
+        ContractionCertificate::from_steps(&steps).map(|c| (c.rho_max, c.state_bound()));
 
     Ok(CaseResult {
         label: format!(
@@ -358,5 +573,62 @@ mod tests {
         let b = Matrix::from_rows(&[[1.0, 2.0], [3.0, 5.5]]).unwrap_or_else(|e| panic!("{e}"));
         assert!((max_abs_diff(&a, &b) - 1.5).abs() < 1e-12);
         assert!((max_abs_diff(&b, &a) - 1.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn verdict_follows_tolerance() {
+        let ok = CheckRow::checked("k".to_string(), "Lean.x", 1e-3, 5e-4);
+        assert_eq!(ok.verdict, Verdict::Ok);
+        let fail = CheckRow::checked("k".to_string(), "Lean.x", 1e-3, 2e-3);
+        assert_eq!(fail.verdict, Verdict::Fail);
+        // NaN (числа нет) — это FAIL, а не «случайно прошло».
+        let nan = CheckRow::checked("k".to_string(), "Lean.x", 1e-3, f64::NAN);
+        assert_eq!(nan.verdict, Verdict::Fail);
+        let skip = CheckRow::skipped("k".to_string(), "Lean.x", 1e-3, "нет GPU".to_string());
+        assert!(matches!(skip.verdict, Verdict::Skip(_)));
+        assert_eq!(skip.tol, 1e-3);
+    }
+
+    #[test]
+    fn pad_keeps_column_width() {
+        assert_eq!(pad("ab", 4), "ab  ");
+        assert_eq!(pad("abcdef", 4), "abcd");
+        // Многобайтовые символы режутся по символам, а не по байтам.
+        assert_eq!(pad("≡≡", 3).chars().count(), 3);
+    }
+
+    /// Контракт ворот: `OK`/`SKIP` → `exit = 0`, любая `FAIL` → `exit != 0`.
+    #[test]
+    fn gate_result_is_err_only_on_fail() {
+        let ok = CheckRow::checked("a [simt]".to_string(), "Lean.a", 1e-3, 1e-9);
+        let skip = CheckRow::skipped(
+            "a [cuda]".to_string(),
+            "Lean.a",
+            1e-3,
+            "нет GPU".to_string(),
+        );
+        assert!(gate_result(&[ok.clone(), skip.clone()]).is_ok());
+
+        // Поддельная запись: отклонение больше допуска.
+        let fail = CheckRow::checked("b [simt]".to_string(), "Lean.b", 1e-3, 2e-3);
+        let err = gate_result(&[ok, skip, fail]).expect_err("FAIL обязан дать Err");
+        assert!(format!("{err}").contains("b [simt]"), "в ошибке нет имени: {err}");
+    }
+
+    /// Причина `FAIL` живёт в `note` (печатается под таблицей), а не в имени:
+    /// имя обрезается по ширине колонки, и текст пропал бы из отчёта.
+    #[test]
+    fn failed_row_keeps_reason_out_of_name() {
+        let row = CheckRow::failed(
+            "ядро [cuda]".to_string(),
+            "Lean.x",
+            1e-3,
+            "нет сверки".to_string(),
+        );
+        assert_eq!(row.name, "ядро [cuda]");
+        assert_eq!(row.note.as_deref(), Some("нет сверки"));
+        assert_eq!(row.verdict, Verdict::Fail);
+        let ok = CheckRow::checked("ядро [simt]".to_string(), "Lean.x", 1e-3, 0.0);
+        assert!(ok.note.is_none());
     }
 }

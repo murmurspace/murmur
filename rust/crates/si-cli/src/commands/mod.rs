@@ -8,7 +8,11 @@ pub mod eval;
 pub mod export;
 pub mod gen_data;
 pub mod train;
+pub mod verify_kernels;
 pub mod verify_math;
+// Запуск `#[cube]`-ядер: нужен клиент CubeCL, поэтому только в cuda-сборке.
+#[cfg(feature = "cuda")]
+pub mod verify_gpu;
 
 use std::path::Path;
 

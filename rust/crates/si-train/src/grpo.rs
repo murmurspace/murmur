@@ -98,13 +98,13 @@ impl RlTask {
         if self.prompt_tokens.is_empty() {
             return Err(TrainError::Rl(format!("задача {}: пустой промпт", self.id)));
         }
-        if let Reference::Choice { index, n_choices } = &self.reference {
-            if *n_choices == 0 || *index >= *n_choices {
-                return Err(TrainError::Rl(format!(
-                    "задача {}: вариант {index} вне диапазона {n_choices}",
-                    self.id
-                )));
-            }
+        if let Reference::Choice { index, n_choices } = &self.reference
+            && (*n_choices == 0 || *index >= *n_choices)
+        {
+            return Err(TrainError::Rl(format!(
+                "задача {}: вариант {index} вне диапазона {n_choices}",
+                self.id
+            )));
         }
         Ok(())
     }
@@ -429,10 +429,10 @@ pub fn numbers(text: &str) -> Vec<f64> {
 /// Стратегия совпадает с HF Math-Verify по духу: приоритет — явно выделенный
 /// ответ, затем последнее упоминание числа (модели склонны заканчивать ответом).
 pub fn extract_numeric(text: &str) -> Option<f64> {
-    if let Some(inner) = extract_boxed(text) {
-        if let Some(v) = numbers(inner).first().copied() {
-            return Some(v);
-        }
+    if let Some(inner) = extract_boxed(text)
+        && let Some(v) = numbers(inner).first().copied()
+    {
+        return Some(v);
     }
     numbers(text).last().copied()
 }
@@ -575,10 +575,10 @@ impl SamplingConfig {
                 self.temperature
             )));
         }
-        if let Some(p) = self.top_p {
-            if !(p > 0.0 && p <= 1.0) {
-                return Err(TrainError::Rl(format!("top_p = {p}: требуется (0, 1]")));
-            }
+        if let Some(p) = self.top_p
+            && !(p > 0.0 && p <= 1.0)
+        {
+            return Err(TrainError::Rl(format!("top_p = {p}: требуется (0, 1]")));
         }
         if self.max_new_tokens == 0 {
             return Err(TrainError::Rl("max_new_tokens = 0".into()));
@@ -665,7 +665,9 @@ impl Sampler {
         }
 
         let total: f64 = weights.iter().map(|(_, w)| *w).sum();
-        if !(total > 0.0) {
+        // `!(total > 0.0)` включает NaN: сумма весов обязана быть положительной
+        // и определённой, иначе нормировать нечем.
+        if total.is_nan() || total <= 0.0 {
             return None;
         }
         let mut probs = vec![0.0f64; logits.len()];
@@ -862,7 +864,9 @@ impl GrpoTrainer {
                 cfg.clip_eps
             )));
         }
-        if !(cfg.kl_coef >= 0.0) {
+        // `!(kl_coef >= 0.0)` включает NaN: отрицательный или неопределённый
+        // коэффициент KL — конфигурационная ошибка, а не «почти ноль».
+        if cfg.kl_coef.is_nan() || cfg.kl_coef < 0.0 {
             return Err(TrainError::Rl(format!("kl_coef = {}", cfg.kl_coef)));
         }
         if !device.is_autodiff() {

@@ -545,10 +545,10 @@ pub fn extract_number(answer: &str) -> Option<f64> {
         while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
             i += 1;
         }
-        if let Some(raw) = normalized.get(start..i) {
-            if let Ok(v) = raw.parse::<f64>() {
-                best = Some(v);
-            }
+        if let Some(raw) = normalized.get(start..i)
+            && let Ok(v) = raw.parse::<f64>()
+        {
+            best = Some(v);
         }
     }
     best
@@ -663,15 +663,15 @@ pub fn choice_matches(choices: &[String], gold: &str, pred: &str) -> bool {
 
     // Номер ↔ текст в любую сторону, включая «оба номера» и «оба текста».
     for (lhs, rhs) in [(&gold_norm, &pred_norm), (&pred_norm, &gold_norm)] {
-        if let Some(text) = choice_text(lhs) {
-            if normalize_answer(&text) == *rhs {
-                return true;
-            }
+        if let Some(text) = choice_text(lhs)
+            && normalize_answer(&text) == *rhs
+        {
+            return true;
         }
-        if let Some(index) = choice_index(lhs) {
-            if index == *rhs {
-                return true;
-            }
+        if let Some(index) = choice_index(lhs)
+            && index == *rhs
+        {
+            return true;
         }
     }
     false

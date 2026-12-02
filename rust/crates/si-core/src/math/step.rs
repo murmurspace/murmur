@@ -59,8 +59,11 @@ pub fn erase(s: &Step) -> Result<Matrix> {
         if ki == 0.0 {
             continue;
         }
-        for j in 0..d {
-            let v = m.get(i, j) - ki * s.u[j];
+        // `u.len() == k.len() == d` проверено в `check()`; порядок `j` возрастающий.
+        // Пропуск строки при `ki == 0` сохранён: `0.0 * u[j]` дало бы NaN на
+        // нефинитном `u`, а так строка остаётся ровно `I`.
+        for (j, &uj) in s.u.iter().enumerate() {
+            let v = m.get(i, j) - ki * uj;
             m.set(i, j, v);
         }
     }
