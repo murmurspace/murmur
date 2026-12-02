@@ -32,37 +32,37 @@ use crate::nn::rmsnorm::{ModulatedRmsNorm, Modulation};
 
 /// Модуляция одной итерации loop-а.
 #[derive(Debug, Clone)]
-pub struct LoopModulation<B: Backend> {
+pub struct LoopModulation {
     /// AdaLN-модуляция блока (`None` при `LoopConditioning::None`).
-    pub block: Option<Modulation<B>>,
+    pub block: Option<Modulation>,
     /// Скалярный embedding итерации (`None` при `LoopConditioning::None`).
-    pub additive: Option<Tensor<B, 3>>,
+    pub additive: Option<Tensor<3>>,
     /// `λ_r` для history state.
-    pub history_lambda: Tensor<B, 3>,
+    pub history_lambda: Tensor<3>,
 }
 
 /// Ядро цикла: `R` итераций по общим блокам.
 #[derive(Module, Debug)]
-pub struct LoopCore<B: Backend> {
+pub struct LoopCore {
     /// Переиспользуемые блоки (в порядке физического стека).
-    pub blocks: Vec<TransformerBlock<B>>,
+    pub blocks: Vec<TransformerBlock>,
     /// Эмбеддинг номера итерации.
-    pub iter_emb: Embedding<B>,
+    pub iter_emb: Embedding,
     /// MLP из эмбеддинга итерации в `2·d` (scale, shift).
-    pub iter_mlp: Linear<B>,
+    pub iter_mlp: Linear,
     /// `λ` history state (на голову/канал нет — один скаляр на итерацию).
-    pub history_lambda: Param<Tensor<B, 1>>,
+    pub history_lambda: Param<Tensor<1>>,
     /// Нормировка после каждой итерации (learnable).
-    pub post_norm: ModulatedRmsNorm<B>,
+    pub post_norm: ModulatedRmsNorm,
     /// Exit-гейт: вероятность «выйти» после итерации (для entropy-регуляризации).
-    pub exit_gate: Linear<B>,
+    pub exit_gate: Linear,
 }
 
-impl<B: Backend> LoopCore<B> {
+impl LoopCore {
     /// Создание ядра по конфигурации (`core_start..core_end` физических блоков).
-    pub fn new(cfg: &ModelConfig, device: &B::Device) -> Self {
+    pub fn new(cfg: &ModelConfig, device: &Device) -> Self {
         let d = cfg.d_model;
-        let blocks: Vec<TransformerBlock<B>> = (cfg.rec.core_start..cfg.rec.core_end)
+        let blocks: Vec<TransformerBlock> = (cfg.rec.core_start..cfg.rec.core_end)
             .map(|i| TransformerBlock::new(cfg, i, device))
             .collect();
         // Максимальное число итераций: обучаемое + запас на экстраполяцию глубины
@@ -86,7 +86,7 @@ impl<B: Backend> LoopCore<B> {
     }
 
     /// Модуляция для итерации `r` и батча `b`.
-    pub fn modulation(&self, r: usize, batch: usize, cfg: &ModelConfig) -> LoopModulation<B> {
+    pub fn modulation(&self, r: usize, batch: usize, cfg: &ModelConfig) -> LoopModulation {
         let d = cfg.d_model;
         let device = self.iter_emb.devices()[0].clone();
         let lambda_val = self.history_lambda.val().exp().reshape([1, 1, 1]);
@@ -99,7 +99,10 @@ impl<B: Backend> LoopCore<B> {
             },
             LoopConditioning::Additive => {
                 // скалярный embedding итерации, прибавляемый к h
-                let idx = Tensor::<B, 1, Int>::from_ints([r as i32], &device);
+                // Embedding::forward в 0.22 принимает строго `Tensor<2, Int>`
+                // ([batch, seq]) и возвращает `Tensor<3>` ([batch, seq, d]).
+                let idx: Tensor<2, Int> =
+                    Tensor::<1, Int>::from_ints([r as i32], &device).reshape([1, 1]);
                 let e = self.iter_emb.forward(idx).reshape([1, 1, d]);
                 LoopModulation {
                     block: None,
@@ -108,7 +111,10 @@ impl<B: Backend> LoopCore<B> {
                 }
             }
             LoopConditioning::AdaLn => {
-                let idx = Tensor::<B, 1, Int>::from_ints([r as i32], &device);
+                // Embedding::forward в 0.22 принимает строго `Tensor<2, Int>`
+                // ([batch, seq]) и возвращает `Tensor<3>` ([batch, seq, d]).
+                let idx: Tensor<2, Int> =
+                    Tensor::<1, Int>::from_ints([r as i32], &device).reshape([1, 1]);
                 let e = self.iter_emb.forward(idx).reshape([1, 1, d]);
                 let ab = self.iter_mlp.forward(e); // [1,1,2d]
                 let scale = ab.clone().narrow(2, 0, d).expand([batch, 1, d]);
@@ -126,12 +132,12 @@ impl<B: Backend> LoopCore<B> {
     /// `h + λ·h_prev` — по `cfg.rec.history`.
     fn history_mix(
         &self,
-        h: Tensor<B, 3>,
-        prev: Option<&Tensor<B, 3>>,
-        prev2: Option<&Tensor<B, 3>>,
-        lambda: &Tensor<B, 3>,
+        h: Tensor<3>,
+        prev: Option<&Tensor<3>>,
+        prev2: Option<&Tensor<3>>,
+        lambda: &Tensor<3>,
         mode: HistoryStateMode,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         match (mode, prev, prev2) {
             (HistoryStateMode::None, _, _) => h,
             (HistoryStateMode::Hidden, Some(p), _) => h + p.clone() * lambda.clone(),
@@ -153,17 +159,17 @@ impl<B: Backend> LoopCore<B> {
     /// entropy/KL-регуляризации выхода (THEORY §2, `β = 0.15`).
     pub fn forward(
         &self,
-        h: Tensor<B, 3>,
+        h: Tensor<3>,
         cfg: &ModelConfig,
-        mask: Tensor<B, 4, Bool>,
-        mut history: Vec<Tensor<B, 3>>,
+        mask: Tensor<4, Bool>,
+        mut history: Vec<Tensor<3>>,
         n_iter: usize,
-    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+    ) -> (Tensor<3>, Tensor<3>) {
         let [b, _s, _d] = h.dims();
         let mut cur = h;
-        let mut prev: Option<Tensor<B, 3>> = None;
-        let mut prev2: Option<Tensor<B, 3>> = None;
-        let mut exits: Vec<Tensor<B, 3>> = Vec::with_capacity(n_iter);
+        let mut prev: Option<Tensor<3>> = None;
+        let mut prev2: Option<Tensor<3>> = None;
+        let mut exits: Vec<Tensor<3>> = Vec::with_capacity(n_iter);
 
         for r in 0..n_iter {
             let m = self.modulation(r, b, cfg);
@@ -216,7 +222,7 @@ impl<B: Backend> LoopCore<B> {
     /// Распределение выхода после итераций (для мониторинга collapse-а гейта).
     ///
     /// `softmax` по оси итераций; потеря — `β · H(exit)` (THEORY §2).
-    pub fn exit_distribution(exit_logits: Tensor<B, 3>) -> Tensor<B, 3> {
+    pub fn exit_distribution(exit_logits: Tensor<3>) -> Tensor<3> {
         activation::softmax(exit_logits, 2)
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! ## Что здесь реализовано
 //!
-//! ```
-//! tokens ─┐                                  ┌─ lm_head
+//! ```text
+//! tokens ─┐                         tied lm_head (embed.weightᵀ)
 //!         ├─ Embedding ─ [блок 0..core) ─┬───┴─ loop(core)^R ─ [блоки core..n) ─ RMSNorm
 //! images ─┴─ SigLIP-2 (frozen) ─ adapter ─┘        ▲            ▲
 //!                                                 AdaLN      DCA (история слоёв)

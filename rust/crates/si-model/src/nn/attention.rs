@@ -14,7 +14,7 @@ use burn::prelude::*;
 use burn::tensor::activation;
 
 /// Конфигурация голов (GQA).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KvHeadConfig {
     /// Число Q-голов.
     pub n_heads: usize,
@@ -28,26 +28,24 @@ pub struct KvHeadConfig {
 
 /// Grouped-query attention с RoPE и причинной маской.
 #[derive(Module, Debug)]
-pub struct GqaAttention<B: Backend> {
+pub struct GqaAttention {
     /// Q-проекция (`d → n_heads·head_dim`).
-    pub q_proj: Linear<B>,
+    pub q_proj: Linear,
     /// K-проекция (`d → n_kv_heads·head_dim`).
-    pub k_proj: Linear<B>,
+    pub k_proj: Linear,
     /// V-проекция (`d → n_kv_heads·head_dim`).
-    pub v_proj: Linear<B>,
+    pub v_proj: Linear,
     /// Выходная проекция.
-    pub o_proj: Linear<B>,
+    pub o_proj: Linear,
     /// Частоты RoPE: `[head_dim/2]`, вычисляются при сборке.
-    pub inv_freq: Param<Tensor<B, 1>>,
+    pub inv_freq: Param<Tensor<1>>,
 }
 
-impl<B: Backend> GqaAttention<B> {
+impl GqaAttention {
     /// Создание слоя.
-    pub fn new(d_model: usize, cfg: KvHeadConfig, device: &B::Device) -> Self {
+    pub fn new(d_model: usize, cfg: KvHeadConfig, device: &Device) -> Self {
         let mk = |d_in: usize, d_out: usize| {
-            LinearConfig::new(d_in, d_out)
-                .with_bias(false)
-                .init(device)
+            LinearConfig::new(d_in, d_out).with_bias(false).init(device)
         };
         let half = cfg.head_dim / 2;
         // inv_freq[i] = 1 / theta^(2i/head_dim)
@@ -66,7 +64,7 @@ impl<B: Backend> GqaAttention<B> {
     }
 
     /// `[B,S,D] → [B,H,S,Dh]`.
-    fn to_heads(x: Tensor<B, 3>, n_heads: usize, head_dim: usize) -> Tensor<B, 4> {
+    fn to_heads(x: Tensor<3>, n_heads: usize, head_dim: usize) -> Tensor<4> {
         let [b, s, _] = x.dims();
         x.reshape([b, s, n_heads, head_dim]).swap_dims(1, 2)
     }
@@ -76,13 +74,13 @@ impl<B: Backend> GqaAttention<B> {
     /// Реализация без внешних таблиц: углы считаются из `inv_freq`, cos/sin
     /// строятся на каждом проходе (для seq ≤ 2048 это дешевле, чем держать
     /// состояние, и исключает расхождение позиций при resume).
-    fn apply_rope(&self, x: Tensor<B, 4>, cfg: KvHeadConfig) -> Tensor<B, 4> {
+    fn apply_rope(&self, x: Tensor<4>, cfg: KvHeadConfig) -> Tensor<4> {
         let [b, h, s, dh] = x.dims();
         let half = dh / 2;
         let device = x.device();
 
         // pos: [S,1], freq: [1,half] → angles: [S,half]
-        let pos = Tensor::<B, 1, Int>::arange(0..s as i64, &device)
+        let pos = Tensor::<1, Int>::arange(0..s as i64, &device)
             .float()
             .reshape([s, 1]);
         let freq = self.inv_freq.val().reshape([1, half]);
@@ -94,7 +92,7 @@ impl<B: Backend> GqaAttention<B> {
         // разбиение на пары: [B,H,S,half,2]
         let x_pairs = x.reshape([b, h, s, half, 2]);
         let x_even = x_pairs.clone().narrow(4, 0, 1);
-        let x_odd = x_pairs.narrow(4, 1, 1);
+        let x_odd = x_pairs.clone().narrow(4, 1, 1);
         // rot = [-x_odd, x_even]
         let rot = Tensor::cat(vec![x_odd.neg(), x_even], 4);
 
@@ -106,11 +104,11 @@ impl<B: Backend> GqaAttention<B> {
     /// Прямой проход с опциональной внешней маской `[B,1,S,S]` (bool, `true` = запрещено).
     pub fn forward(
         &self,
-        x: Tensor<B, 3>,
+        x: Tensor<3>,
         cfg: KvHeadConfig,
-        mask: Option<Tensor<B, 4, Bool>>,
-    ) -> Tensor<B, 3> {
-        let [b, s, d] = x.dims();
+        mask: Option<Tensor<4, Bool>>,
+    ) -> Tensor<3> {
+        let [b, s, _d] = x.dims();
         let (nh, nkv, dh) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
         assert_eq!(cfg.n_heads % cfg.n_kv_heads, 0, "GQA: n_heads % n_kv_heads");
         let group = nh / nkv;
@@ -136,7 +134,7 @@ impl<B: Backend> GqaAttention<B> {
         let mut scores = q.matmul(k.swap_dims(2, 3)) * scale; // [B,H,S,S]
 
         // Причинная маска: позиция j > i запрещена.
-        let causal = causal_mask::<B>(s, &scores.device()); // [1,1,S,S], true = -inf
+        let causal = causal_mask(s, &scores.device()); // [1,1,S,S], true = -inf
         scores = scores.mask_fill(causal, f32::NEG_INFINITY);
         if let Some(m) = mask {
             scores = scores.mask_fill(m, f32::NEG_INFINITY);
@@ -150,26 +148,25 @@ impl<B: Backend> GqaAttention<B> {
 }
 
 /// Причинная маска `[1,1,S,S]`: `true` там, где `j > i` (будущее).
-pub fn causal_mask<B: Backend>(s: usize, device: &B::Device) -> Tensor<B, 4, Bool> {
+pub fn causal_mask(s: usize, device: &Device) -> Tensor<4, Bool> {
     let mut data = Vec::with_capacity(s * s);
     for i in 0..s {
         for j in 0..s {
             data.push(j > i);
         }
     }
-    Tensor::<B, 2, Bool>::from_data(TensorData::new(data, [s, s]), device).reshape([1, 1, s, s])
+    Tensor::<2, Bool>::from_data(TensorData::new(data, [s, s]), device).reshape([1, 1, s, s])
 }
 
 /// Маска паддинга `[1,1,S,S]`: запрещает внимание **на** pad-позиции `j`.
 ///
 /// `padding[j] == true` ⇒ ключ `j` маскируется.
-pub fn padding_mask<B: Backend>(padding: &[bool], device: &B::Device) -> Tensor<B, 4, Bool> {
+pub fn padding_mask(padding: &[bool], device: &Device) -> Tensor<4, Bool> {
     let s = padding.len();
     let mut data = Vec::with_capacity(s * s);
+    // каждая из `s` строк повторяет вектор `padding`
     for _i in 0..s {
-        for j in 0..s {
-            data.push(padding[j]);
-        }
+        data.extend_from_slice(padding);
     }
-    Tensor::<B, 2, Bool>::from_data(TensorData::new(data, [s, s]), device).reshape([1, 1, s, s])
+    Tensor::<2, Bool>::from_data(TensorData::new(data, [s, s]), device).reshape([1, 1, s, s])
 }

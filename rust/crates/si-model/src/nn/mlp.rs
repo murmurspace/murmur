@@ -7,7 +7,6 @@ use burn::module::Module;
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
 
-
 /// Схема feed-forward (внутренний перечень поддерживаемых вариантов).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -19,27 +18,25 @@ enum Kind {
 
 /// SwiGLU / GELU MLP.
 #[derive(Module, Debug)]
-pub struct SwiGlu<B: Backend> {
+pub struct SwiGlu {
     /// Проекция «вверх» в ворота.
-    pub gate: Option<Linear<B>>,
+    pub gate: Option<Linear>,
     /// Проекция «вверх» для значений.
-    pub up: Linear<B>,
+    pub up: Linear,
     /// Проекция «вниз».
-    pub down: Linear<B>,
+    pub down: Linear,
 }
 
-impl<B: Backend> SwiGlu<B> {
+impl SwiGlu {
     /// Создание блока по конфигурации `si_core::config::MlpConfig`.
-    pub fn new(cfg: &si_core::config::MlpConfig, d_model: usize, device: &B::Device) -> Self {
+    pub fn new(cfg: &si_core::config::MlpConfig, d_model: usize, device: &Device) -> Self {
         let hidden = cfg.hidden;
         let kind = match cfg.kind {
             si_core::config::MlpKind::SwiGlu => Kind::SwiGlu,
             si_core::config::MlpKind::Gelu => Kind::Gelu,
         };
         let mk = |d_in: usize, d_out: usize| {
-            LinearConfig::new(d_in, d_out)
-                .with_bias(false)
-                .init(device)
+            LinearConfig::new(d_in, d_out).with_bias(false).init(device)
         };
         match kind {
             Kind::SwiGlu => Self {
@@ -56,7 +53,7 @@ impl<B: Backend> SwiGlu<B> {
     }
 
     /// Прямой проход: `[B, S, D] → [B, S, D]`.
-    pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         match &self.gate {
             Some(gate) => {
                 let g = burn::tensor::activation::silu(gate.forward(x.clone()));

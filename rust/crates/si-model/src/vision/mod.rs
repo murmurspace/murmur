@@ -19,6 +19,11 @@
 //!
 //! 256 визуальных токенов вместо 1024 — это ×4 меньше позиций в контексте при
 //! сохранении информации (стандартный приём SmolVLM/LLaVA-OneVision).
+//!
+//! ## Burn 0.22.1
+//!
+//! Бэкенд больше не generic-параметр: `Linear`/`LayerNorm`/`Conv2d` идут без
+//! `<B>`, тензоры — `Tensor<D>`, устройство — `&Device` (плана миграции §3).
 
 use burn::module::{Module, Param};
 use burn::nn::conv::{Conv2d, Conv2dConfig};
@@ -34,27 +39,26 @@ use si_core::config::VisionConfig;
 
 /// Один слой ViT: pre-norm MHSA + pre-norm MLP(GELU).
 #[derive(Module, Debug)]
-pub struct VitLayer<B: Backend> {
+pub struct VitLayer {
     /// Нормировка перед attention.
-    pub norm1: LayerNorm<B>,
+    pub norm1: LayerNorm,
     /// QKV одной матрицей.
-    pub qkv: Linear<B>,
+    pub qkv: Linear,
     /// Выходная проекция attention.
-    pub attn_out: Linear<B>,
+    pub attn_out: Linear,
     /// Нормировка перед MLP.
-    pub norm2: LayerNorm<B>,
+    pub norm2: LayerNorm,
     /// MLP up.
-    pub fc1: Linear<B>,
+    pub fc1: Linear,
     /// MLP down.
-    pub fc2: Linear<B>,
+    pub fc2: Linear,
 }
 
-impl<B: Backend> VitLayer<B> {
-    fn new(cfg: &VisionConfig, device: &B::Device) -> Self {
+impl VitLayer {
+    fn new(cfg: &VisionConfig, device: &Device) -> Self {
         let d = cfg.enc_hidden;
-        let mk = |d_in: usize, d_out: usize| {
-            LinearConfig::new(d_in, d_out).with_bias(true).init(device)
-        };
+        let mk =
+            |d_in: usize, d_out: usize| LinearConfig::new(d_in, d_out).with_bias(true).init(device);
         Self {
             norm1: LayerNormConfig::new(d).init(device),
             qkv: mk(d, 3 * d),
@@ -66,7 +70,7 @@ impl<B: Backend> VitLayer<B> {
     }
 
     /// `[B, T, D] → [B, T, D]`.
-    fn forward(&self, x: Tensor<B, 3>, n_heads: usize) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<3>, n_heads: usize) -> Tensor<3> {
         let [b, t, d] = x.dims();
         let hd = d / n_heads;
 
@@ -90,10 +94,7 @@ impl<B: Backend> VitLayer<B> {
         let scale = 1.0 / (hd as f64).sqrt();
         let scores = q.matmul(k.swap_dims(2, 3)) * scale;
         let attn = activation::softmax(scores, 3);
-        let ctx = attn
-            .matmul(v)
-            .swap_dims(1, 2)
-            .reshape([b, t, d]);
+        let ctx = attn.matmul(v).swap_dims(1, 2).reshape([b, t, d]);
         let x = x + self.attn_out.forward(ctx);
 
         let n = self.norm2.forward(x.clone());
@@ -103,20 +104,20 @@ impl<B: Backend> VitLayer<B> {
 
 /// SigLIP-2 vision tower (без MAP-головы: нам нужны патч-токены).
 #[derive(Module, Debug)]
-pub struct Siglip2Tower<B: Backend> {
+pub struct Siglip2Tower {
     /// Патч-эмбеддинг: conv с ядром = шагу = `patch_size`.
-    pub patch_embed: Conv2d<B>,
+    pub patch_embed: Conv2d,
     /// Обучаемые позиционные эмбеддинги `[1, T, D]`.
-    pub pos_embed: Param<Tensor<B, 3>>,
+    pub pos_embed: Param<Tensor<3>>,
     /// Слои ViT.
-    pub layers: Vec<VitLayer<B>>,
+    pub layers: Vec<VitLayer>,
     /// Финальная нормировка.
-    pub post_norm: LayerNorm<B>,
+    pub post_norm: LayerNorm,
 }
 
-impl<B: Backend> Siglip2Tower<B> {
+impl Siglip2Tower {
     /// Создание tower по конфигурации (веса подлежат замене чекпоинтом SigLIP-2).
-    pub fn new(cfg: &VisionConfig, device: &B::Device) -> Self {
+    pub fn new(cfg: &VisionConfig, device: &Device) -> Self {
         let p = cfg.patch_size;
         let grid = cfg.grid();
         let t = grid * grid;
@@ -137,9 +138,13 @@ impl<B: Backend> Siglip2Tower<B> {
     ///
     /// Энкодер заморожен: выход `detach()`-ится, поэтому градиент доходит только
     /// до адаптера. Это и есть «замороженный энкодер» без условных графов.
-    pub fn forward(&self, images: Tensor<B, 4>, cfg: &VisionConfig) -> Tensor<B, 3> {
+    pub fn forward(&self, images: Tensor<4>, cfg: &VisionConfig) -> Tensor<3> {
         let [b, c, h, w] = images.dims();
-        assert_eq!([c, h, w], [3, cfg.image_size, cfg.image_size], "vision: input shape");
+        assert_eq!(
+            [c, h, w],
+            [3, cfg.image_size, cfg.image_size],
+            "vision: input shape"
+        );
 
         // патчи: [B, D, gh, gw] → [B, T, D]
         let feat = self.patch_embed.forward(images);
@@ -163,18 +168,18 @@ impl<B: Backend> Siglip2Tower<B> {
 
 /// Обучаемый адаптер: pixel-shuffle + 2-слойный MLP.
 #[derive(Module, Debug)]
-pub struct VisionAdapter<B: Backend> {
+pub struct VisionAdapter {
     /// Замороженный энкодер.
-    pub tower: Siglip2Tower<B>,
+    pub tower: Siglip2Tower,
     /// MLP up (`shuffled_dim → projector_hidden`).
-    pub proj1: Linear<B>,
+    pub proj1: Linear,
     /// MLP down (`projector_hidden → d_model`).
-    pub proj2: Linear<B>,
+    pub proj2: Linear,
 }
 
-impl<B: Backend> VisionAdapter<B> {
+impl VisionAdapter {
     /// Создание адаптера.
-    pub fn new(cfg: &VisionConfig, d_model: usize, device: &B::Device) -> Self {
+    pub fn new(cfg: &VisionConfig, d_model: usize, device: &Device) -> Self {
         Self {
             tower: Siglip2Tower::new(cfg, device),
             proj1: LinearConfig::new(cfg.shuffled_dim(), cfg.projector_hidden)
@@ -188,13 +193,14 @@ impl<B: Backend> VisionAdapter<B> {
     }
 
     /// `[B,3,H,W] → [B, n_visual_tokens, d_model]`.
-    pub fn forward(&self, images: Tensor<B, 4>, cfg: &VisionConfig, d_model: usize) -> Tensor<B, 3> {
+    pub fn forward(&self, images: Tensor<4>, cfg: &VisionConfig, d_model: usize) -> Tensor<3> {
         let patches = self.tower.forward(images, cfg); // [B,T,D] (detached)
-        let shuffled = pixel_shuffle::<B>(patches, cfg); // [B,T/s², s²·D]
+        let shuffled = pixel_shuffle(patches, cfg); // [B,T/s², s²·D]
         let h = activation::gelu(self.proj1.forward(shuffled));
         let out = self.proj2.forward(h);
         // страховка: адаптер обязан вернуть ровно `n_visual_tokens` позиций
-        let [b, t, d] = out.dims();
+        // (batch-ось в проверке не участвует — только форма токенов)
+        let [_, t, d] = out.dims();
         assert_eq!(
             (t, d),
             (cfg.n_visual_tokens(), d_model),
@@ -209,21 +215,24 @@ impl<B: Backend> VisionAdapter<B> {
 /// Реализация через `narrow`-блоки: для `g = 32`, `s = 2` это 256 блоков, что
 /// дешевле, чем один `reshape+permute` ранга 7 (Burn поддерживает `permute`
 /// ограниченного ранга, а нам важна переносимость между бэкендами).
-pub fn pixel_shuffle<B: Backend>(x: Tensor<B, 3>, cfg: &VisionConfig) -> Tensor<B, 3> {
+///
+/// Ранги фиксированы: сетка — `Tensor<4>` `[B, g, g, D]`, блоки и результат —
+/// `Tensor<3>`; в 0.22 ранг `reshape` выводится из длины массива формы.
+pub fn pixel_shuffle(x: Tensor<3>, cfg: &VisionConfig) -> Tensor<3> {
     let [b, t, d] = x.dims();
     let g = cfg.grid();
     let s = cfg.pixel_shuffle;
     assert_eq!(t, g * g, "pixel_shuffle: token count must equal grid²");
 
     // [B, T, D] → [B, g, g, D]
-    let grid = x.reshape([b, g, g, d]);
+    let grid: Tensor<4> = x.reshape([b, g, g, d]);
     let gs = g / s;
-    let mut blocks: Vec<Tensor<B, 3>> = Vec::with_capacity(gs * gs);
+    let mut blocks: Vec<Tensor<3>> = Vec::with_capacity(gs * gs);
 
     for br in 0..gs {
         for bc in 0..gs {
             // окно [s, s, D] этой позиции
-            let mut parts: Vec<Tensor<B, 3>> = Vec::with_capacity(s * s);
+            let mut parts: Vec<Tensor<3>> = Vec::with_capacity(s * s);
             for dr in 0..s {
                 for dc in 0..s {
                     let row = grid.clone().narrow(1, br * s + dr, 1); // [B,1,g,D]

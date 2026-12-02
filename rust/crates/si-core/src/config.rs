@@ -427,13 +427,21 @@ impl ModelConfig {
         }
     }
 
-    /// Основная исследовательская модель 30–60M (SPEC §9).
+    /// Основная исследовательская модель 30–60M обучаемых параметров (SPEC §9).
+    ///
+    /// Бюджет считается по **обучаемому** ядру: эмбеддинг (он же выходная матрица —
+    /// weight tying), блоки, recurrent loop, визуальный адаптер. Замороженный
+    /// SigLIP-2 (~91M) в бюджет не входит — он не обучается (SPEC §3.6/§9).
+    ///
+    /// Числа подобраны под `d_model = 512`, 9 слоёв, DCA на **каждом** слое,
+    /// словарь 16384, MLP 896 (1.75·d), проектор 1024. Итог ≈ 58M trainable
+    /// (включая обучаемый визуальный адаптер), ≈ 144M с замороженным SigLIP-2.
     pub fn research() -> Self {
         Self {
-            vocab_size: 32_768,
+            vocab_size: 16_384,
             d_model: 512,
             max_seq_len: 2_048,
-            n_layers: 12,
+            n_layers: 9,
             full_attention_interval: 4,
             n_heads: 8,
             n_kv_heads: 2,
@@ -460,7 +468,7 @@ impl ModelConfig {
             },
             mlp: MlpConfig {
                 kind: MlpKind::SwiGlu,
-                hidden: 1_408,
+                hidden: 896,
             },
             dca: DcaConfig {
                 enabled: true,
@@ -469,6 +477,7 @@ impl ModelConfig {
                 n_heads: 8,
                 grn_eps: 1e-6,
                 max_history: None,
+                // DCA на каждом слое — основная исследуемая архитектура (SPEC §4.D).
                 every_n_layers: 1,
             },
             rec: LoopConfig {
@@ -492,7 +501,7 @@ impl ModelConfig {
                 enc_layers: 12,
                 enc_heads: 12,
                 pixel_shuffle: 2,
-                projector_hidden: 1_536,
+                projector_hidden: 1_024,
                 freeze_encoder: true,
                 prefix: true,
             }),

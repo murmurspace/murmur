@@ -27,42 +27,43 @@
 //! (`sin_core::math::chunk::SubChunkScale`), (в) state всегда f32.
 
 use burn::prelude::*;
+use burn::tensor::DType;
 
 /// Маски для чанка `[1,1,C,C]` (bool, `true` = позиция маскируется).
 mod masks {
     use burn::prelude::*;
 
     /// `true` где `j >= i` (верхняя часть, включая диагональ).
-    pub fn upper_incl<B: Backend>(c: usize, device: &B::Device) -> Tensor<B, 4, Bool> {
+    pub fn upper_incl(c: usize, device: &Device) -> Tensor<4, Bool> {
         let mut data = Vec::with_capacity(c * c);
         for i in 0..c {
             for j in 0..c {
                 data.push(j >= i);
             }
         }
-        Tensor::<B, 2, Bool>::from_data(TensorData::new(data, [c, c]), device).reshape([1, 1, c, c])
+        Tensor::<2, Bool>::from_data(TensorData::new(data, [c, c]), device).reshape([1, 1, c, c])
     }
 
     /// `true` где `j > i` (строго верхняя часть).
-    pub fn upper_strict<B: Backend>(c: usize, device: &B::Device) -> Tensor<B, 4, Bool> {
+    pub fn upper_strict(c: usize, device: &Device) -> Tensor<4, Bool> {
         let mut data = Vec::with_capacity(c * c);
         for i in 0..c {
             for j in 0..c {
                 data.push(j > i);
             }
         }
-        Tensor::<B, 2, Bool>::from_data(TensorData::new(data, [c, c]), device).reshape([1, 1, c, c])
+        Tensor::<2, Bool>::from_data(TensorData::new(data, [c, c]), device).reshape([1, 1, c, c])
     }
 
     /// `true` где `i == j`.
-    pub fn diagonal<B: Backend>(c: usize, device: &B::Device) -> Tensor<B, 4, Bool> {
+    pub fn diagonal(c: usize, device: &Device) -> Tensor<4, Bool> {
         let mut data = Vec::with_capacity(c * c);
         for i in 0..c {
             for j in 0..c {
                 data.push(i == j);
             }
         }
-        Tensor::<B, 2, Bool>::from_data(TensorData::new(data, [c, c]), device).reshape([1, 1, c, c])
+        Tensor::<2, Bool>::from_data(TensorData::new(data, [c, c]), device).reshape([1, 1, c, c])
     }
 }
 
@@ -73,14 +74,12 @@ mod masks {
 /// Реализация — сумма нильпотентного ряда `Σ_{l<C} (−N)^l` (Lean
 /// `Warmup.nil_geom_inv`): это ровно то, что доказано, без `Matrix::inverse`,
 /// поэтому результат воспроизводим и не зависит от LAPACK-эвристик.
-pub fn solve_unit_lower<B: Backend>(n: Tensor<B, 4>) -> Tensor<B, 4> {
+pub fn solve_unit_lower(n: Tensor<4>) -> Tensor<4> {
     let [b, h, c, c2] = n.dims();
     assert_eq!(c, c2, "solve_unit_lower: matrix must be square");
     let device = n.device();
 
-    let identity = masks::diagonal::<B>(c, &device)
-        .expand([b, h, c, c])
-        .float();
+    let identity = masks::diagonal(c, &device).expand([b, h, c, c]).float();
     let neg = n.neg();
 
     let mut term = identity.clone();
@@ -103,15 +102,15 @@ pub fn solve_unit_lower<B: Backend>(n: Tensor<B, 4>) -> Tensor<B, 4> {
 /// * `chunk` — размер чанка (по умолчанию `chunk_size = 64`).
 ///
 /// Возвращает `(o, S_final)`: `o : [B, H, S, dV]`, `S_final : [B, H, dK, dV]`.
-pub fn forward<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    u: Tensor<B, 4>,
-    wv: Tensor<B, 4>,
-    g: Tensor<B, 3>,
-    state: Option<Tensor<B, 4>>,
+pub fn forward(
+    q: Tensor<4>,
+    k: Tensor<4>,
+    u: Tensor<4>,
+    wv: Tensor<4>,
+    g: Tensor<3>,
+    state: Option<Tensor<4>>,
     chunk: usize,
-) -> (Tensor<B, 4>, Tensor<B, 4>) {
+) -> (Tensor<4>, Tensor<4>) {
     let [b, h, s, dk] = q.dims();
     let dv = wv.dims()[3];
     assert_eq!(k.dims(), [b, h, s, dk], "chunkwise: k shape");
@@ -121,11 +120,12 @@ pub fn forward<B: Backend>(
     assert!(chunk > 0, "chunkwise: chunk must be positive");
 
     let device = q.device();
-    let mut st = state.unwrap_or_else(|| Tensor::zeros([b, h, dk, dv], &device));
+    // D7: state GDN-2 всегда f32 (`DeviceSettings` не должен влиять, [CORE] §2.2).
+    let mut st = state.unwrap_or_else(|| Tensor::zeros([b, h, dk, dv], (&device, DType::F32)));
     assert_eq!(st.dims(), [b, h, dk, dv], "chunkwise: initial state shape");
 
     let n_chunks = s.div_ceil(chunk);
-    let mut outs: Vec<Tensor<B, 4>> = Vec::with_capacity(n_chunks);
+    let mut outs: Vec<Tensor<4>> = Vec::with_capacity(n_chunks);
 
     for ci in 0..n_chunks {
         let start = ci * chunk;
@@ -146,7 +146,7 @@ pub fn forward<B: Backend>(
 
         // A = ũ k̃ᵀ, оставляем только j < i
         let a = ut.clone().matmul(kt.clone().swap_dims(2, 3)); // [B,H,C,C]
-        let keep_strict = masks::upper_incl::<B>(len, &device).expand([b, h, len, len]);
+        let keep_strict = masks::upper_incl(len, &device).expand([b, h, len, len]);
         let n_mat = a.mask_fill(keep_strict, 0.0);
 
         // T = (I + N)^{-1}
@@ -161,18 +161,18 @@ pub fn forward<B: Backend>(
 
         // Выходы считаются по состоянию ДО обновления (важен порядок!)
         let base = qc.matmul(st.clone()); // [B,H,C,dV]
-        let qk = q.clone().narrow(2, start, len).matmul(kt.clone().swap_dims(2, 3));
-        let future = masks::upper_strict::<B>(len, &device).expand([b, h, len, len]);
+        let qk = q
+            .clone()
+            .narrow(2, start, len)
+            .matmul(kt.clone().swap_dims(2, 3));
+        let future = masks::upper_strict(len, &device).expand([b, h, len, len]);
         let qk_masked = qk.mask_fill(future, 0.0);
         let intra = qk_masked.matmul(e.clone());
-        let decay = sigma.exp().unsqueeze_dim::<4>(3); // [B,H,C,1]
+        let decay = sigma.clone().exp().unsqueeze_dim::<4>(3); // [B,H,C,1]
         outs.push((base + intra) * decay);
 
         // S' = e^{σ_last} · (S + k̃ᵀ E)
-        let decay_last = sigma
-            .narrow(2, len - 1, 1)
-            .exp()
-            .unsqueeze_dim::<4>(3); // [B,H,1,1]
+        let decay_last = sigma.narrow(2, len - 1, 1).exp().unsqueeze_dim::<4>(3); // [B,H,1,1]
         let update = kt.swap_dims(2, 3).matmul(e);
         st = (st + update) * decay_last;
     }
@@ -188,14 +188,12 @@ pub fn forward<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
-
-    type B = NdArray;
+    use burn::tensor::Device;
 
     /// `solve_unit_lower` возвращает обратную к `I + N` (при C = 4).
     #[test]
     fn solve_is_inverse_of_unit_plus_strict_lower() {
-        let device = Default::default();
+        let device = Device::flex();
         let c = 4;
         let mut data = vec![0.0f32; c * c];
         for i in 0..c {
@@ -203,15 +201,14 @@ mod tests {
                 data[i * c + j] = 0.1 * (i as f32) - 0.05 * (j as f32);
             }
         }
-        let n = Tensor::<B, 4>::from_data(TensorData::new(data, [1, 1, c, c]), &device);
+        let n = Tensor::<4>::from_data(TensorData::new(data, [1, 1, c, c]), &device);
         let t = solve_unit_lower(n.clone());
-        let eye = masks::diagonal::<B>(c, &device).expand([1, 1, c, c]).float();
+        let eye = masks::diagonal(c, &device).expand([1, 1, c, c]).float();
         let prod = (n + eye).matmul(t);
-        let diff = (prod - masks::diagonal::<B>(c, &device).expand([1, 1, c, c]).float())
+        let diff = (prod - masks::diagonal(c, &device).expand([1, 1, c, c]).float())
             .abs()
             .max()
-            .into_scalar()
-            .elem::<f32>();
+            .into_scalar::<f32>();
         assert!(diff < 1e-5, "max |(I+N)T − I| = {diff}");
     }
 }

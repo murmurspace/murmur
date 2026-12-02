@@ -4,44 +4,50 @@
 //!
 //! Рекуррентный путь хранит **сжатую** историю: `[dK × dV]` на голову вместо
 //! KV-кэша длины последовательности. Это и есть причина, по которой GDN-2
-//! дёшев на длинном контексте (SPEC §3.1). Но это же означает, что state —
-//! не «семантическая память», а математически определённое состояние
+//! дёшев на длинном контексте (SPEC §3.1). Но это же означает, что state — не
+//! «семантическая память», а математически определённое состояние
 //! обработки последовательности (см. THEORY §2 и `StateBounds.state_bound`:
 //! при `ρ < 1` норма выхода ограничена).
 //!
 //! ## Точность
 //!
-//! `ssm` держится в f32 независимо от типа бэкенда вычислений: это требование
-//! из THEORY §2 и причина, по которой `Gdn2State` не обобщён по `B::FloatElem`.
+//! `ssm` держится в f32 независимо от типа устройства: это требование из
+//! THEORY §2. В Burn 0.22 дефолтный dtype берётся из `DeviceSettings`
+//! ([CORE] §2.2), поэтому f32 задаётся **явно** — `(&device, DType::F32)`
+//! (решение D7 плана миграции). Так state остаётся f32 и на bf16-устройстве.
 
 use burn::prelude::*;
+use burn::tensor::DType;
 
 use si_core::config::{Gdn2Config, ModelConfig};
 
 /// Состояние одного GDN-2-слоя.
 #[derive(Debug, Clone)]
-pub struct Gdn2State<B: Backend> {
+pub struct Gdn2State {
     /// Рекуррентное состояние `[B, H, dK, dV]` (f32).
-    pub ssm: Tensor<B, 4>,
+    pub ssm: Tensor<4>,
     /// Кэш входов короткой свёртки на q: `[B, k−1, D_q]` (раскладка та же, что
     /// у последовательности в `CausalConv::step`).
-    pub conv_q: Tensor<B, 3>,
+    pub conv_q: Tensor<3>,
     /// Кэш входов короткой свёртки на k: `[B, k−1, D_k]`.
-    pub conv_k: Tensor<B, 3>,
+    pub conv_k: Tensor<3>,
     /// Кэш входов короткой свёртки на v: `[B, k−1, D_v]`.
-    pub conv_v: Tensor<B, 3>,
+    pub conv_v: Tensor<3>,
 }
 
-impl<B: Backend> Gdn2State<B> {
+impl Gdn2State {
     /// Нулевое состояние для `batch` примеров.
-    pub fn zeros(cfg: &Gdn2Config, batch: usize, device: &B::Device) -> Self {
+    ///
+    /// Все тензоры создаются с **явным** `DType::F32` (D7): state GDN-2 обязан
+    /// быть f32 независимо от `DeviceSettings` (THEORY §2).
+    pub fn zeros(cfg: &Gdn2Config, batch: usize, device: &Device) -> Self {
         let (h, dk, dv) = (cfg.n_heads, cfg.head_k_dim, cfg.head_v_dim);
         let hist = cfg.conv_kernel.saturating_sub(1);
         Self {
-            ssm: Tensor::zeros([batch, h, dk, dv], device),
-            conv_q: Tensor::zeros([batch, hist, h * dk], device),
-            conv_k: Tensor::zeros([batch, hist, h * dk], device),
-            conv_v: Tensor::zeros([batch, hist, h * dv], device),
+            ssm: Tensor::zeros([batch, h, dk, dv], (device, DType::F32)),
+            conv_q: Tensor::zeros([batch, hist, h * dk], (device, DType::F32)),
+            conv_k: Tensor::zeros([batch, hist, h * dk], (device, DType::F32)),
+            conv_v: Tensor::zeros([batch, hist, h * dv], (device, DType::F32)),
         }
     }
 
@@ -60,23 +66,27 @@ impl<B: Backend> Gdn2State<B> {
 
 /// KV-кэш слоя full attention (гибридный слой 3:1).
 #[derive(Debug, Clone)]
-pub struct KvCache<B: Backend> {
+pub struct KvCache {
     /// Ключи `[B, H_kv, max_seq, head_dim]`.
-    pub k: Tensor<B, 4>,
+    pub k: Tensor<4>,
     /// Значения `[B, H_kv, max_seq, head_dim]`.
-    pub v: Tensor<B, 4>,
+    pub v: Tensor<4>,
     /// Заполнено позиций.
     pub len: usize,
 }
 
-impl<B: Backend> KvCache<B> {
+impl KvCache {
     /// Пустой кэш на `max_seq` позиций.
+    ///
+    /// dtype не фиксируется: кэш должен совпадать по dtype с `k`/`v`, которые
+    /// приходят из attention-слоя, иначе `slice_assign` в [`KvCache::push`]
+    /// развалится в рантайме.
     pub fn empty(
         batch: usize,
         n_kv_heads: usize,
         max_seq: usize,
         head_dim: usize,
-        device: &B::Device,
+        device: &Device,
     ) -> Self {
         Self {
             k: Tensor::zeros([batch, n_kv_heads, max_seq, head_dim], device),
@@ -86,48 +96,58 @@ impl<B: Backend> KvCache<B> {
     }
 
     /// Записать позицию `len` (in-place обновление через `slice_assign`).
-    pub fn push(&mut self, k: Tensor<B, 4>, v: Tensor<B, 4>) {
+    pub fn push(&mut self, k: Tensor<4>, v: Tensor<4>) {
         let pos = self.len;
-        self.k = self
-            .k
-            .clone()
-            .slice_assign([0..self.k.dims()[0], 0..self.k.dims()[1], pos..pos + 1, 0..self.k.dims()[3]], k);
-        self.v = self
-            .v
-            .clone()
-            .slice_assign([0..self.v.dims()[0], 0..self.v.dims()[1], pos..pos + 1, 0..self.v.dims()[3]], v);
+        self.k = self.k.clone().slice_assign(
+            [
+                0..self.k.dims()[0],
+                0..self.k.dims()[1],
+                pos..pos + 1,
+                0..self.k.dims()[3],
+            ],
+            k,
+        );
+        self.v = self.v.clone().slice_assign(
+            [
+                0..self.v.dims()[0],
+                0..self.v.dims()[1],
+                pos..pos + 1,
+                0..self.v.dims()[3],
+            ],
+            v,
+        );
         self.len += 1;
     }
 }
 
 /// Состояние слоя.
 #[derive(Debug, Clone)]
-pub enum LayerState<B: Backend> {
+pub enum LayerState {
     /// GDN-2-слой.
-    Gdn2(Gdn2State<B>),
+    Gdn2(Gdn2State),
     /// Full attention слой.
-    Attention(KvCache<B>),
+    Attention(KvCache),
 }
 
 /// Состояние всей модели.
 #[derive(Debug, Clone)]
-pub struct ModelState<B: Backend> {
+pub struct ModelState {
     /// По слою на физический блок.
-    pub layers: Vec<LayerState<B>>,
+    pub layers: Vec<LayerState>,
     /// Позиция следующего токена (для RoPE и масок).
     pub pos: usize,
     /// Общий (разделяемый между итерациями loop) KV-кэш, если
     /// `LoopConfig::share_kv_cache`.
-    pub shared_kv: Option<KvCache<B>>,
+    pub shared_kv: Option<KvCache>,
 }
 
-impl<B: Backend> ModelState<B> {
+impl ModelState {
     /// Создание состояния под конфигурацию модели.
     ///
     /// Для гибрида 3:1 KV-кэш нужен только слоям `full_attention`, а для
     /// remainder — GDN-2-state, размер которого **не зависит** от длины
     /// контекста (это и есть выигрыш линейного внимания).
-    pub fn new(cfg: &ModelConfig, batch: usize, device: &B::Device) -> Self {
+    pub fn new(cfg: &ModelConfig, batch: usize, device: &Device) -> Self {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             if cfg.is_full_attention(i) {

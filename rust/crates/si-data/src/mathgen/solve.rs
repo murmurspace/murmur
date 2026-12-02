@@ -6,11 +6,11 @@
 //! генератор построил задачу.
 
 use super::exact::{Rational, integer_sqrt};
+use super::helpers::{components, exact, integer, reals, scalar};
 use super::problems::{
     LinearKind, LinearProblem, PlaneKind, PlaneProblem, SolidKind, SolidProblem, TrigKind,
     TrigProblem, VectorKind, VectorProblem, fmt_i128_triple, fmt_vec_r,
 };
-use super::helpers::{components, exact, integer, reals, scalar};
 use super::{Solved, fmt_r};
 use crate::error::{DataError, Result};
 
@@ -73,9 +73,7 @@ pub fn rational_cos(deg: i64) -> Option<Rational> {
 }
 
 fn dot3(a: &[i64; 3], b: &[i64; 3]) -> i128 {
-    a[0] as i128 * b[0] as i128
-        + a[1] as i128 * b[1] as i128
-        + a[2] as i128 * b[2] as i128
+    a[0] as i128 * b[0] as i128 + a[1] as i128 * b[1] as i128 + a[2] as i128 * b[2] as i128
 }
 
 // ---------------------------------------------------------------------------
@@ -131,10 +129,7 @@ pub(crate) fn solve_vector(p: &VectorProblem) -> Result<Solved> {
                 target: "‖a‖".into(),
                 answer: format!("‖a‖ = {root}"),
                 value: integer(root),
-                steps: vec![
-                    format!("‖a‖² = {aa}"),
-                    format!("‖a‖ = sqrt({aa}) = {root}"),
-                ],
+                steps: vec![format!("‖a‖² = {aa}"), format!("‖a‖ = sqrt({aa}) = {root}")],
                 formulas: vec!["‖a‖ = sqrt(a · a)".into()],
                 units: None,
             }),
@@ -275,10 +270,7 @@ pub(crate) fn solve_trig(p: &TrigProblem) -> Result<Solved> {
                 target: "радианы".into(),
                 answer: format!("{}° = {rad:.6} rad", p.angle_deg),
                 value: scalar(rad, 1e-12),
-                steps: vec![
-                    format!("{}·π/180", p.angle_deg),
-                    format!("= {rad:.6} rad"),
-                ],
+                steps: vec![format!("{}·π/180", p.angle_deg), format!("= {rad:.6} rad")],
                 formulas: vec!["1° = π/180 rad".into()],
                 units: Some("rad".into()),
             })
@@ -578,10 +570,7 @@ pub(crate) fn solve_plane(p: &PlaneProblem) -> Result<Solved> {
                 target: "площадь".into(),
                 answer: format!("S = π·{r}² ≈ {area:.6} cm²"),
                 value: scalar(area, 1e-9),
-                steps: vec![
-                    format!("S = π·r² = π·{r}²"),
-                    format!("S ≈ {area:.6} cm²"),
-                ],
+                steps: vec![format!("S = π·r² = π·{r}²"), format!("S ≈ {area:.6} cm²")],
                 formulas: vec!["S = π·r²".into()],
                 units: Some("cm^2".into()),
             })
@@ -735,7 +724,10 @@ pub(crate) fn solve_solid(p: &SolidProblem) -> Result<Solved> {
 
 /// Точка-вектор для проверки: сумма компонент (используется в тестах).
 #[cfg(test)]
-fn sum_components(value: &CheckValue) -> Option<Rational> {
+fn sum_components(value: &crate::mathgen::CheckValue) -> Option<Rational> {
+    // Импорт локальный: тип нужен только этому тестовому хелперу, который живёт
+    // вне `mod tests` и потому не видит импортов оттуда.
+    use crate::mathgen::CheckValue;
     match value {
         CheckValue::Components { values } => {
             let mut acc = Rational::ZERO;

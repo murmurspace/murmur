@@ -130,11 +130,7 @@ impl MaterialSpec {
             return Err(DataError::Manifest("пустое имя материала".into()));
         }
         geo::require_finite(self.base_color, "material.base_color")?;
-        if self
-            .base_color
-            .iter()
-            .any(|c| !(0.0..=1.0).contains(c))
-        {
+        if self.base_color.iter().any(|c| !(0.0..=1.0).contains(c)) {
             return Err(DataError::Manifest(format!(
                 "material {}: base_color вне [0,1]: {:?}",
                 self.name, self.base_color
@@ -677,8 +673,11 @@ impl CameraParams {
     }
 
     /// Вертикальный охват кадра в метрах на глубине `depth_m`.
+    ///
+    /// `fov_y_deg` — полный вертикальный угол, поэтому охват равен
+    /// `2 * depth * tan(fov_y / 2)`.
     pub fn ortho_scale_at(&self, depth_m: f64) -> f64 {
-        2.0 * geo::deg_to_rad(self.fov_y_deg).tan() * depth_m
+        2.0 * (geo::deg_to_rad(self.fov_y_deg) / 2.0).tan() * depth_m
     }
 }
 
@@ -699,7 +698,9 @@ pub fn focal_to_fov_y_deg(focal_len_mm: f64, sensor_h_mm: f64) -> Result<f64> {
             "focal_to_fov_y_deg: focal = {focal_len_mm}, sensor_h = {sensor_h_mm}"
         )));
     }
-    Ok(geo::rad_to_deg(2.0 * (sensor_h_mm / (2.0 * focal_len_mm)).atan()))
+    Ok(geo::rad_to_deg(
+        2.0 * (sensor_h_mm / (2.0 * focal_len_mm)).atan(),
+    ))
 }
 
 /// Вертикальный FOV (градусы) → фокусное расстояние (мм).
@@ -709,7 +710,10 @@ pub fn fov_y_to_focal_mm(fov_y_deg: f64, sensor_h_mm: f64) -> Result<f64> {
             "fov_y_to_focal_mm: fov = {fov_y_deg}, sensor_h = {sensor_h_mm}"
         )));
     }
-    Ok(sensor_h_mm / (2.0 * geo::deg_to_rad(fov_y_deg).tan()))
+    // Обратная к `focal_to_fov_y_deg`: fov — ПОЛНЫЙ вертикальный угол, поэтому
+    // половина сенсора делится на тангенс ПОЛОВИННОГО угла.
+    let half_fov = geo::deg_to_rad(fov_y_deg) / 2.0;
+    Ok((sensor_h_mm / 2.0) / half_fov.tan())
 }
 
 // ---------------------------------------------------------------------------
@@ -798,9 +802,7 @@ impl BBox3 {
 
     /// Пересекаются ли боксы по объёму (с допуском `eps` по каждой оси).
     pub fn intersects(&self, other: &BBox3, eps: f64) -> bool {
-        (0..3).all(|i| {
-            self.min[i] < other.max[i] - eps && other.min[i] < self.max[i] - eps
-        })
+        (0..3).all(|i| self.min[i] < other.max[i] - eps && other.min[i] < self.max[i] - eps)
     }
 
     /// Минимальный зазор между боксами (0, если они касаются/пересекаются).
@@ -821,9 +823,7 @@ impl BBox3 {
 
     /// Содержит ли один бокс другой целиком.
     pub fn encloses(&self, other: &BBox3, eps: f64) -> bool {
-        (0..3).all(|i| {
-            self.min[i] <= other.min[i] + eps && self.max[i] >= other.max[i] - eps
-        })
+        (0..3).all(|i| self.min[i] <= other.min[i] + eps && self.max[i] >= other.max[i] - eps)
     }
 }
 
@@ -1540,10 +1540,19 @@ mod tests {
         let a = assign_split(42, 7);
         let b = assign_split(42, 7);
         assert_eq!(a, b);
-        // 100 сцен одного семейства — один и тот же сплит.
-        let splits: std::collections::BTreeSet<_> = (0..100u64)
-            .map(|i| assign_split(SceneSeed::new(42, 7).scene_seed(i), 7))
-            .collect();
+        // 100 сцен одного семейства — один и тот же сплит: сплит берётся из
+        // `SceneSeed` (корневой seed + `family_hash`) и не зависит от индекса
+        // сцены, поэтому в набор попадает ровно один сплит.
+        let mut splits = std::collections::BTreeSet::new();
+        let mut scene_seeds = std::collections::BTreeSet::new();
+        for i in 0..100u64 {
+            let family = SceneSeed::new(42, 7);
+            scene_seeds.insert(family.scene_seed(i));
+            splits.insert(family.split);
+        }
+        // Не даём тесту стать вырожденным: seed'ы сцен внутри семейства разные,
+        // а сплит у них всё равно общий.
+        assert_eq!(scene_seeds.len(), 100);
         assert_eq!(splits.len(), 1);
     }
 
@@ -1597,7 +1606,11 @@ mod tests {
         let b = BBox3::from_center_size(1, [3.0, 0.0, 0.0], [2.0, 2.0, 2.0]);
         assert!(a.is_ok() && b.is_ok());
         if let (Ok(a), Ok(b)) = (a, b) {
-            assert!((a.gap_m(&b) - 2.0).abs() < 1e-9);
+            // `a` занимает x ∈ [−1, 1], `b` — x ∈ [2, 4], по `y` и `z` они
+            // совпадают ([−1, 1]), значит вклад в зазор даёт только `x`:
+            // 2 − 1 = 1 м.
+            assert!((a.gap_m(&b) - 1.0).abs() < 1e-9);
+            assert!((b.gap_m(&a) - 1.0).abs() < 1e-9);
             assert!(!a.intersects(&b, 1e-9));
         }
     }

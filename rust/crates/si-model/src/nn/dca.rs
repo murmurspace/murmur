@@ -37,18 +37,18 @@ use si_core::config::DcaConfig;
 /// Инициализация `b = 1`, `W = 0` даёт `g` максимально нейтральным — так
 /// сохраняется ретрофит-совместимость с residual-стеком (DCA §init).
 #[derive(Module, Debug)]
-pub struct ModulatedGrn<B: Backend> {
+pub struct ModulatedGrn {
     /// `W` — линейный слой гейта.
-    pub w: Linear<B>,
+    pub w: Linear,
     /// `b` — bias гейта (init = 1).
-    pub b: Param<Tensor<B, 1>>,
+    pub b: Param<Tensor<1>>,
     /// `γ` — поканальный масштаб (init = 1).
-    pub gamma: Param<Tensor<B, 1>>,
+    pub gamma: Param<Tensor<1>>,
 }
 
-impl<B: Backend> ModulatedGrn<B> {
+impl ModulatedGrn {
     /// Создание GRN для ширины `d_model`.
-    pub fn new(d_model: usize, device: &B::Device) -> Self {
+    pub fn new(d_model: usize, device: &Device) -> Self {
         Self {
             w: LinearConfig::new(d_model, d_model)
                 .with_bias(false)
@@ -60,7 +60,7 @@ impl<B: Backend> ModulatedGrn<B> {
     }
 
     /// `[B, S, D] → [B, S]` — релевантность слоя на каждый токен.
-    pub fn forward(&self, x: Tensor<B, 3>, eps: f64) -> Tensor<B, 2> {
+    pub fn forward(&self, x: Tensor<3>, eps: f64) -> Tensor<2> {
         let [b, s, d] = x.dims();
         let wx = activation::relu(self.w.forward(x.clone())); // [B,S,D]
         let mean = x.clone().mean_dim(2);
@@ -75,27 +75,25 @@ impl<B: Backend> ModulatedGrn<B> {
 
 /// Слой DCA.
 #[derive(Module, Debug)]
-pub struct DcaLayer<B: Backend> {
+pub struct DcaLayer {
     /// GRN по слоям истории (по одному на слот).
-    pub grns: Vec<ModulatedGrn<B>>,
+    pub grns: Vec<ModulatedGrn>,
     /// Проекция запроса из текущего `h`.
-    pub q_proj: Linear<B>,
+    pub q_proj: Linear,
     /// Проекция ключей из представлений слоёв.
-    pub k_proj: Linear<B>,
+    pub k_proj: Linear,
     /// Проекция значений из представлений слоёв.
-    pub v_proj: Linear<B>,
+    pub v_proj: Linear,
     /// Выходная проекция — **нулевая** при init (identity, T4.1).
-    pub out_proj: Linear<B>,
+    pub out_proj: Linear,
 }
 
-impl<B: Backend> DcaLayer<B> {
+impl DcaLayer {
     /// Создание слоя на `history` слотов истории.
-    pub fn new(d_model: usize, cfg: &DcaConfig, history: usize, device: &B::Device) -> Self {
+    pub fn new(d_model: usize, cfg: &DcaConfig, history: usize, device: &Device) -> Self {
         let head_dim = d_model / cfg.n_heads.max(1);
         let mk = |d_in: usize, d_out: usize| {
-            LinearConfig::new(d_in, d_out)
-                .with_bias(false)
-                .init(device)
+            LinearConfig::new(d_in, d_out).with_bias(false).init(device)
         };
         Self {
             grns: (0..history)
@@ -117,12 +115,7 @@ impl<B: Backend> DcaLayer<B> {
     /// `history : [L][B, S, D]` — выходы предыдущих слоёв (самые ранние первыми).
     ///
     /// Возвращает `[B, S, D]`; при init-весах это ровно `h` (T4.1).
-    pub fn forward(
-        &self,
-        h: Tensor<B, 3>,
-        history: &[Tensor<B, 3>],
-        cfg: &DcaConfig,
-    ) -> Tensor<B, 3> {
+    pub fn forward(&self, h: Tensor<3>, history: &[Tensor<3>], cfg: &DcaConfig) -> Tensor<3> {
         let [b, s, d_model] = h.dims();
         let n_hist = history.len().min(self.grns.len());
         if n_hist == 0 {
@@ -137,7 +130,7 @@ impl<B: Backend> DcaLayer<B> {
         let device = h.device();
 
         // Логиты маршрутизации: [B, S, L] → [B, 1, S, L] (prior для attention).
-        let route = Tensor::stack(
+        let route = Tensor::stack::<3>(
             slots
                 .iter()
                 .enumerate()
@@ -172,8 +165,8 @@ impl<B: Backend> DcaLayer<B> {
             keys.push(k_l);
             vals.push(v_l);
         }
-        let k = Tensor::stack(keys, 3); // [B,H,S,L,D_h]
-        let v = Tensor::stack(vals, 3);
+        let k = Tensor::stack::<5>(keys, 3); // [B,H,S,L,D_h]
+        let v = Tensor::stack::<5>(vals, 3);
 
         // scores: [B,H,S,L]
         let scale = 1.0 / (hd as f64).sqrt();

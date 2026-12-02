@@ -17,31 +17,31 @@ use crate::nn::rmsnorm::{ModulatedRmsNorm, Modulation};
 
 /// Token-mixer блока (ровно один из вариантов активен).
 #[derive(Module, Debug)]
-pub struct Mixer<B: Backend> {
+pub struct Mixer {
     /// GDN-2 (линейное внимание, основной путь).
-    pub gdn2: Option<Gdn2Layer<B>>,
+    pub gdn2: Option<Gdn2Layer>,
     /// Full attention (каждый `full_attention_interval`-й слой).
-    pub attention: Option<GqaAttention<B>>,
+    pub attention: Option<GqaAttention>,
 }
 
 /// Один физический блок модели.
 #[derive(Module, Debug)]
-pub struct TransformerBlock<B: Backend> {
+pub struct TransformerBlock {
     /// Нормировка перед mixer.
-    pub norm1: ModulatedRmsNorm<B>,
+    pub norm1: ModulatedRmsNorm,
     /// Mixer.
-    pub mixer: Mixer<B>,
+    pub mixer: Mixer,
     /// Нормировка перед MLP.
-    pub norm2: ModulatedRmsNorm<B>,
+    pub norm2: ModulatedRmsNorm,
     /// Feed-forward.
-    pub mlp: SwiGlu<B>,
+    pub mlp: SwiGlu,
     /// DCA (опционально; слой-специфичен).
-    pub dca: Option<DcaLayer<B>>,
+    pub dca: Option<DcaLayer>,
 }
 
-impl<B: Backend> TransformerBlock<B> {
+impl TransformerBlock {
     /// Создание блока `index` в модели.
-    pub fn new(cfg: &ModelConfig, index: usize, device: &B::Device) -> Self {
+    pub fn new(cfg: &ModelConfig, index: usize, device: &Device) -> Self {
         let d = cfg.d_model;
         let is_attn = cfg.is_full_attention(index);
         let mixer = if is_attn {
@@ -92,12 +92,12 @@ impl<B: Backend> TransformerBlock<B> {
     /// * `mod_` — AdaLN-модуляция итерации loop-а.
     pub fn forward(
         &self,
-        x: Tensor<B, 3>,
+        x: Tensor<3>,
         cfg: &ModelConfig,
-        mask: Tensor<B, 4, Bool>,
-        history: &[Tensor<B, 3>],
-        mod_: Option<Modulation<B>>,
-    ) -> Tensor<B, 3> {
+        mask: Tensor<4, Bool>,
+        history: &[Tensor<3>],
+        mod_: Option<Modulation>,
+    ) -> Tensor<3> {
         let normed1 = self.norm1.forward(x.clone(), mod_.clone());
 
         let mixed = match (&self.mixer.gdn2, &self.mixer.attention) {

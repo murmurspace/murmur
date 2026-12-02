@@ -7,10 +7,10 @@
 //! иррационален по своей природе (`tan`, деление) — там честно стоит `f64` с
 //! указанным допуском.
 
-use super::exact::Rational;
-use super::problems::{GraphicsKind, GraphicsProblem, fmt_i128_triple, fmt_vec_r};
 use super::Solved;
+use super::exact::Rational;
 use super::helpers::{components, reals, scalar};
+use super::problems::{GraphicsKind, GraphicsProblem, fmt_i128_triple, fmt_vec_r};
 use crate::error::{DataError, Result};
 
 /// Матрица поворота вокруг координатной оси на угол, кратный 90°.
@@ -228,7 +228,12 @@ mod tests {
     use crate::mathgen::CheckValue;
     use crate::mathgen::problems::Problem;
 
-    fn graphics(kind: GraphicsKind, axis: [i64; 3], angle_deg: i64, point: [i64; 3]) -> GraphicsProblem {
+    fn graphics(
+        kind: GraphicsKind,
+        axis: [i64; 3],
+        angle_deg: i64,
+        point: [i64; 3],
+    ) -> GraphicsProblem {
         GraphicsProblem {
             kind,
             axis,
@@ -245,7 +250,12 @@ mod tests {
 
     #[test]
     fn quarter_turn_about_z_is_integer() {
-        let p = Problem::Graphics(graphics(GraphicsKind::RotationMatrix, [0, 0, 1], 90, [2, 3, 5]));
+        let p = Problem::Graphics(graphics(
+            GraphicsKind::RotationMatrix,
+            [0, 0, 1],
+            90,
+            [2, 3, 5],
+        ));
         match p.solve() {
             Ok(s) => assert_eq!(s.answer, "R·p = (-3, 2, 5)"),
             Err(e) => panic!("задача должна решаться: {e}"),
@@ -254,7 +264,12 @@ mod tests {
 
     #[test]
     fn rotation_by_180_about_x_flips_y_and_z() {
-        let p = Problem::Graphics(graphics(GraphicsKind::RotationMatrix, [1, 0, 0], 180, [1, 2, 3]));
+        let p = Problem::Graphics(graphics(
+            GraphicsKind::RotationMatrix,
+            [1, 0, 0],
+            180,
+            [1, 2, 3],
+        ));
         match p.solve() {
             Ok(s) => assert_eq!(s.answer, "R·p = (1, -2, -3)"),
             Err(e) => panic!("задача должна решаться: {e}"),
@@ -263,7 +278,12 @@ mod tests {
 
     #[test]
     fn non_quarter_turn_is_rejected() {
-        let p = Problem::Graphics(graphics(GraphicsKind::RotationMatrix, [0, 0, 1], 45, [1, 0, 0]));
+        let p = Problem::Graphics(graphics(
+            GraphicsKind::RotationMatrix,
+            [0, 0, 1],
+            45,
+            [1, 0, 0],
+        ));
         assert!(p.solve().is_err());
     }
 
@@ -273,16 +293,24 @@ mod tests {
         g.q1 = [1, 2, 3, 4];
         g.q2 = [5, 6, 7, 8];
         let p = Problem::Graphics(g);
-        // w = 5−12−21−32 = −60; x = 6+10+24−28 = 12; y = 7−16+15+20 = 26; z = 8+14−18+20 = 24
+        // Гамильтон: w = w₁w₂−x₁x₂−y₁y₂−z₁z₂, x = w₁x₂+x₁w₂+y₁z₂−z₁y₂,
+        // y = w₁y₂−x₁z₂+y₁w₂+z₁x₂, z = w₁z₂+x₁y₂−y₁x₂+z₁w₂.
+        // w = 5−12−21−32 = −60; x = 6+10+24−28 = 12; y = 7−16+15+24 = 30;
+        // z = 8+14−18+20 = 24.
         match p.solve() {
-            Ok(s) => assert_eq!(s.answer, "q1*q2 = (-60, 12, 26, 24)"),
+            Ok(s) => assert_eq!(s.answer, "q1*q2 = (-60, 12, 30, 24)"),
             Err(e) => panic!("задача должна решаться: {e}"),
         }
     }
 
     #[test]
     fn perspective_projection_hits_principal_point_on_axis() {
-        let mut g = graphics(GraphicsKind::PerspectiveProjection, [0, 0, 0], 0, [0, 0, 1000]);
+        let mut g = graphics(
+            GraphicsKind::PerspectiveProjection,
+            [0, 0, 0],
+            0,
+            [0, 0, 1000],
+        );
         g.fov_y_deg = 60.0;
         g.width_px = 640;
         g.height_px = 480;

@@ -287,12 +287,12 @@ impl SceneConfig {
             )));
         }
         if self.max_attempts == 0 {
-            return Err(DataError::InvalidScene("max_attempts должен быть > 0".into()));
+            return Err(DataError::InvalidScene(
+                "max_attempts должен быть > 0".into(),
+            ));
         }
         if !(self.min_gap_m >= 0.0) {
-            return Err(DataError::InvalidScene(
-                "min_gap_m должен быть >= 0".into(),
-            ));
+            return Err(DataError::InvalidScene("min_gap_m должен быть >= 0".into()));
         }
         self.render.validate()?;
         Ok(())
@@ -591,9 +591,10 @@ impl SceneSampler {
     fn attempt(&mut self, index: u64, split: Split) -> Result<SceneSpec> {
         let scene_id = derive_seed(self.seed, self.family_hash, index);
         let n_objects = self.cfg.min_objects
-            + self.rng.below(
-                (self.cfg.max_objects - self.cfg.min_objects + 1) as u64,
-            ) as usize;
+            + self
+                .rng
+                .below((self.cfg.max_objects - self.cfg.min_objects + 1) as u64)
+                as usize;
 
         let mut materials = Vec::new();
         for i in 0..3 {
@@ -634,10 +635,7 @@ impl SceneSampler {
                 far = (far + 1) % spec.objects.len();
             }
             // Направление «камера → ближний объект» (единичное).
-            let dir = geo::normalize(geo::sub(
-                spec.objects[near].position,
-                spec.camera.position,
-            ))?;
+            let dir = geo::normalize(geo::sub(spec.objects[near].position, spec.camera.position))?;
             let near_extent = 0.5 * geo::norm(spec.objects[near].physical_size);
             let far_extent = 0.5 * geo::norm(spec.objects[far].physical_size);
             // Сдвиг вдоль луча: силуэты не должны пересекаться, но и не должны
@@ -667,7 +665,8 @@ impl SceneSampler {
                 }
                 if inside {
                     spec.objects[far] = moved;
-                    spec.occlusion_pairs.push((spec.objects[near].id, spec.objects[far].id));
+                    spec.occlusion_pairs
+                        .push((spec.objects[near].id, spec.objects[far].id));
                 }
             }
         }
@@ -699,9 +698,8 @@ impl SceneSampler {
     ) -> Result<ObjectRecord> {
         // До 64 попыток поставить объект без пересечения с уже стоящими.
         for _ in 0..64 {
-            let kind = crate::manifest::Primitive::ALL[self.rng.below(
-                crate::manifest::Primitive::ALL.len() as u64,
-            ) as usize];
+            let kind = crate::manifest::Primitive::ALL
+                [self.rng.below(crate::manifest::Primitive::ALL.len() as u64) as usize];
 
             let base = self
                 .rng
@@ -730,11 +728,7 @@ impl SceneSampler {
                 size[1] / (2.0 * unit[1]),
                 size[2] / (2.0 * unit[2]),
             ];
-            let rotation_euler = [
-                0.0,
-                0.0,
-                self.rng.uniform(0.0, std::f64::consts::TAU),
-            ];
+            let rotation_euler = [0.0, 0.0, self.rng.uniform(0.0, std::f64::consts::TAU)];
 
             let candidate = ObjectRecord {
                 id,
@@ -826,18 +820,20 @@ impl SceneSampler {
         // Необходимая дистанция: чтобы описанная сфера сцены влезла в кадр.
         let needed = scene_radius / half_min.tan() * 1.15 + 0.1;
 
-        let height = self
-            .rng
-            .uniform(self.cfg.camera_height_range_m[0], self.cfg.camera_height_range_m[1]);
+        let height = self.rng.uniform(
+            self.cfg.camera_height_range_m[0],
+            self.cfg.camera_height_range_m[1],
+        );
         if height <= target[2] {
             return Err(DataError::InvalidScene(format!(
                 "высота камеры {height} ниже цели взгляда {:.3}",
                 target[2]
             )));
         }
-        let tilt_deg = self
-            .rng
-            .uniform(self.cfg.camera_tilt_deg_range[0], self.cfg.camera_tilt_deg_range[1]);
+        let tilt_deg = self.rng.uniform(
+            self.cfg.camera_tilt_deg_range[0],
+            self.cfg.camera_tilt_deg_range[1],
+        );
         let tilt = geo::deg_to_rad(tilt_deg);
         if !(tilt.tan() > 1e-6) {
             return Err(DataError::InvalidScene(
@@ -905,9 +901,10 @@ impl SceneSampler {
         } else {
             LightKind::Sun
         };
-        let energy = self
-            .rng
-            .uniform(self.cfg.light_energy_range_w[0], self.cfg.light_energy_range_w[1]);
+        let energy = self.rng.uniform(
+            self.cfg.light_energy_range_w[0],
+            self.cfg.light_energy_range_w[1],
+        );
         let warmth = self.rng.uniform01();
         // Тёплый/холодный оттенок без выхода за [0,1].
         let color = [1.0, 0.85 + 0.15 * warmth, 0.75 + 0.25 * warmth];
@@ -972,10 +969,7 @@ pub fn render_script(scene: &SceneSpec) -> String {
          GT_JSON = os.path.join(HERE, {:?})\n\
          SCENE_ID = {}\n\
          SEED = {}",
-        SCENE_JSON_NAME,
-        GROUND_TRUTH_JSON_NAME,
-        scene.scene_id,
-        scene.seed
+        SCENE_JSON_NAME, GROUND_TRUTH_JSON_NAME, scene.scene_id, scene.seed
     );
 
     // --- утилиты -----------------------------------------------------------
@@ -1336,9 +1330,7 @@ impl Batch {
 /// это делает [`SceneJob::prepare`] или внешний планировщик.
 pub fn batch_plan(scenes: &[SceneSpec], out_root: &Path, chunk_size: usize) -> Result<Vec<Batch>> {
     if chunk_size == 0 {
-        return Err(DataError::Blender(
-            "chunk_size должен быть > 0".into(),
-        ));
+        return Err(DataError::Blender("chunk_size должен быть > 0".into()));
     }
     if scenes.is_empty() {
         return Err(DataError::Blender("пустой список сцен".into()));
@@ -1478,8 +1470,15 @@ mod tests {
     #[test]
     fn sampler_is_deterministic() {
         let cfg = SceneConfig::default();
-        let mut a = SceneSampler::new(11, 5, cfg.clone());
-        let mut b = SceneSampler::new(11, 5, cfg);
+        // `SceneSampler::new` валидирует конфигурацию и возвращает `Result`.
+        let mut a = match SceneSampler::new(11, 5, cfg.clone()) {
+            Ok(s) => s,
+            Err(e) => panic!("сэмплер должен создаваться: {e}"),
+        };
+        let mut b = match SceneSampler::new(11, 5, cfg) {
+            Ok(s) => s,
+            Err(e) => panic!("сэмплер должен создаваться: {e}"),
+        };
         let sa = a.sample_scene();
         let sb = b.sample_scene();
         assert!(sa.is_ok() && sb.is_ok());
@@ -1508,7 +1507,10 @@ mod tests {
                 Err(_) => {}
             }
         }
-        assert!(scenes >= 6, "ожидалось большинство валидных сцен, получили {scenes}");
+        assert!(
+            scenes >= 6,
+            "ожидалось большинство валидных сцен, получили {scenes}"
+        );
     }
 
     #[test]

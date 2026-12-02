@@ -91,7 +91,10 @@ impl Rational {
     pub fn add(&self, other: &Self) -> Result<Self> {
         let a = check(self.num.checked_mul(other.den))?;
         let b = check(other.num.checked_mul(self.den))?;
-        Self::new(check(a.checked_add(b))?, check(self.den.checked_mul(other.den))?)
+        Self::new(
+            check(a.checked_add(b))?,
+            check(self.den.checked_mul(other.den))?,
+        )
     }
 
     /// Вычитание.
@@ -185,7 +188,11 @@ pub fn integer_sqrt(value: i128) -> Option<i128> {
     while (root + 1) * (root + 1) <= value {
         root += 1;
     }
-    if root * root == value { Some(root) } else { None }
+    if root * root == value {
+        Some(root)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

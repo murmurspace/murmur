@@ -26,7 +26,7 @@
 //!   (разделение ответственности).
 
 use burn::module::Module;
-use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
+use burn::nn::{Embedding, EmbeddingConfig};
 use burn::prelude::*;
 
 use si_core::config::ModelConfig;
@@ -39,41 +39,39 @@ use crate::vision::VisionAdapter;
 
 /// Батч модели.
 #[derive(Debug)]
-pub struct ModelBatch<B: Backend> {
+pub struct ModelBatch {
     /// Токены `[B, S]` (`i32`-индексы словаря).
-    pub tokens: Tensor<B, 2, Int>,
+    pub tokens: Tensor<2, Int>,
     /// Изображения `[B, 3, H, W]` (опционально; текстовая-only абляция).
-    pub images: Option<Tensor<B, 4>>,
+    pub images: Option<Tensor<4>>,
     /// Переопределение числа итераций loop-а на этот вызов (экстраполяция глубины).
     pub n_iter: Option<usize>,
 }
 
 /// Модель целиком.
 #[derive(Module, Debug)]
-pub struct SpatialIntel<B: Backend> {
+pub struct SpatialIntel {
     /// Токенный эмбеддинг.
-    pub embed: Embedding<B>,
+    pub embed: Embedding,
     /// Блоки до recurrent core.
-    pub pre: Vec<TransformerBlock<B>>,
+    pub pre: Vec<TransformerBlock>,
     /// Recurrent core (+ его блоки).
-    pub core: LoopCore<B>,
+    pub core: LoopCore,
     /// Блоки после core.
-    pub post: Vec<TransformerBlock<B>>,
+    pub post: Vec<TransformerBlock>,
     /// Финальная нормировка.
-    pub final_norm: ModulatedRmsNorm<B>,
-    /// Выходная проекция в словарь.
-    pub lm_head: Linear<B>,
+    pub final_norm: ModulatedRmsNorm,
     /// Визуальный адаптер (энкодер внутри — замороженный).
-    pub vision: Option<VisionAdapter<B>>,
+    pub vision: Option<VisionAdapter>,
 }
 
-impl<B: Backend> SpatialIntel<B> {
+impl SpatialIntel {
     /// Сборка модели по конфигурации.
     ///
     /// Инварианты физического стека: `0 ≤ core_start ≤ core_end ≤ n_layers`;
     /// блоки `[core_start, core_end)` исполняются внутри loop-а, остальные —
     /// ровно один раз.
-    pub fn init(cfg: &ModelConfig, device: &B::Device) -> Self {
+    pub fn init(cfg: &ModelConfig, device: &Device) -> Self {
         assert!(
             cfg.rec.core_start <= cfg.rec.core_end && cfg.rec.core_end <= cfg.n_layers,
             "model: invalid loop core range [{}, {}) for {} layers",
@@ -82,10 +80,10 @@ impl<B: Backend> SpatialIntel<B> {
             cfg.n_layers
         );
 
-        let pre: Vec<TransformerBlock<B>> = (0..cfg.rec.core_start)
+        let pre: Vec<TransformerBlock> = (0..cfg.rec.core_start)
             .map(|i| TransformerBlock::new(cfg, i, device))
             .collect();
-        let post: Vec<TransformerBlock<B>> = (cfg.rec.core_end..cfg.n_layers)
+        let post: Vec<TransformerBlock> = (cfg.rec.core_end..cfg.n_layers)
             .map(|i| TransformerBlock::new(cfg, i, device))
             .collect();
 
@@ -100,9 +98,6 @@ impl<B: Backend> SpatialIntel<B> {
             core: LoopCore::new(cfg, device),
             post,
             final_norm: ModulatedRmsNorm::new(cfg.d_model, cfg.norm_eps, device),
-            lm_head: LinearConfig::new(cfg.d_model, cfg.vocab_size)
-                .with_bias(false)
-                .init(device),
             vision,
         }
     }
@@ -121,11 +116,11 @@ impl<B: Backend> SpatialIntel<B> {
     /// `S_total = n_visual_tokens + S_text`, если передано изображение.
     pub fn forward_logits(
         &self,
-        tokens: Tensor<B, 2, Int>,
-        images: Option<Tensor<B, 4>>,
+        tokens: Tensor<2, Int>,
+        images: Option<Tensor<4>>,
         n_iter: Option<usize>,
         cfg: &ModelConfig,
-    ) -> Tensor<B, 3> {
+    ) -> Tensor<3> {
         let [b, _s] = tokens.dims();
         let device = tokens.device();
 
@@ -147,10 +142,10 @@ impl<B: Backend> SpatialIntel<B> {
             "model: sequence {s_total} exceeds max_seq_len {}",
             cfg.max_seq_len
         );
-        let mask = causal_mask::<B>(s_total, &device);
+        let mask = causal_mask(s_total, &device);
 
         // история слоёв для DCA
-        let mut history: Vec<Tensor<B, 3>> = Vec::with_capacity(cfg.n_layers);
+        let mut history: Vec<Tensor<3>> = Vec::with_capacity(cfg.n_layers);
 
         for blk in &self.pre {
             h = blk.forward(h, cfg, mask.clone(), &history, None);
@@ -169,11 +164,14 @@ impl<B: Backend> SpatialIntel<B> {
         }
 
         let h = self.final_norm.forward(h, None);
-        self.lm_head.forward(h)
+        // Weight tying: выходная матрица — та же, что у эмбеддинга (SPEC §9:
+        // бюджет 30–60M не позволяет держать вторую матрицу vocab×d).
+        let w: Tensor<3> = self.embed.weight.val().transpose().unsqueeze_dim::<3>(0); // [1, d, vocab]
+        h.matmul(w) // [B, S, vocab]
     }
 
     /// Удобная обёртка над [`Self::forward_logits`].
-    pub fn forward(&self, batch: ModelBatch<B>, cfg: &ModelConfig) -> Tensor<B, 3> {
+    pub fn forward(&self, batch: ModelBatch, cfg: &ModelConfig) -> Tensor<3> {
         self.forward_logits(batch.tokens, batch.images, batch.n_iter, cfg)
     }
 
@@ -201,16 +199,36 @@ impl<B: Backend> SpatialIntel<B> {
 /// Сводка параметров (для логов запуска).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamSummary {
-    /// Эмбеддинг.
+    /// Эмбеддинг (он же выходная матрица — weight tying).
     pub embedding: usize,
     /// Блоки.
     pub blocks: usize,
-    /// LM-голова.
+    /// LM-голова; `0` при weight tying (SPEC §9: бюджет не позволяет вторую матрицу).
     pub head: usize,
-    /// Визуальная часть (энкодер + адаптер).
+    /// Визуальная часть: замороженный энкодер + обучаемый адаптер.
     pub vision: usize,
-    /// Всего.
+    /// Всего параметров в графе.
     pub total: usize,
+}
+
+impl ParamSummary {
+    /// Обучаемые параметры языкового ядра: всё, кроме замороженного энкодера.
+    ///
+    /// Именно эта величина ограничена SPEC §9 (30–60M): SigLIP-2 заморожен и
+    /// приходит с предобученными весами, в бюджет исследования не входит.
+    pub fn trainable(&self, cfg: &ModelConfig) -> usize {
+        let frozen = match cfg.vision.as_ref() {
+            Some(v) if v.freeze_encoder => {
+                let d_enc = v.enc_hidden as u64;
+                let patch = 3 * d_enc * (v.patch_size as u64).pow(2) + d_enc;
+                let pos = v.n_visual_tokens() as u64 * d_enc;
+                let per_vit = 12 * d_enc * d_enc + 4 * d_enc;
+                (patch + pos + per_vit * v.enc_layers as u64) as usize
+            }
+            _ => 0,
+        };
+        self.total.saturating_sub(frozen)
+    }
 }
 
 /// Считает параметры по конфигурации **аналитически** (без сборки тензоров).
@@ -270,7 +288,9 @@ pub fn estimate_params(cfg: &ModelConfig) -> ParamSummary {
     };
 
     let embedding = cfg.vocab_size as u64 * d;
-    let head = d * cfg.vocab_size as u64;
+    // Weight tying: выходная матрица — тот же параметр, что эмбеддинг, поэтому
+    // отдельной головы в бюджете нет (иначе vocab×d считается дважды).
+    let head = 0;
     let vision = cfg
         .vision
         .as_ref()
@@ -308,11 +328,47 @@ mod tests {
         let cfg = ModelConfig::research();
         cfg.validate().expect("research preset must be valid");
         let s = estimate_params(&cfg);
+        let trainable_m = s.trainable(&cfg) as f64 / 1e6;
         let total_m = s.total as f64 / 1e6;
         assert!(
-            (20.0..80.0).contains(&total_m),
-            "research preset = {total_m:.1}M params (SPEC §9: 30–60M)"
+            (30.0..=60.0).contains(&trainable_m),
+            "research preset: trainable = {trainable_m:.1}M, total = {total_m:.1}M, \
+             embed = {:.2}M, blocks = {:.2}M, vision = {:.2}M \
+             (SPEC §9: 30–60M обучаемых; замороженный SigLIP-2 не в счёт)",
+            s.embedding as f64 / 1e6,
+            s.blocks as f64 / 1e6,
+            s.vision as f64 / 1e6
         );
+        assert!(
+            s.vision > 0,
+            "research preset должен включать визуальную ветку (SPEC §3.6)"
+        );
+    }
+
+    /// Сквозной прогон на CPU: сборка модели → forward → логиты нужной формы.
+    ///
+    /// Это проверка не формы кода, а связности графа: embedding → pre → loop core
+    /// (R итераций) → post → final_norm → tied lm_head.
+    #[test]
+    fn forward_smoke_on_prototype() {
+        let cfg = ModelConfig::prototype();
+        cfg.validate().expect("prototype preset must be valid");
+        let device = burn::tensor::Device::flex();
+        let model = SpatialIntel::init(&cfg, &device);
+
+        let tokens = Tensor::<2, Int>::from_ints([[1i32, 2, 3, 4]], &device);
+        let logits = model.forward_logits(tokens, None, Some(2), &cfg);
+        assert_eq!(
+            logits.dims(),
+            [1, 4, cfg.vocab_size],
+            "forward_logits обязан вернуть [B, S, vocab]"
+        );
+        let finite = logits.clone().is_finite().all().into_scalar::<bool>();
+        assert!(finite, "логиты содержат NaN/Inf");
+        assert_eq!(ParamSummary {
+            ..estimate_params(&cfg)
+        }
+        .head, 0, "weight tying: отдельной головы нет");
     }
 
     #[test]

@@ -154,14 +154,8 @@ impl CheckValue {
                 b.den == 1 && b.num == *a
             }
             (
-                CheckValue::Scalar {
-                    value: a,
-                    tol: ta,
-                },
-                CheckValue::Scalar {
-                    value: b,
-                    tol: tb,
-                },
+                CheckValue::Scalar { value: a, tol: ta },
+                CheckValue::Scalar { value: b, tol: tb },
             ) => {
                 if !a.is_finite() || !b.is_finite() {
                     return false;
@@ -170,14 +164,8 @@ impl CheckValue {
             }
             (CheckValue::Components { values: a }, CheckValue::Components { values: b }) => a == b,
             (
-                CheckValue::Reals {
-                    values: a,
-                    tol: ta,
-                },
-                CheckValue::Reals {
-                    values: b,
-                    tol: tb,
-                },
+                CheckValue::Reals { values: a, tol: ta },
+                CheckValue::Reals { values: b, tol: tb },
             ) => {
                 a.len() == b.len()
                     && a.iter().zip(b.iter()).all(|(x, y)| {
@@ -547,7 +535,10 @@ impl MathGenerator {
         let mut a = [self.coord(-5, 5), self.coord(-5, 5), self.coord(-5, 5)];
         let mut b = [self.coord(-5, 5), self.coord(-5, 5), self.coord(-5, 5)];
         // Для нормы/угла/проекции нулевой вектор недопустим.
-        if matches!(kind, VectorKind::Norm | VectorKind::Angle | VectorKind::Projection) {
+        if matches!(
+            kind,
+            VectorKind::Norm | VectorKind::Angle | VectorKind::Projection
+        ) {
             if a == [0, 0, 0] {
                 a = [1, 0, 0];
             }
@@ -602,7 +593,11 @@ impl MathGenerator {
             LinearKind::Det3 => {
                 let mut rows = Vec::with_capacity(3);
                 for _ in 0..3 {
-                    rows.push(vec![self.coord(-4, 4), self.coord(-4, 4), self.coord(-4, 4)]);
+                    rows.push(vec![
+                        self.coord(-4, 4),
+                        self.coord(-4, 4),
+                        self.coord(-4, 4),
+                    ]);
                 }
                 Ok(Problem::Linear(LinearProblem {
                     kind,
@@ -738,12 +733,12 @@ pub fn verify(task: &MathTask) -> Result<bool> {
             task.id
         )));
     }
-    let expected = task.answer_value.as_ref().ok_or_else(|| {
-        DataError::Verify(format!("задача {}: нет эталонного значения", task.id))
-    })?;
-    let problem: Problem = serde_json::from_value(task.given.clone()).map_err(|e| {
-        DataError::Verify(format!("задача {}: given не разбирается: {e}", task.id))
-    })?;
+    let expected = task
+        .answer_value
+        .as_ref()
+        .ok_or_else(|| DataError::Verify(format!("задача {}: нет эталонного значения", task.id)))?;
+    let problem: Problem = serde_json::from_value(task.given.clone())
+        .map_err(|e| DataError::Verify(format!("задача {}: given не разбирается: {e}", task.id)))?;
     if problem.category() != task.category {
         return Err(DataError::Verify(format!(
             "задача {}: категория {} не совпадает с содержимым {}",

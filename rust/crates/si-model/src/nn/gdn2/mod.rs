@@ -17,8 +17,8 @@
 //! Поэтому расхождение путей на реальных данных — всегда баг реализации, и
 //! именно это проверяет `models::reference` (feature `debug-reference`).
 
-mod conv;
 pub mod chunkwise;
+mod conv;
 pub mod recurrent;
 
 use burn::module::{Module, Param};
@@ -34,61 +34,59 @@ use crate::state::Gdn2State;
 
 /// Подготовленные входы слоя (общие для обоих путей).
 #[derive(Debug)]
-pub struct Prepared<B: Backend> {
+pub struct Prepared {
     /// Запросы `[B, H, S, dK]`.
-    pub q: Tensor<B, 4>,
+    pub q: Tensor<4>,
     /// Ключи `[B, H, S, dK]`.
-    pub k: Tensor<B, 4>,
+    pub k: Tensor<4>,
     /// Erase-направление `u = b ⊙ k` `[B, H, S, dK]`.
-    pub u: Tensor<B, 4>,
+    pub u: Tensor<4>,
     /// Запись `wv = w ⊙ v` `[B, H, S, dV]`.
-    pub wv: Tensor<B, 4>,
+    pub wv: Tensor<4>,
     /// Лог-decay на токен `[B, H, S]` (f32-точность, обязательна).
-    pub g: Tensor<B, 3>,
+    pub g: Tensor<3>,
     /// Выходной гейт `[B, S, D]` (если включён).
-    pub gate: Option<Tensor<B, 3>>,
+    pub gate: Option<Tensor<3>>,
 }
 
 /// GDN-2-микшер одного слоя.
 #[derive(Module, Debug)]
-pub struct Gdn2Layer<B: Backend> {
+pub struct Gdn2Layer {
     /// Q-проекция.
-    pub q_proj: Linear<B>,
+    pub q_proj: Linear,
     /// K-проекция.
-    pub k_proj: Linear<B>,
+    pub k_proj: Linear,
     /// V-проекция.
-    pub v_proj: Linear<B>,
+    pub v_proj: Linear,
     /// Erase-гейт `b` (channel-wise, по оси ключа).
-    pub b_proj: Linear<B>,
+    pub b_proj: Linear,
     /// Write-гейт `w` (по оси значения).
-    pub w_proj: Linear<B>,
+    pub w_proj: Linear,
     /// Проекция decay-логитов (по одной на голову).
-    pub f_proj: Linear<B>,
+    pub f_proj: Linear,
     /// Короткая причинная свёртка на q.
-    pub conv_q: CausalConv<B>,
+    pub conv_q: CausalConv,
     /// Короткая причинная свёртка на k.
-    pub conv_k: CausalConv<B>,
+    pub conv_k: CausalConv,
     /// Короткая причинная свёртка на v.
-    pub conv_v: CausalConv<B>,
+    pub conv_v: CausalConv,
     /// `A_log` (per-head): `g = −exp(A_log)·softplus(·)`.
-    pub a_log: Param<Tensor<B, 1>>,
+    pub a_log: Param<Tensor<1>>,
     /// `dt_bias` (per-head).
-    pub dt_bias: Param<Tensor<B, 1>>,
+    pub dt_bias: Param<Tensor<1>>,
     /// Масштаб `γ` выходной нормировки по оси головы `[head_v_dim]`.
-    pub o_scale: Param<Tensor<B, 1>>,
+    pub o_scale: Param<Tensor<1>>,
     /// Выходная проекция.
-    pub o_proj: Linear<B>,
+    pub o_proj: Linear,
     /// Выходной гейт (опционально).
-    pub o_gate: Option<Linear<B>>,
+    pub o_gate: Option<Linear>,
 }
 
-impl<B: Backend> Gdn2Layer<B> {
+impl Gdn2Layer {
     /// Создание слоя по конфигурации.
-    pub fn new(cfg: &Gdn2Config, d_model: usize, device: &B::Device) -> Self {
+    pub fn new(cfg: &Gdn2Config, d_model: usize, device: &Device) -> Self {
         let mk = |d_in: usize, d_out: usize| {
-            LinearConfig::new(d_in, d_out)
-                .with_bias(false)
-                .init(device)
+            LinearConfig::new(d_in, d_out).with_bias(false).init(device)
         };
         let h = cfg.n_heads;
         let dk = cfg.head_k_dim;
@@ -112,22 +110,23 @@ impl<B: Backend> Gdn2Layer<B> {
             dt_bias: Param::from_tensor(Tensor::zeros([h], device)),
             o_scale: Param::from_tensor(Tensor::ones([dv], device)),
             o_proj: mk(h * dv, d_model),
-            o_gate: cfg
-                .output_gate
-                .then(|| LinearConfig::new(d_model, d_model).with_bias(false).init(device)),
+            o_gate: cfg.output_gate.then(|| {
+                LinearConfig::new(d_model, d_model)
+                    .with_bias(false)
+                    .init(device)
+            }),
         }
     }
 
     /// Подготовка q/k/v + гейтов + decay. `x : [B, S, D]`.
-    pub fn prepare(&self, x: Tensor<B, 3>, cfg: &Gdn2Config) -> Prepared<B> {
+    pub fn prepare(&self, x: Tensor<3>, cfg: &Gdn2Config) -> Prepared {
         let [b, s, d_model] = x.dims();
         let h = cfg.n_heads;
         let (dk, dv) = (cfg.head_k_dim, cfg.head_v_dim);
         let device = x.device();
 
-        let heads = |t: Tensor<B, 3>, dim: usize| -> Tensor<B, 4> {
-            t.reshape([b, s, h, dim]).swap_dims(1, 2)
-        };
+        let heads =
+            |t: Tensor<3>, dim: usize| -> Tensor<4> { t.reshape([b, s, h, dim]).swap_dims(1, 2) };
 
         // 1. Проекции + короткая причинная свёртка (FLA: conv на q,k,v; k=4, SiLU).
         let q = heads(self.conv_q.forward(self.q_proj.forward(x.clone())), dk);
@@ -151,7 +150,7 @@ impl<B: Backend> Gdn2Layer<B> {
                 let beta_scalar = beta.mean_dim(3); // [B,H,S,1]
                 let kk = (k.clone() * k.clone()).sum_dim(3); // [B,H,S,1]
                 let beta_max = (kk + 1e-6).recip() * 2.0;
-                let beta_guarded = beta_scalar.clamp_min(0.0).minimum(beta_max);
+                let beta_guarded = beta_scalar.clamp_min(0.0).min_pair(beta_max);
                 k.clone() * beta_guarded
             }
         };
@@ -173,11 +172,18 @@ impl<B: Backend> Gdn2Layer<B> {
             .map(|lin| activation::sigmoid(lin.forward(x)));
 
         let _ = device;
-        Prepared { q, k, u, wv, g, gate }
+        Prepared {
+            q,
+            k,
+            u,
+            wv,
+            g,
+            gate,
+        }
     }
 
     /// Постобработка: нормировка по оси головы, гейт, выходная проекция.
-    pub fn finish(&self, out: Tensor<B, 4>, gate: Option<Tensor<B, 3>>, cfg: &Gdn2Config) -> Tensor<B, 3> {
+    pub fn finish(&self, out: Tensor<4>, gate: Option<Tensor<3>>, cfg: &Gdn2Config) -> Tensor<3> {
         let [b, h, s, dv] = out.dims();
         // [B, S, H, dV] → нормировка по последней оси (per-head RMSNormGated)
         let x = out.swap_dims(1, 2).reshape([b, s, h * dv]);
@@ -197,27 +203,19 @@ impl<B: Backend> Gdn2Layer<B> {
     ///
     /// Эквивалентность рекуррентному пути доказана в Lean (T2.MAIN), поэтому
     /// расхождение трактуется как ошибка реализации, а не как приближение.
-    pub fn forward_train(&self, x: Tensor<B, 3>, cfg: &Gdn2Config) -> Tensor<B, 3> {
+    pub fn forward_train(&self, x: Tensor<3>, cfg: &Gdn2Config) -> Tensor<3> {
         let p = self.prepare(x, cfg);
-        let (out, _state) = chunkwise::forward(
-            p.q,
-            p.k,
-            p.u,
-            p.wv,
-            p.g,
-            None,
-            cfg.chunk_size,
-        );
+        let (out, _state) = chunkwise::forward(p.q, p.k, p.u, p.wv, p.g, None, cfg.chunk_size);
         self.finish(out, p.gate, cfg)
     }
 
     /// Инференс: один токен и обновление состояния.
     pub fn forward_decode(
         &self,
-        x: Tensor<B, 2>,
+        x: Tensor<2>,
         cfg: &Gdn2Config,
-        state: Gdn2State<B>,
-    ) -> (Tensor<B, 2>, Gdn2State<B>) {
+        state: Gdn2State,
+    ) -> (Tensor<2>, Gdn2State) {
         // [B, D] → [B, 1, D], чтобы переиспользовать prepare
         let x3 = x.clone().unsqueeze_dim::<3>(1);
         let [b, _, d_model] = x3.dims();
@@ -232,9 +230,8 @@ impl<B: Backend> Gdn2Layer<B> {
 
         let h = cfg.n_heads;
         let (dk, dv) = (cfg.head_k_dim, cfg.head_v_dim);
-        let to_heads = |t: Tensor<B, 3>, dim: usize| -> Tensor<B, 4> {
-            t.reshape([b, 1, h, dim]).swap_dims(1, 2)
-        };
+        let to_heads =
+            |t: Tensor<3>, dim: usize| -> Tensor<4> { t.reshape([b, 1, h, dim]).swap_dims(1, 2) };
         let (mut q, mut k, v) = (to_heads(q_c, dk), to_heads(k_c, dk), to_heads(v_c, dv));
         if cfg.normalize_qk {
             q = l2_normalize(q);
@@ -248,7 +245,7 @@ impl<B: Backend> Gdn2Layer<B> {
                 let beta_scalar = beta.mean_dim(3);
                 let kk = (k.clone() * k.clone()).sum_dim(3);
                 let beta_max = (kk + 1e-6).recip() * 2.0;
-                k.clone() * beta_scalar.clamp_min(0.0).minimum(beta_max)
+                k.clone() * beta_scalar.clamp_min(0.0).min_pair(beta_max)
             }
         };
         let w = activation::sigmoid(to_heads(self.w_proj.forward(x3.clone()), dv));
@@ -280,13 +277,13 @@ impl<B: Backend> Gdn2Layer<B> {
 }
 
 /// `x / ‖x‖₂` по последней оси (с `eps`).
-pub fn l2_normalize<B: Backend>(x: Tensor<B, 4>) -> Tensor<B, 4> {
+pub fn l2_normalize(x: Tensor<4>) -> Tensor<4> {
     let n = (x.clone() * x.clone()).sum_dim(3).sqrt();
     x / (n + 1e-6)
 }
 
 /// `softplus(x) = ln(1 + e^x)` с клипом аргумента (защита `exp` в f16-типах).
-pub fn softplus<B: Backend>(x: Tensor<B, 3>) -> Tensor<B, 3> {
+pub fn softplus(x: Tensor<3>) -> Tensor<3> {
     (x.clamp(-30.0, 30.0).exp() + 1.0).log()
 }
 

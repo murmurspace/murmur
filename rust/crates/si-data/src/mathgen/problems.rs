@@ -17,10 +17,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::MathCategory;
+use super::Solved;
 use super::exact::Rational;
 use super::graphics::solve_graphics;
 use super::solve::{solve_linear, solve_plane, solve_solid, solve_trig, solve_vector};
-use super::Solved;
 use crate::error::Result;
 
 /// Форматирование целочисленной тройки.
@@ -263,8 +263,12 @@ pub struct GraphicsProblem {
 // ---------------------------------------------------------------------------
 
 /// Математическая задача в структурном виде.
+///
+/// Тег варианта называется `problem`: у каждого варианта уже есть собственное
+/// поле `kind` (подвид задачи), и общий тег `kind` затирал бы его при
+/// сериализации — `Problem::deserialize` тогда не находил бы вариант.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "problem", rename_all = "snake_case")]
 pub enum Problem {
     /// Векторы.
     Vector(VectorProblem),
@@ -359,10 +363,9 @@ impl Problem {
                      Compute c² by the law of cosines.",
                     p.a, p.b, p.angle_deg
                 ),
-                TrigKind::Pythagoras => format!(
-                    "A right triangle has legs {} and {}. Compute c².",
-                    p.a, p.b
-                ),
+                TrigKind::Pythagoras => {
+                    format!("A right triangle has legs {} and {}. Compute c².", p.a, p.b)
+                }
             },
             Problem::Linear(p) => {
                 let m = p

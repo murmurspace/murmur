@@ -17,16 +17,16 @@ use burn::prelude::*;
 
 /// Модуляция нормализации: `(α, β)` формы `[batch, 1, d]`.
 #[derive(Debug, Clone)]
-pub struct Modulation<B: Backend> {
+pub struct Modulation {
     /// Прибавка к масштабу (инициализируется нулём ⇒ нормализация как обычно).
-    pub scale: Tensor<B, 3>,
+    pub scale: Tensor<3>,
     /// Сдвиг.
-    pub shift: Tensor<B, 3>,
+    pub shift: Tensor<3>,
 }
 
-impl<B: Backend> Modulation<B> {
+impl Modulation {
     /// Нейтральная модуляция для `batch` примеров ширины `d`.
-    pub fn zero(batch: usize, d: usize, device: &B::Device) -> Self {
+    pub fn zero(batch: usize, d: usize, device: &Device) -> Self {
         Self {
             scale: Tensor::zeros([batch, 1, d], device),
             shift: Tensor::zeros([batch, 1, d], device),
@@ -36,18 +36,18 @@ impl<B: Backend> Modulation<B> {
 
 /// RMSNorm с обучаемым `γ` и опциональной AdaLN-модуляцией.
 #[derive(Module, Debug)]
-pub struct ModulatedRmsNorm<B: Backend> {
+pub struct ModulatedRmsNorm {
     /// `γ` — масштаб после нормировки.
-    pub weight: Param<Tensor<B, 1>>,
+    pub weight: Param<Tensor<1>>,
     /// `eps` внутри корня.
     pub eps: f64,
 }
 
-impl<B: Backend> ModulatedRmsNorm<B> {
+impl ModulatedRmsNorm {
     /// Нормализация с единичным `γ`.
-    pub fn new(d_model: usize, eps: f64, device: &B::Device) -> Self {
+    pub fn new(d_model: usize, eps: f64, device: &Device) -> Self {
         Self {
-            weight: Initializer::One.init([d_model], device),
+            weight: Initializer::Ones.init([d_model], device),
             eps,
         }
     }
@@ -56,10 +56,10 @@ impl<B: Backend> ModulatedRmsNorm<B> {
     ///
     /// `x : [batch, seq, d]`; `modulation` (если задана) должна иметь
     /// `[batch, 1, d]` и транслируется по оси seq.
-    pub fn forward(&self, x: Tensor<B, 3>, modulation: Option<Modulation<B>>) -> Tensor<B, 3> {
+    pub fn forward(&self, x: Tensor<3>, modulation: Option<Modulation>) -> Tensor<3> {
         let d = x.dims()[2];
-        // mean(x²) по последней оси, в f32
-        let ms = x.clone().float().powf_scalar(2.0).mean_dim(2); // [B, S, 1]
+        // mean(x²) по последней оси
+        let ms = x.clone().powf_scalar(2.0).mean_dim(2); // [B, S, 1]
         let denom = (ms + self.eps).sqrt();
         let normed = x / denom;
 
@@ -77,7 +77,7 @@ impl<B: Backend> ModulatedRmsNorm<B> {
     }
 
     /// Нормировка без `γ` — нужна GRN-v3 в DCA (`G_t` в arXiv:2502.06785).
-    pub fn forward_unit_gamma(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+    pub fn forward_unit_gamma(&self, x: Tensor<3>) -> Tensor<3> {
         let ms = x.clone().powf_scalar(2.0).mean_dim(2);
         x / (ms + self.eps).sqrt()
     }
@@ -86,18 +86,16 @@ impl<B: Backend> ModulatedRmsNorm<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
-
-    type B = NdArray;
+    use burn::tensor::Device;
 
     #[test]
     fn unit_gamma_preserves_scale_invariance() {
-        let device = Default::default();
-        let n: ModulatedRmsNorm<B> = ModulatedRmsNorm::new(4, 1e-6, &device);
-        let x = Tensor::<B, 3>::ones([1, 2, 4], &device) * 5.0;
+        let device = Device::flex();
+        let n: ModulatedRmsNorm = ModulatedRmsNorm::new(4, 1e-6, &device);
+        let x = Tensor::<3>::ones([1, 2, 4], &device) * 5.0;
         let y = n.forward_unit_gamma(x.clone());
         // RMS нормирует масштаб: 5·1 / sqrt(25+eps) ≈ 1
-        let v: f32 = y.mean().into_scalar().elem();
+        let v: f32 = y.mean().into_scalar::<f32>();
         assert!((v - 1.0).abs() < 1e-3, "{v}");
     }
 }

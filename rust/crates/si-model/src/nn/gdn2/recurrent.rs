@@ -15,6 +15,7 @@
 //! [`super::chunkwise`] — ошибка реализации.
 
 use burn::prelude::*;
+use burn::tensor::DType;
 
 /// Один шаг.
 ///
@@ -24,14 +25,14 @@ use burn::prelude::*;
 /// * `state` — `[B, H, dK, dV]`.
 ///
 /// Возвращает `(o [B,H,1,dV], new_state [B,H,dK,dV])`.
-pub fn step<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    u: Tensor<B, 4>,
-    wv: Tensor<B, 4>,
-    g: Tensor<B, 3>,
-    state: Tensor<B, 4>,
-) -> (Tensor<B, 4>, Tensor<B, 4>) {
+pub fn step(
+    q: Tensor<4>,
+    k: Tensor<4>,
+    u: Tensor<4>,
+    wv: Tensor<4>,
+    g: Tensor<3>,
+    state: Tensor<4>,
+) -> (Tensor<4>, Tensor<4>) {
     let [b, h, s, dk] = q.dims();
     let dv = wv.dims()[3];
     assert_eq!(s, 1, "recurrent::step expects a single position");
@@ -45,33 +46,37 @@ pub fn step<B: Backend>(
     let decay = g.clone().exp().unsqueeze_dim::<4>(3).unsqueeze_dim::<5>(4);
     let mut h = state * decay.reshape([b, h, 1, 1]);
 
-    // v' = wv − uᵀ h   (uᵀ h : [B,H,1,dV])
-    let erased = u.clone().transpose().matmul(h.clone());
+    // v' = wv − u h   (u h : [B,H,1,dV]); эталон: r[j] = Σ_a u[a]·S[a][j],
+    // т.е. вектор-строка на матрицу — БЕЗ transpose (transpose меняет две
+    // последние оси и дал бы [B,H,dK,1] × [B,H,dK,dV], что несовместимо при dK>1).
+    let erased = u.clone().matmul(h.clone());
     let v_prime = wv - erased;
 
     // h ← h + k v'ᵀ
     let write = k.clone().transpose().matmul(v_prime.clone());
     h = h + write;
 
-    // o = hᵀ q
-    let o = q.clone().transpose().matmul(h.clone());
+    // o = q h (чтение, эталон read_out: o[j] = Σ_a q[a]·S[a][j]) — снова
+    // вектор-строка на матрицу, без transpose.
+    let o = q.clone().matmul(h.clone());
     (o, h)
 }
 
 /// Шаг по последовательности целиком (для тестов эквивалентности и для
 /// `debug-reference`); возвращает выходы `[B,H,S,dV]` и финальный state.
-pub fn forward_sequence<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    u: Tensor<B, 4>,
-    wv: Tensor<B, 4>,
-    g: Tensor<B, 3>,
-    state: Option<Tensor<B, 4>>,
-) -> (Tensor<B, 4>, Tensor<B, 4>) {
+pub fn forward_sequence(
+    q: Tensor<4>,
+    k: Tensor<4>,
+    u: Tensor<4>,
+    wv: Tensor<4>,
+    g: Tensor<3>,
+    state: Option<Tensor<4>>,
+) -> (Tensor<4>, Tensor<4>) {
     let [b, h, s, dk] = q.dims();
     let dv = wv.dims()[3];
     let device = q.device();
-    let mut st = state.unwrap_or_else(|| Tensor::zeros([b, h, dk, dv], &device));
+    // D7: state GDN-2 всегда f32 (`DeviceSettings` не должен влиять, [CORE] §2.2).
+    let mut st = state.unwrap_or_else(|| Tensor::zeros([b, h, dk, dv], (&device, DType::F32)));
     let mut outs = Vec::with_capacity(s);
 
     for t in 0..s {
@@ -88,7 +93,7 @@ pub fn forward_sequence<B: Backend>(
     }
 
     let out = if outs.is_empty() {
-        Tensor::zeros([b, h, 0, dv], &device)
+        Tensor::zeros([b, h, 0, dv], (&device, DType::F32))
     } else {
         Tensor::cat(outs, 2)
     };
@@ -99,16 +104,14 @@ pub fn forward_sequence<B: Backend>(
 mod tests {
     use super::*;
     use crate::nn::gdn2::chunkwise;
-    use burn::backend::NdArray;
-
-    type B = NdArray;
+    use burn::tensor::Device;
 
     /// T2.MAIN на тензорах: chunked ≡ recurrent (C = 1 и C = 3).
     #[test]
     fn chunkwise_equals_recurrent_small() {
-        let device = Default::default();
+        let device = Device::flex();
         let (b, h, s, dk, dv) = (1, 2, 6, 3, 3);
-        let rnd = |n: usize| -> Tensor<B, 1> {
+        let rnd = |n: usize| -> Tensor<1> {
             // детерминированный «случайный» вектор
             let data: Vec<f32> = (0..n).map(|i| ((i * 37 % 11) as f32 - 5.0) / 11.0).collect();
             Tensor::from_data(TensorData::new(data, [n]), &device)
@@ -138,7 +141,7 @@ mod tests {
                 g.clone(),
                 None,
             );
-            let diff = (a - r).abs().max().into_scalar().elem::<f32>();
+            let diff = (a - r).abs().max().into_scalar::<f32>();
             assert!(diff < 1e-4, "chunk = {chunk}: max diff = {diff}");
         }
     }
