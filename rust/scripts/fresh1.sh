@@ -61,7 +61,7 @@ read -r BUDGET STEPS <<<"$(awk \
     'BEGIN { b = tps * h * 3600; printf "%d %d", b, b / ts }')"
 
 step "бюджет"
-printf '  скорость:      %s ток/с (замер, ночь 2)\n' "$TOKENS_PER_SEC"
+printf '  скорость:      %s ток/с (замер: блочная подстановка)\n' "$TOKENS_PER_SEC"
 printf '  длительность:  %s ч\n' "$HOURS"
 printf '  бюджет:        %s токенов = %s шагов (%s ток/шаг)\n' \
     "$BUDGET" "$STEPS" "$TOKENS_PER_STEP"
@@ -73,6 +73,12 @@ cargo build --release -p si-cli --no-default-features --features cuda
 # Конфиг: берём свежий шаблон из примера (он печатает RunConfig в JSON) и правим
 # только зависящее от бюджета. НИКОГДА не наследуем старый config.json: вместе с
 # бюджетом приехали бы чужой out_dir и чужой cfg_hash.
+#
+# `ckpt_keep = 5` — retention: при `ckpt_every = 1000` и ночном бюджете в 25 903
+# шага каталог иначе накопил бы 26 чекпоинтов по ~550 МБ (модель 200 + оптимизатор
+# 200 + метаданные) ≈ 14 ГБ. Пять последних по шагу плюс лучший по val — этого
+# хватает и для `--resume`, и для сравнения прогонов; `None` (прежнее умолчание)
+# оставлял всё.
 if [ ! -f "$CONFIG" ] || [ "$MODE" = "--fresh-config" ]; then
     step "генерация конфигурации с нуля"
     mkdir -p "$RUN_DIR"
@@ -88,6 +94,7 @@ if [ ! -f "$CONFIG" ] || [ "$MODE" = "--fresh-config" ]; then
          | .train.lr = 0.0003
          | .train.warmup_steps = 1000
          | .train.ckpt_every = 1000
+         | .train.ckpt_keep = 5
          | .train.eval_every = 500' >"$CONFIG"
 fi
 
@@ -124,17 +131,27 @@ rotate_log "$LOG"
 echo "лог: $LOG"
 
 # Защита от случайного warm start: этот скрипт обязан работать без --init-from.
-if grep -q -- '--init-from' "$HERE/fresh1.sh"; then
-    echo "внутренняя ошибка: fresh1.sh не должен содержать --init-from" >&2
-    exit 1
-fi
+#
+# Проверяем **аргументы запуска**, а не текст файла. Прежняя версия грепала сам
+# `fresh1.sh` на подстроку `--init-from` — и находила её в собственных
+# комментариях (шапка скрипта и это самое объяснение), поэтому страж срабатывал
+# всегда: `bash scripts/fresh1.sh` падал с «внутренняя ошибка» и до обучения не
+# доходил. Проверка аргументов ловит настоящую причину (флаг в командной строке)
+# и не зависит от того, что написано в комментариях.
+TRAIN_ARGS=(
+    --config "$CONFIG"
+    --data "$DATA_DIR"
+    --device gpu
+    --resume
+)
+for arg in "${TRAIN_ARGS[@]}"; do
+    if [ "$arg" = "--init-from" ]; then
+        echo "внутренняя ошибка: fresh1.sh не должен передавать --init-from" >&2
+        exit 1
+    fi
+done
 
 # out_dir относительный, поэтому запускать только из корня репозитория:
 # иначе чекпоинты лягут в rust/runs/fresh1 и --resume их не найдёт.
 cd "$ROOT"
-exec "$BIN" train \
-    --config "$CONFIG" \
-    --data "$DATA_DIR" \
-    --device gpu \
-    --resume \
-    2>&1 | tee -a "$LOG"
+exec "$BIN" train "${TRAIN_ARGS[@]}" 2>&1 | tee -a "$LOG"
