@@ -276,4 +276,34 @@ mod tests {
         assert!((mask.share_of_frame(0) - 2.0 / 12.0).abs() < 1e-12);
         assert_eq!(mask.present_ids(), vec![0]);
     }
+
+    /// Границы объекта — именно границы его пикселей, а не «где-то рядом».
+    ///
+    /// Страж от путаницы в разборе маски: если объект занимает маленький блок,
+    /// `bounds_of` обязан вернуть этот блок. На реальном рендере мы получили
+    /// 173 пикселя в bbox 221x104 — такой результат этот тест исключает для
+    /// **разбора**, значит причина в том, что пишет AOV, а не в чтении.
+    #[test]
+    fn mask_bounds_are_tight_around_the_block() {
+        let (w, h) = (16usize, 12usize);
+        let mut values = vec![0.0f32; w * h];
+        // Объект 0 (`pass_index = 1`) — блок 3x2 в (4, 5).
+        for v in 5..7 {
+            for u in 4..7 {
+                values[v * w + u] = 1.0;
+            }
+        }
+        // Объект 1 (`pass_index = 2`) — одиночный пиксель в (12, 2).
+        values[2 * w + 12] = 2.0;
+
+        let mask = InstanceMask::from_values(w, h, "index_.V", &values);
+        let b0 = mask.bounds_of(0).expect("объект 0 есть в маске");
+        assert_eq!((b0.min_u, b0.min_v, b0.max_u, b0.max_v), (4, 5, 6, 6));
+        let b1 = mask.bounds_of(1).expect("объект 1 есть в маске");
+        assert_eq!((b1.min_u, b1.min_v, b1.max_u, b1.max_v), (12, 2, 12, 2));
+        assert!(mask.bounds_of(2).is_none(), "объекта 2 в маске нет");
+        assert_eq!(mask.background_px, (w * h - 7) as u64);
+        assert_eq!(mask.counts().get(&0).copied(), Some(6));
+        assert_eq!(mask.counts().get(&1).copied(), Some(1));
+    }
 }

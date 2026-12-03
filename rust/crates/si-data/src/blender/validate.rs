@@ -212,6 +212,13 @@ pub struct SceneRenderCheck {
     pub mask_noise_px: u64,
     /// Неизвестные пиксели маски.
     pub mask_unknown_px: u64,
+    /// Гистограмма маски: `id → пикселей` (пусто, если маски нет).
+    ///
+    /// Нужна, чтобы «границы объекта разъехались» можно было отличить от
+    /// «в маске не тот id» без раскопок: если объект занимает 173 пикселя, а
+    /// его bbox — четверть кадра, дело не в геометрии, а в разборе маски.
+    #[serde(default)]
+    pub mask_counts: std::collections::BTreeMap<u32, u64>,
     /// Доля сэмплов, где маска и аналитика дали одного и того же владельца.
     pub pixel_agreement: f64,
     /// Сверка по объектам.
@@ -391,6 +398,7 @@ pub fn check_scene(
         mask_channel: String::new(),
         mask_size: None,
         mask_background_px: 0,
+        mask_counts: std::collections::BTreeMap::new(),
         mask_noise_px: 0,
         mask_unknown_px: 0,
         pixel_agreement: 0.0,
@@ -432,6 +440,7 @@ pub fn check_scene(
     check.mask_channel = mask.channel.clone();
     check.mask_size = Some((mask.width as u32, mask.height as u32));
     check.mask_background_px = mask.background_px;
+    check.mask_counts = mask.counts();
     check.mask_noise_px = mask.noise_px;
     check.mask_unknown_px = mask.unknown_px;
 
