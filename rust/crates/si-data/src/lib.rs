@@ -42,6 +42,12 @@
 
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(missing_debug_implementations)]
+// `!(x > y)` вместо `x <= y` — сознательный выбор, а не опечатка: для `NaN`
+// первая форма истинна, поэтому все проверки «положительно и конечно» в этом
+// крейте отвергают NaN, а не пропускают его. Предложение clippy
+// (`partial_cmp`) дало бы `None` и потребовало бы `unwrap`, поэтому линт здесь
+// отключён централизованно (иначе он срабатывает в 30+ местах).
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 pub mod blender;
 pub mod datasets;
@@ -51,6 +57,7 @@ pub mod manifest;
 pub mod mathgen;
 pub mod tasks;
 pub mod text;
+pub mod text_filter;
 
 pub use error::{DataError, Result};
 

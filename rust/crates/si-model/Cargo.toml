@@ -37,6 +37,10 @@ fused = ["dep:si-kernels"]
 fused-kernels = []
 # Отладочная сверка chunked-пути с f64-эталоном si-core на малых тензорах.
 debug-reference = []
+# GPU-сборка для замеров инференса (`examples/decode_bench.rs`): Burn 0.22
+# выбирает бэкенд рантаймом, поэтому фича только пробрасывается в `burn`.
+# Тесты крейта при этом остаются на CPU (`burn/flex` в dev-dependencies).
+cuda = ["burn/cuda"]
 
 [lints]
 workspace = true

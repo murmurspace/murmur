@@ -28,6 +28,14 @@ pub enum EraseMode {
     Symmetric,
 }
 
+/// Предел `chunk_size · |decay_min|` для chunkwise-пути GDN-2.
+///
+/// `σ = Σ g` внутри чанка, поэтому `|σ| ≤ chunk_size · |decay_min|`, а
+/// chunked-путь считает абсолютные множители `e^{±σ}`. В f32 переполнение
+/// наступает при `chunk_size · |decay_min| > 88.7` (измерено: `g = −1.4` при
+/// `chunk = 64` даёт 14368 из 16384 NaN). Потолок 80 оставляет запас ~10 %.
+pub const DECAY_SIGMA_LIMIT: f64 = 80.0;
+
 /// Параметры GDN-2-микшера (один слой).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Gdn2Config {
@@ -43,7 +51,13 @@ pub struct Gdn2Config {
     pub chunk_size: usize,
     /// Размер под-чанка для треугольного solve. 16 в FLA.
     pub sub_chunk: usize,
-    /// Нижняя граница `g` (лог-пространство decay). Защита от `exp`-переполнения.
+    /// Нижняя граница `g` (лог-пространство decay). Защита от `exp`-переполнения
+    /// в chunkwise обязана удовлетворять `chunk_size · |decay_min| ≤ 80`
+    /// (см. [`DECAY_SIGMA_LIMIT`]).
+    ///
+    /// Граница в модели не «жёсткая»: `g` получается гладким отображением
+    /// (`si_model::nn::gdn2::soft_clamp`), поэтому внутри диапазона decay
+    /// обучается, а сама граница работает как предел, а не как срез градиента.
     pub decay_min: f64,
     /// Верхняя граница `g` (обычно 0: decay не усиливает).
     pub decay_max: f64,
@@ -113,6 +127,20 @@ impl Gdn2Config {
             return Err(CoreError::Config(
                 "decay_max must be <= 0 (decay is a contraction factor)".into(),
             ));
+        }
+        // Инвариант chunkwise-пути (D1): `σ = cumsum(g)` в чанке, и абсолютные
+        // множители `e^{±σ}` (chunkwise.rs: `kt = k·e^{−σ}`, `ut = u·e^{σ}`)
+        // переполняют f32 при `chunk_size · |decay_min| > 88.7` — порог измерен
+        // на этой реализации (g = −1.4 и chunk = 64 ⇒ 14368/16384 NaN).
+        // Берём запас ~10 %: потолок 80, т.е. при chunk_size = 64 предел
+        // |decay_min| = 1.25, при 16 — 5.0, при 8 — 10.0.
+        let sigma_max = self.chunk_size as f64 * self.decay_min.abs();
+        if sigma_max > DECAY_SIGMA_LIMIT {
+            return Err(CoreError::Config(format!(
+                "chunk_size ({}) * |decay_min| ({}) = {sigma_max:.3} > {DECAY_SIGMA_LIMIT}: \
+                 exp(±σ) переполнит f32 в chunkwise (измеренный порог 88.7)",
+                self.chunk_size, self.decay_min
+            )));
         }
         Ok(())
     }
@@ -240,9 +268,42 @@ impl LoopConfig {
         self.core_end.saturating_sub(self.core_start)
     }
 
+    /// Действующий вес `β` entropy-регуляризации exit-гейта (SPEC, Loop Conditioning).
+    ///
+    /// Лосс шага — `CE + β · H(exit)`, где `H` — энтропия распределения выхода по
+    /// итерациям (softmax по оси итераций). Функция отвечает на единственный
+    /// вопрос тренера: **надо ли считать терм вообще**. Ноль здесь — это не
+    /// «маленький вес», а гарантия нулевых накладных расходов: `si-model`
+    /// получает флаг и не строит ни одного узла графа под exit-гейт, а
+    /// `si-train` не зовёт ни одного лишнего `backward`.
+    ///
+    /// `0` возвращается, если:
+    /// * loop выключен (`enabled = false`) — exit-гейта в лоссе не существует;
+    /// * `β` не положителен (регуляризация отключена вручную) или не конечен
+    ///   (испорченный конфиг/чекпоинт: `inf · H` или `NaN · H` убили бы шаг).
+    pub fn exit_entropy_weight(&self) -> f32 {
+        if !self.enabled {
+            return 0.0;
+        }
+        let beta = self.exit_entropy_beta;
+        if !beta.is_finite() || beta <= 0.0 {
+            return 0.0;
+        }
+        beta as f32
+    }
+
     pub fn validate(&self, n_layers: usize) -> Result<()> {
         if !self.enabled {
             return Ok(());
+        }
+        // `β` обязан быть конечным и неотрицательным: `β = NaN` сделал бы лосс
+        // NaN на каждом шаге, а `β < 0` — поощрял бы схлопывание гейта (обратный
+        // знак у энтропии), то есть ровно то, от чего регуляризация защищает.
+        if !self.exit_entropy_beta.is_finite() || self.exit_entropy_beta < 0.0 {
+            return Err(CoreError::Config(format!(
+                "exit_entropy_beta must be finite and >= 0, got {}",
+                self.exit_entropy_beta
+            )));
         }
         if self.core_len() == 0 || self.core_end > n_layers || self.core_start >= self.core_end {
             return Err(CoreError::Config(format!(
@@ -659,6 +720,25 @@ pub struct TrainConfig {
     pub bf16: bool,
     /// Рекомпьют активаций.
     pub recompute: Recompute,
+    /// Сколько последних чекпоинтов хранить в `out_dir/ckpt` (retention).
+    ///
+    /// Один чекпоинт — это тройка `meta + model + opt`; на модели проекта это
+    /// ~550 МБ, поэтому без чистки прогон на 39 332 шага при `ckpt_every = 1000`
+    /// занимает ~22 ГБ. Значение — «сколько последних шагов оставить»;
+    /// чекпоинт, помеченный лучшим по валидации, не удаляется никогда.
+    ///
+    /// * `None` (по умолчанию) — не удаляется ничего: прежнее поведение,
+    ///   конфигурации, записанные до появления ключа, читаются как `None`;
+    /// * `Some(0)` — то же, что `None` (retention выключен); ноль как «удалить
+    ///   всё» запрещён, иначе прогон остался бы без единого чекпоинта;
+    /// * `Some(n)` — после успешной записи нового чекпоинта удаляются все,
+    ///   кроме последних `n` по шагу и кроме лучшего по валидации.
+    ///
+    /// Поле не участвует в каноническом JSON при `None`
+    /// (`skip_serializing_if`), поэтому `cfg_hash` старых запусков не меняется:
+    /// resume на прежнем чекпоинте продолжает работать.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ckpt_keep: Option<usize>,
 }
 
 impl Default for TrainConfig {
@@ -684,6 +764,7 @@ impl Default for TrainConfig {
             seed: 0xC0FFEE,
             bf16: true,
             recompute: Recompute::LoopOnly,
+            ckpt_keep: None,
         }
     }
 }
@@ -701,6 +782,14 @@ impl TrainConfig {
         }
         let per_step = self.tokens_per_step().max(1);
         self.tokens_budget.div_ceil(per_step) as usize
+    }
+
+    /// Действующее правило retention чекпоинтов: `None` — не удалять ничего.
+    ///
+    /// `Some(0)` трактуется как выключенное правило (см. [`Self::ckpt_keep`]):
+    /// «оставить ноль последних» означало бы удалить все чекпоинты прогона.
+    pub fn ckpt_keep_effective(&self) -> Option<usize> {
+        self.ckpt_keep.filter(|n| *n > 0)
     }
 
     /// LR на шаге `step` (0-based) для выбранного расписания.
@@ -838,5 +927,111 @@ impl RunConfig {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Инвариант chunkwise (D1): `chunk_size · |decay_min| ≤ 80`.
+    ///
+    /// При `chunk_size = 64` потолок `|decay_min| = 1.25`, и конфиг с
+    /// `decay_min = −2.0` (произведение 128) обязан быть отвергнут — иначе
+    /// chunked-путь даёт `e^{±σ}` с `|σ|` до 128 и NaN на первом же чанке
+    /// (измеренный порог переполнения f32: 88.7).
+    #[test]
+    fn validate_rejects_decay_that_overflows_chunkwise() {
+        let mut cfg = ModelConfig::prototype().gdn;
+        cfg.chunk_size = 64;
+        cfg.sub_chunk = 16;
+        cfg.decay_min = -2.0;
+        let err = cfg
+            .validate(256)
+            .expect_err("chunk_size 64 × |decay_min| 2.0 = 128 > 80 обязано быть отвергнуто");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("128") && msg.contains("decay_min"),
+            "сообщение об ошибке не про инвариант chunkwise: {msg}"
+        );
+
+        // Ровно на пределе (64 × 1.25 = 80) — допустимо.
+        cfg.decay_min = -1.25;
+        cfg.validate(256)
+            .expect("64 × 1.25 = 80 — ровно на пределе, конфиг валиден");
+
+        // Штатные конфигурации проекта проходят инвариант с запасом:
+        // prototype/research: 64 × 0.5 = 32.
+        let proto = ModelConfig::prototype();
+        proto.validate().expect("prototype обязан быть валидным");
+        assert!(proto.gdn.chunk_size as f64 * proto.gdn.decay_min.abs() <= DECAY_SIGMA_LIMIT);
+        let research = ModelConfig::research();
+        research.validate().expect("research обязан быть валидным");
+        assert!(research.gdn.chunk_size as f64 * research.gdn.decay_min.abs() <= DECAY_SIGMA_LIMIT);
+    }
+
+    /// `β` entropy-регуляризации exit-гейта (SPEC: 0.15) доходит до тренера
+    /// **только** когда терм `β·H(exit)` вообще имеет смысл.
+    ///
+    /// Ноль — это выключатель, а не «маленькое значение»: по нему тренер не
+    /// считает ни одного лишнего узла графа (см. `LoopConfig::exit_entropy_weight`).
+    #[test]
+    fn exit_entropy_weight_zero_disables_the_term() {
+        // `prototype` — loop выключен: гейта в лоссе нет вовсе.
+        let proto = ModelConfig::prototype();
+        assert!(!proto.rec.enabled);
+        assert_eq!(proto.rec.exit_entropy_beta, 0.15);
+        assert_eq!(proto.rec.exit_entropy_weight(), 0.0);
+
+        // loop включён — доезжает ровно β из конфигурации (SPEC: 0.15).
+        let mut on = proto.rec.clone();
+        on.enabled = true;
+        assert_eq!(on.exit_entropy_weight(), 0.15f32);
+
+        // β = 0 (регуляризация отключена вручную)
+        let mut zero = on.clone();
+        zero.exit_entropy_beta = 0.0;
+        assert_eq!(zero.exit_entropy_weight(), 0.0);
+
+        // испорченный конфиг: NaN/отрицательный/бесконечный β не должен
+        // порождать NaN-лосс — терм просто выключается
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.15] {
+            let mut cfg = on.clone();
+            cfg.exit_entropy_beta = bad;
+            assert_eq!(
+                cfg.exit_entropy_weight(),
+                0.0,
+                "β = {bad} обязано выключать терм, а не течь в лосс"
+            );
+        }
+    }
+
+    /// `β = NaN`/`β < 0` для включённого loop — ошибка конфигурации.
+    #[test]
+    fn validate_rejects_nonfinite_or_negative_exit_beta() {
+        let mut proto = ModelConfig::prototype();
+        proto.rec.enabled = true;
+        proto.rec.core_start = 3;
+        proto.rec.core_end = 6;
+        proto.rec.n_iter_train = 4;
+        proto.rec.n_iter_eval = 4;
+        proto.validate().expect("включённый loop обязан быть валидным");
+
+        for bad in [f64::NAN, -0.15, f64::INFINITY] {
+            let mut cfg = proto.clone();
+            cfg.rec.exit_entropy_beta = bad;
+            let err = cfg
+                .validate()
+                .expect_err("некорректный exit_entropy_beta обязан быть отвергнут");
+            assert!(
+                format!("{err}").contains("exit_entropy_beta"),
+                "сообщение не про exit_entropy_beta: {err}"
+            );
+        }
+
+        // β = 0 — легальное «выключено».
+        let mut zero = proto.clone();
+        zero.rec.exit_entropy_beta = 0.0;
+        zero.validate().expect("β = 0 — легальное отключение терма");
     }
 }

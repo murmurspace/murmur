@@ -30,9 +30,11 @@
 //!
 //! * блочные вычисления — в типе бэкенда (`bf16`/`f32`);
 //! * state GDN-2 и decay — **всегда f32** (THEORY §2: fp32 для state обязательно);
-//! * `clamp` на `g` в `[decay_min, decay_max]` — обязательная защита от
-//!   переполнения `exp` при переносе на f32/bf16 (см. `si_core::math::chunk`,
-//!   раздел «Численная оговорка»).
+//! * `g` ограничен **мягко** (гладкий `soft_clamp` в `[decay_min, decay_max]`,
+//!   `nn::gdn2::soft_clamp`) — обязательная защита от переполнения `exp` при
+//!   переносе на f32/bf16 (см. `si_core::math::chunk`, раздел «Численная
+//!   оговорка»), при этом градиент по `a_log`/`f_proj`/`dt_bias` живой;
+//!   f64-эталон той же формулы — `si_core::math::decay::soft_clamp`.
 
 #![warn(missing_debug_implementations)]
 

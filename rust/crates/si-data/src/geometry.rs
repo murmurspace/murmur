@@ -403,10 +403,10 @@ mod tests {
     #[test]
     fn euler_zero_is_identity() {
         let m = euler_xyz_mat([0.0, 0.0, 0.0]);
-        for i in 0..3 {
-            for j in 0..3 {
+        for (i, row) in m.iter().enumerate() {
+            for (j, value) in row.iter().enumerate() {
                 let expect = if i == j { 1.0 } else { 0.0 };
-                assert!((m[i][j] - expect).abs() < 1e-15);
+                assert!((value - expect).abs() < 1e-15);
             }
         }
         assert!((mat3_det(m) - 1.0).abs() < 1e-12);

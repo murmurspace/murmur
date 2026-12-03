@@ -87,6 +87,54 @@ pub fn solve_tril_f64(n: &[f64], c: usize) -> Vec<f64> {
     t.as_slice().to_vec()
 }
 
+/// `X = (I + tril(N, −1))⁻¹ B` **прямой подстановкой** (f64), `C × m`.
+///
+/// Тот же оператор, что `solve_tril(N) · B`, но без построения `T`: сумма
+/// геометрической серии накапливает промежуточные `|N|^l` (на плотной `N` —
+/// до `1e4–1e5`), и в f32/TF32 ошибка `5e-4` давала `|T| ≈ 12` вместо `1`.
+/// Подстановка считает сразу решение `X`, поэтому усиления в ней нет — это
+/// путь быстрых ядер (`si-model::nn::gdn2::chunkwise`).
+///
+/// * `n` — плоский row-major буфер `C · C`; наддиагональная часть игнорируется
+///   (маска `tril(·, −1)` внутри, как и у [`solve_tril_f64`]);
+/// * `rhs` — плоский row-major `C · m` (в chunked-пути `[Ũ | V]`);
+/// * `cols = m`.
+///
+/// Накопление — f64, запись результата — тоже f64: сужение до f32 делает
+/// вызывающая сторона (state GDN-2 всегда f32).
+///
+/// # Паника
+///
+/// Если `n.len() != c · c` или `rhs.len() != c · cols`.
+pub fn solve_unit_lower_rhs_f64(n: &[f64], rhs: &[f64], c: usize, cols: usize) -> Vec<f64> {
+    assert_eq!(
+        n.len(),
+        c * c,
+        "solve_unit_lower_rhs: ожидается буфер C×C = {} значений (C = {c}), получено {}",
+        c * c,
+        n.len()
+    );
+    assert_eq!(
+        rhs.len(),
+        c * cols,
+        "solve_unit_lower_rhs: ожидается правая часть C×m = {} значений (C = {c}, m = {cols}), \
+         получено {}",
+        c * cols,
+        rhs.len()
+    );
+
+    let a = Matrix::from_vec(c, c, n.to_vec())
+        .unwrap_or_else(|e| panic!("solve_unit_lower_rhs: входная матрица: {e}"));
+    let strict = strict_lower(&a)
+        .unwrap_or_else(|e| panic!("solve_unit_lower_rhs: strict_lower: {e}"));
+    let b = Matrix::from_vec(c, cols, rhs.to_vec())
+        .unwrap_or_else(|e| panic!("solve_unit_lower_rhs: правая часть: {e}"));
+    si_core::math::forward_substitution(&strict, &b)
+        .unwrap_or_else(|e| panic!("solve_unit_lower_rhs: подстановка: {e}"))
+        .as_slice()
+        .to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +221,33 @@ mod tests {
             for i in 0..c {
                 assert_eq!(t_op[i * c + i], 1.0, "C={c}: T[{i}][{i}] ≠ 1");
             }
+        }
+    }
+
+    /// K1 (устойчивый путь): подстановка решает ту же систему, что `T · B`,
+    /// но **не** строит `T`, поэтому не накапливает `|N|^l`.
+    #[test]
+    fn rhs_substitution_matches_t_times_b() {
+        const TOL: f64 = 1e-12;
+        for (c, seed, scale) in [(16usize, 0xBEEF_u64, 0.30f64), (64, 0xC0FFEE, 0.10)] {
+            let n = strict_lower_input(c, seed, scale);
+            let cols = 4usize;
+            let mut state = seed ^ 0x5A5A;
+            let rhs: Vec<f64> = (0..c * cols)
+                .map(|_| 2.0 * next_unit(&mut state) - 1.0)
+                .collect();
+
+            let got = solve_unit_lower_rhs_f64(&n, &rhs, c, cols);
+
+            // Эталон: `T · B` через сертифицированный `chunkT`.
+            let b = Matrix::from_vec(c, cols, rhs.clone()).expect("C×m");
+            let want = via_core(&n, c).mul(&b).expect("T·B");
+
+            let d = max_abs_diff(&got, want.as_slice());
+            assert!(
+                d <= TOL,
+                "C={c}: max |подстановка − T·B| = {d:e} > tol = {TOL:e}"
+            );
         }
     }
 }

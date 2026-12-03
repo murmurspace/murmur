@@ -87,6 +87,15 @@ impl CausalConv {
         } else {
             cache
         };
+        // Кэш мог быть создан в f32 (`Gdn2State::zeros`: state по THEORY §2
+        // держится в f32), а активации прийти в bf16. Свёртка — активация, её
+        // кэш обязан совпадать по dtype со входом, иначе `cat` развалится.
+        // При совпадении dtype `cast` — no-op (не копирует).
+        let cache = if cache.dtype() == dtype {
+            cache
+        } else {
+            cache.cast(dtype)
+        };
         assert_eq!(cache.dims(), [b, hist, c], "CausalConv::step cache shape");
 
         let window = Tensor::cat(vec![cache, x], 1); // [B, k, C]

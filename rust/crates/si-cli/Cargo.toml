@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "CLI SPATIAL INTELLIGENCE: train / eval / gen-data / verify-math / export"
+description = "CLI SPATIAL INTELLIGENCE: prepare-data / train / eval / gen-data / verify-math / export"
 
 [[bin]]
 name = "si"
@@ -34,6 +34,8 @@ clap = { workspace = true, features = ["env"] }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# `prepare-data` пишет sha256 в `meta.json` — контроль целостности tokens.bin.
+sha2 = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

@@ -35,7 +35,7 @@ pub mod op;
 pub mod plan;
 pub mod simt;
 
-pub use op::solve_tril_f64;
+pub use op::{solve_tril_f64, solve_unit_lower_rhs_f64};
 
 #[cfg(feature = "cuda")]
 pub mod cuda;

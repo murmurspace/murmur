@@ -154,6 +154,70 @@ pub fn nilpotent_inverse(n: &Matrix) -> Result<Matrix> {
     Ok(acc)
 }
 
+/// Решить `(I + N) X = B` **прямой подстановкой** по строкам (f64).
+///
+/// `n` — строго нижнетреугольная `C × C` (наддиагональная часть не читается),
+/// `b` — правая часть `C × m`. В chunked-пути в правой части стоят сразу оба
+/// вектора `[Ũ | V]`, поэтому `W = T Ũ` и `U = T V` получаются одним проходом:
+///
+/// ```text
+/// X_0 = B_0
+/// X_k = B_k − Σ_{j < k} N[k, j] · X_j          (k = 1..C)
+/// ```
+///
+/// Математически это `X = (I + N)^{-1} B` — **тот же** оператор, что у
+/// [`nilpotent_inverse`] (`T = Σ_{l < C} (−N)^l`, Lean `Warmup.nil_geom_inv`),
+/// но без усиления промежуточных величин. Коэффициенты подстановки — сами
+/// элементы `N` (порядка единиц), и `|X_k|` не превосходит решения: степенная
+/// сумма, наоборот, накапливает `|N|^l`, на плотной `N` доходит до `1e4–1e5`,
+/// и ошибка `5e-4` (TF32 на `f32`-входах) превращается в `|T| ≈ 12` вместо `1`.
+/// Поэтому быстрый путь обязан считать именно подстановкой; `nilpotent_inverse`
+/// остаётся определением из спецификации — на нём сертифицированы леммы.
+///
+/// # Ошибки
+///
+/// `NotSquare`, если `n` не квадратна; `Dim`, если число строк `b` не равно `C`.
+pub fn forward_substitution(n: &Matrix, b: &Matrix) -> Result<Matrix> {
+    let c = n.rows();
+    if n.cols() != c {
+        return Err(CoreError::NotSquare {
+            context: "forward_substitution",
+            rows: n.rows(),
+            cols: n.cols(),
+        });
+    }
+    if b.rows() != c {
+        return Err(CoreError::Dim {
+            context: "forward_substitution: rows of B vs C",
+            expected: c,
+            got: b.rows(),
+        });
+    }
+    let m = b.cols();
+    // Накопление идёт в самой `X` (f64): порядок `j` возрастающий и
+    // фиксированный, чтобы эталон был воспроизводим до последнего бита.
+    let mut x = b.clone();
+    for k in 1..c {
+        for j in 0..k {
+            let nkj = n.get(k, j);
+            if nkj == 0.0 {
+                continue;
+            }
+            for col in 0..m {
+                let v = x.get(k, col) - nkj * x.get(j, col);
+                x.set(k, col, v);
+            }
+        }
+    }
+    Ok(x)
+}
+
+/// `T = (I + N)^{-1}` прямой подстановкой (f64) — устойчивый аналог
+/// [`nilpotent_inverse`] (тот же оператор, другое суммирование).
+pub fn unit_lower_inverse_forward(n: &Matrix) -> Result<Matrix> {
+    forward_substitution(n, &Matrix::identity(n.rows()))
+}
+
 /// `T = chunkTM` для чанка.
 pub fn chunk_t_m(chunk: &Chunk) -> Result<Matrix> {
     let a = chunk_a(chunk)?;
@@ -401,4 +465,124 @@ pub fn intra_sum(kt: &Matrix, q: &[f64], e: &Matrix) -> Result<Vec<f64>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Детерминированный ГПСЧ (LCG) — тесты без внешних зависимостей.
+    fn next_unit(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((*state >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+
+    /// Строго нижнетреугольная `C × C` с элементами `U(−scale, scale)`.
+    fn strict_lower(c: usize, seed: u64, scale: f64) -> Matrix {
+        let mut state = seed;
+        let mut m = Matrix::zeros(c, c);
+        for i in 0..c {
+            for j in 0..i {
+                m.set(i, j, (2.0 * next_unit(&mut state) - 1.0) * scale);
+            }
+        }
+        m
+    }
+
+    fn rhs(c: usize, m: usize, seed: u64) -> Matrix {
+        let mut state = seed;
+        let mut x = Matrix::zeros(c, m);
+        for i in 0..c {
+            for j in 0..m {
+                x.set(i, j, 2.0 * next_unit(&mut state) - 1.0);
+            }
+        }
+        x
+    }
+
+    fn max_abs(m: &Matrix) -> f64 {
+        m.max_abs()
+    }
+
+    /// Подстановка решает **ту же** систему, что и нильпотентная сумма:
+    /// `forward_substitution(N, B) ≡ T·B` с точностью до округления f64.
+    #[test]
+    fn substitution_equals_series_solve() {
+        for (c, seed, scale) in [(16usize, 0xBEEF_u64, 0.3f64), (64, 0xC0FFEE, 0.1)] {
+            let n = strict_lower(c, seed, scale);
+            let b = rhs(c, 4, seed ^ 0x5A5A);
+            let x = forward_substitution(&n, &b).expect("подстановка");
+            let t = nilpotent_inverse(&n).expect("T");
+            let want = t.mul(&b).expect("T·B");
+            let d = x.sub(&want).expect("разность").max_abs();
+            assert!(d < 1e-12, "C={c}: max |подстановка − T·B| = {d:e}");
+        }
+    }
+
+    /// Остаток `(I + N)X − B` — прямая проверка «решена та система».
+    #[test]
+    fn substitution_leaves_small_residual() {
+        let c = 64usize;
+        let n = strict_lower(c, 0x1234, 0.2);
+        let b = rhs(c, 3, 0x4321);
+        let x = forward_substitution(&n, &b).expect("подстановка");
+
+        let mut i_plus_n = Matrix::identity(c);
+        for i in 0..c {
+            for j in 0..i {
+                i_plus_n.set(i, j, n.get(i, j));
+            }
+        }
+        let res = i_plus_n.mul(&x).expect("(I+N)X").sub(&b).expect("−B");
+        let scale = max_abs(&b).max(1.0);
+        let rel = res.max_abs() / scale;
+        assert!(rel < 1e-13, "относительный остаток = {rel:e}");
+    }
+
+    /// Подстановка **не усиливает**: `max|X|` сравнимо с `max|B|` для
+    /// хорошо обусловленной `N`, тогда как члены степенной суммы растут как
+    /// `|N|^l`. Это и есть причина ночных NaN: усиление превращало ошибку
+    /// TF32 (`5e-4`) в `|T| ≈ 12` вместо `1`.
+    #[test]
+    fn substitution_does_not_amplify() {
+        let c = 64usize;
+        // `|N_ij| ≤ 0.05` — плотная, но хорошо обусловленная матрица.
+        let n = strict_lower(c, 0x7E57, 0.05);
+        let b = rhs(c, 8, 0x99);
+        let x = forward_substitution(&n, &b).expect("подстановка");
+        let growth = max_abs(&x) / max_abs(&b);
+        assert!(growth < 10.0, "max|X|/max|B| = {growth:.3} ≥ 10");
+
+        // Контроль: та же матрица через степенную сумму — промежуточные
+        // слагаемые много больше решения (усиление видно уже в f64).
+        let t = nilpotent_inverse(&n).expect("T");
+        let via_series = t.mul(&b).expect("T·B");
+        let d = x.sub(&via_series).expect("разность").max_abs();
+        assert!(d < 1e-12, "расхождение путей = {d:e}");
+    }
+
+    /// `unit_lower_inverse_forward` — та же `T`, что у `nilpotent_inverse`.
+    #[test]
+    fn inverse_forward_matches_nilpotent_inverse() {
+        for c in [1usize, 2, 16, 64] {
+            let n = strict_lower(c, 0xABCD, 0.1);
+            let t_forward = unit_lower_inverse_forward(&n).expect("T подстановкой");
+            let t_series = nilpotent_inverse(&n).expect("T суммой");
+            let d = t_forward.sub(&t_series).expect("разность").max_abs();
+            assert!(d < 1e-11, "C={c}: max |T_подст − T_сумма| = {d:e}");
+        }
+    }
+
+    /// Неверные формы — ошибка, а не паника и не тихий результат.
+    #[test]
+    fn substitution_rejects_bad_shapes() {
+        let n = Matrix::from_rows(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]).expect("2x3");
+        assert!(forward_substitution(&n, &Matrix::identity(3)).is_err());
+
+        let n = Matrix::identity(3);
+        let bad_b = Matrix::zeros(2, 1);
+        assert!(forward_substitution(&n, &bad_b).is_err());
+    }
 }

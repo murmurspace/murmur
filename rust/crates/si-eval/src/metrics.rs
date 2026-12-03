@@ -344,7 +344,7 @@ impl MemoryProbe for NoMemoryProbe {
 /// «метрики без CUDA» (perf-mem-ce §3). Поэтому [`pool_snapshot`] возвращает
 /// `Option`: `None` = «бэкенд не отчитывается» (например `flex`), и в отчёте
 /// это должно остаться `null`, а не нулём.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemorySnapshot {
     /// Число живых аллокаций.
     pub number_allocs: u64,

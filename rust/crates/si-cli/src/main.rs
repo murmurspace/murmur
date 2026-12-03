@@ -4,6 +4,7 @@
 //!
 //! | Команда | Что делает |
 //! |---|---|
+//! | `prepare-data` | корпус (`.txt`/`.jsonl` + mathgen) → `tokens.bin`, `tokenizer.json`, `meta.json` |
 //! | `train` | SFT-обучение по `RunConfig` (JSON) с resume и чекпоинтами |
 //! | `bench` | замер реальной пропускной способности обучения (токенов/с, MFU) |
 //! | `eval` | прогон реестра бенчмарков SPEC §12 по чекпоинту, отчёт в JSON |
@@ -46,6 +47,9 @@ struct Cli {
 /// Подкоманды.
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Подготовка обучающих данных: корпус → `tokens.bin` + `tokenizer.json` + `meta.json`.
+    #[command(name = "prepare-data")]
+    PrepareData(commands::prepare_data::PrepareDataArgs),
     /// Обучение SFT по конфигурации.
     Train(commands::train::TrainArgs),
     /// Замер пропускной способности обучения (токенов/с, TFLOP/s, MFU).
@@ -58,6 +62,8 @@ enum Command {
     /// Исполняемая проверка chunked ≡ recurrent (T2.MAIN).
     #[command(name = "verify-math")]
     VerifyMath(commands::verify_math::VerifyMathArgs),
+    /// Свободная генерация по промпту (инференс).
+    Generate(commands::generate::GenerateArgs),
     /// Экспорт чекпоинта.
     Export(commands::export::ExportArgs),
 }
@@ -72,37 +78,78 @@ fn main() -> anyhow::Result<()> {
 
     tracing::debug!(backend = backend::BACKEND_NAME, "старт si");
     match cli.command {
+        Command::PrepareData(args) => commands::prepare_data::run(args),
         Command::Train(args) => commands::train::run(args),
         Command::Bench(args) => commands::bench::run(args),
         Command::Eval(args) => commands::eval::run(args),
         Command::GenData(args) => commands::gen_data::run(args),
         Command::VerifyMath(args) => commands::verify_math::run(args),
+        Command::Generate(args) => commands::generate::run(args),
         Command::Export(args) => commands::export::run(args),
     }
 }
 
 /// Уровень логирования по умолчанию для подкоманды.
 ///
-/// `verify-math` — ворота G3: его вывод читает ночной скрипт, а рантайм CubeCL
-/// пишет на `INFO` весь IR каждого ядра (тысячи строк на ядро,
-/// `cubecl-runtime`/`cubecl-llvm` через `tracing`). Поэтому по умолчанию здесь
-/// `warn`: в stdout остаются только таблица и сводка, а `--log info` или
-/// `SI_LOG=info` возвращают всё как есть.
-fn default_log_level(command: &Command) -> &'static str {
-    match command {
-        Command::VerifyMath(_) => "warn",
-        _ => "info",
+/// Раньше `verify-math` опускался до `warn`, потому что CubeCL писал на `INFO`
+/// весь IR каждого ядра. Теперь шум снимается адресно в [`filter_spec`], и
+/// уровень можно держать `info` везде: логи ядер всё равно не попадут в вывод,
+/// пока их не попросят явно (`SI_LOG="info,cubecl=info"`).
+fn default_log_level(_command: &Command) -> &'static str {
+    "info"
+}
+
+/// Наши крейты — единственные, чьи `INFO` нужны в обычном выводе.
+///
+/// Все остальные (cubecl и подкрейты, burn-*, tracel-llvm, tokenizers) пишут на
+/// `INFO` внутренности компиляции ядер и планировщика: тысячи строк на одно
+/// ядро, и вывод `si generate`/`si train` становится нечитаемым. Поэтому по
+/// умолчанию для посторонних включён `warn`, а вернуть подробности можно явно:
+/// `SI_LOG="info,cubecl=info"` — переменная окружения используется как есть.
+///
+/// Белый список, а не чёрный: новый сторонний крейт не должен внезапно залить
+/// вывод, а забыть добавить его в чёрный список слишком легко.
+const OUR_CRATES: &[&str] = &[
+    "si_core",
+    "si_model",
+    "si_train",
+    "si_data",
+    "si_eval",
+    "si_cli",
+];
+
+/// Спецификация фильтра: `warn` для всего + запрошенный уровень для наших крейтов.
+///
+/// Порядок директив в `EnvFilter` важен: последняя совпавшая побеждает, поэтому
+/// общий уровень идёт первым, а исключения — после него.
+fn filter_spec(level: &str) -> String {
+    let mut spec = String::with_capacity(8 + OUR_CRATES.len() * 16);
+    spec.push_str("warn");
+    for target in OUR_CRATES {
+        spec.push(',');
+        spec.push_str(target);
+        spec.push('=');
+        spec.push_str(level);
     }
+    spec
 }
 
 /// Инициализация `tracing-subscriber`.
 ///
-/// Приоритет: `RUST_LOG` → `--log` → `info`. Ошибка повторной инициализации
-/// игнорируется (бинарь может вызывать `main` в тестах).
+/// Приоритет: `SI_LOG`/`RUST_LOG` → `--log` → `info`. Переменная окружения
+/// задаётся как есть (полный контроль, включая дампы ядер), а `--log`
+/// расширяется глушением [`NOISY_CRATES`].
+///
+/// Логи пишутся в **stderr**: stdout принадлежит результату команды. Иначе
+/// `si generate` в пайпе отдавал бы ответ модели вперемешку с IR-дампами.
+/// Ошибка повторной инициализации игнорируется (бинарь может вызывать `main`
+/// в тестах).
 fn init_tracing(level: &str) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(filter_spec(level)));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_writer(std::io::stderr)
         .try_init();
 }

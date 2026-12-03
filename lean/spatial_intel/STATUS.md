@@ -16,10 +16,24 @@
 | `Loop.lean` | `loop_bound`, `loop_bound_one`, `loop_causal`, `loopIter_causal` | спецификация Recurrent Loop |
 | `DCA.lean` | `dca_init_identity` | DCA при init = identity |
 | `MainTheorem.lean` | `gdn2_main_spec`, `gdn2_forward_spec`, `gdn2_rollout_spec`, `gdn2_dca_spec` | агрегатор + audit |
+| `SolveTril.lean` (840 строк) | `blockSolve_eq_chunkT` и блочная форма | прямое решение треугольной системы блоками эквивалентно `chunkT` — обоснование fused-ядра |
+| `CE.lean` (856 строк) | свойства cross-entropy и маскирования | обоснование защиты `0·(−inf) = 0` и chunked-CE |
+| `Recompute.lean` (346 строк) | эквивалентность рекомпьюта прямому проходу | обоснование `Recompute::{None, EveryIteration, LoopOnly}` |
+| `FpBounds.lean` (199 строк) | `solve_bound`, `solve_bound_of_nrm_le` | границы решения в терминах `SubmultNorm` — то, на что опирается оценка усиления |
+| `SmoothClamp.lean` (537 строк) | `softplus_*`, `softClamp_*`, `opNorm_chunkT_le`, `solve_bound_of_nrm`, `l9_opNorm` | smooth-clamp decay (D1) и **обобщение L9** на гладкое ограничение; связка с инвариантом `chunk_size·\|decay_min\| ≤ 80` — кирпичи `cumDecay_abs_le`, `inv_exp_cumDecay_le`, `chunkN_opNorm_le`, отдельной теоремой НЕ оформлена |
 
 ## Остаётся открытым
 
-Ничего: незакрытых мест в библиотеке нет (`grep -rn sorry SpatialIntel/` пуст,
+Незакрытых `sorry` нет, но остались НЕ сформулированные утверждения (это не дырки
+в доказанном, а отсутствующие теоремы):
+
+1. `SmoothClamp`: предельный случай жёсткого clamp (`g ≡ decay_min`) как отдельная
+   теорема не оформлен.
+2. `SmoothClamp`: связка `chunk_size·|decay_min| ≤ 80 ⟹ |σ| ≤ 80 ⟹ e^{±σ} ≤ e^{80} < f32::MAX`
+   не собрана в одну теорему — кирпичи на месте (`cumDecay_abs_le`,
+   `inv_exp_cumDecay_le`, `chunkN_opNorm_le`).
+
+Проверка на `sorry`: `grep -rn sorry SpatialIntel/` пуст,
 `#print axioms` для всех теорем — подмножество `{propext, Classical.choice, Quot.sound}`).
 
 Бывший последним пунктом `ChunkEquiv.wy_chunk_outs` (общий случай C для intra-chunk

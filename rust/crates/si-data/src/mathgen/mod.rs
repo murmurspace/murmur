@@ -48,6 +48,20 @@ pub const DEFAULT_TASKS: usize = 400_000;
 /// Канал [`derive_seed`] для потока задач.
 const TASK_SEED_CHANNEL: u64 = 0x0000_0000_0000_3A7E;
 
+/// FNV-1a: стабильный (не зависящий от версии `std`) хеш ключа дедупликации.
+///
+/// `std::collections::hash_map::DefaultHasher` не даёт гарантий стабильности
+/// между версиями Rust, а корпус обязан быть воспроизводимым (SPEC §8.5),
+/// поэтому хеш свой. 64 бита на ~10^6 ключей — вероятность коллизии < 10⁻⁷.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 // ---------------------------------------------------------------------------
 // Категории
 // ---------------------------------------------------------------------------
@@ -391,20 +405,193 @@ impl MathGenConfig {
 }
 
 // ---------------------------------------------------------------------------
+// Шаблоны
+// ---------------------------------------------------------------------------
+
+/// Имена шаблонов категории в порядке вариантов сэмплирования.
+///
+/// Порядок — часть контракта: [`MathGenerator`] индексирует статистику по
+/// (категория, вариант), а [`Problem::template`] возвращает те же строки. Равенство
+/// проверяется тестом `template_names_match_problem_template`, поэтому
+/// расхождение невозможно незаметно.
+pub fn template_names(category: MathCategory) -> &'static [&'static str] {
+    match category {
+        MathCategory::Vectors => &[
+            "vectors.dot",
+            "vectors.cross",
+            "vectors.norm",
+            "vectors.angle",
+            "vectors.projection",
+        ],
+        MathCategory::Trigonometry => &[
+            "trigonometry.sin_cos",
+            "trigonometry.tan",
+            "trigonometry.deg_to_rad",
+            "trigonometry.law_of_cosines",
+            "trigonometry.pythagoras",
+        ],
+        MathCategory::LinearAlgebra => &[
+            "linear_algebra.det2",
+            "linear_algebra.det3",
+            "linear_algebra.inverse2",
+            "linear_algebra.solve2",
+        ],
+        MathCategory::Planimetry => &[
+            "planimetry.shoelace",
+            "planimetry.right_triangle_area",
+            "planimetry.circle_area",
+            "planimetry.similar_triangle",
+        ],
+        MathCategory::Stereometry => &[
+            "stereometry.box_volume",
+            "stereometry.box_surface",
+            "stereometry.box_diagonal",
+            "stereometry.sphere_volume",
+            "stereometry.cylinder_volume",
+            "stereometry.cone_volume",
+        ],
+        MathCategory::Graphics3D => &[
+            "graphics_3d.rotation_matrix",
+            "graphics_3d.homogeneous",
+            "graphics_3d.perspective_projection",
+            "graphics_3d.camera_intrinsics",
+            "graphics_3d.quaternion_product",
+            "graphics_3d.quaternion_rotate",
+        ],
+    }
+}
+
+/// Смещение категории в плоском списке из 30 шаблонов.
+fn template_offset(category: MathCategory) -> usize {
+    let mut offset = 0usize;
+    for cat in MathCategory::ALL {
+        if *cat == category {
+            return offset;
+        }
+        offset += template_names(*cat).len();
+    }
+    offset
+}
+
+/// Сколько всего шаблонов у генератора (SPEC §6: 6 категорий × 4–6 видов).
+pub const TEMPLATE_COUNT: usize = 30;
+
+// ---------------------------------------------------------------------------
+// Статистика генератора
+// ---------------------------------------------------------------------------
+
+/// Статистика по одному шаблону: сколько задач записано, сколько попыток
+/// потребовалось и сколько раз попалась уже использованная задача.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateStat {
+    /// Имя шаблона (см. [`template_names`]).
+    pub template: &'static str,
+    /// Категория шаблона.
+    pub category: MathCategory,
+    /// Сколько уникальных задач записано в корпус.
+    pub written: usize,
+    /// Сколько раз шаблон сэмплировался (включая вырожденные наборы).
+    pub attempts: usize,
+    /// Сколько раз сэмплирование дало уже записанную задачу.
+    pub duplicates: usize,
+    /// Исчерпано ли пространство шаблона (одна копия на задачу уже есть).
+    pub saturated: bool,
+}
+
+impl TemplateStat {
+    /// Доля отброшенных дублей среди успешных попыток.
+    pub fn duplicate_share(&self) -> f64 {
+        let total = self.written + self.duplicates;
+        if total == 0 {
+            0.0
+        } else {
+            self.duplicates as f64 / total as f64
+        }
+    }
+}
+
+/// Отчёт генератора: сколько задач записано и что отброшено дедупликацией.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MathGenReport {
+    /// Сколько задач просили.
+    pub requested: usize,
+    /// Сколько уникальных задач записано.
+    pub produced: usize,
+    /// Сколько всего было попыток сэмплирования.
+    pub attempts: usize,
+    /// Сколько дублей отброшено (вторая и следующие копии задачи).
+    pub duplicates_skipped: usize,
+    /// Статистика по шаблонам в порядке [`template_names`].
+    pub templates: Vec<TemplateStat>,
+}
+
+impl MathGenReport {
+    /// Имена исчерпанных шаблонов (пространство меньше запрошенной квоты).
+    pub fn saturated(&self) -> Vec<&'static str> {
+        self.templates
+            .iter()
+            .filter(|t| t.saturated)
+            .map(|t| t.template)
+            .collect()
+    }
+
+    /// Сколько уникальных задач пришлось на шаблон в среднем.
+    pub fn unique_per_template(&self) -> f64 {
+        if self.templates.is_empty() {
+            0.0
+        } else {
+            self.produced as f64 / self.templates.len() as f64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Генератор
 // ---------------------------------------------------------------------------
+
+/// Сколько попыток сэмплирования допускается на одну задачу.
+const MAX_TASK_ATTEMPTS: usize = 4096;
+
+/// Сколько подряд попыток, давших дубль, делает шаблон, прежде чем считается
+/// исчерпанным.
+///
+/// Порог нужен потому, что малое пространство (например, `planimetry.circle_area`
+/// — 300 радиусов) физически не даёт запрошенную квоту: после исчерпания каждая
+/// попытка — дубль, и ждать их бесконечно нельзя. 4096 попыток на шаблон — это
+/// доли миллисекунды, а полный перебор словаря начинается заметно раньше.
+const SATURATION_ATTEMPTS: usize = 4096;
 
 /// Генератор задач по категориям.
 ///
 /// Внутри — один [`SplitMix64`] на эксперимент: `seed` задачи выводится из
 /// корневого seed и номера задачи, поэтому корпус воспроизводим независимо от
 /// порядка генерации (SPEC §8.5).
+///
+/// ## Дедупликация
+///
+/// Генератор — это одна «эпоха»: каждая задача (шаблон + нормализованные
+/// параметры, см. [`Problem::dedup_key`]) попадает в корпус **не более одного
+/// раза**. Вторая копия не пишется, вместо неё сэмплируется другая задача.
+/// Именно это убирает ~48% точных дублей, которые раньше занимали токены без
+/// пользы: параметры сэмплировались равномерно, а пространство малых шаблонов
+/// (12 радиусов, 16 углов) исчерпывалось за первые сотни задач.
+///
+/// Шаблон, у которого пространство меньше квоты, помечается исчерпанным
+/// ([`TemplateStat::saturated`]) и дальше не сэмплируется — квота переходит
+/// другим шаблонам категории.
 #[derive(Debug, Clone)]
 pub struct MathGenerator {
     rng: SplitMix64,
     cfg: MathGenConfig,
     produced: usize,
-    weights: Vec<f64>,
+    attempts: usize,
+    duplicates_skipped: usize,
+    /// Хеши ключей уже записанных задач ([`fnv1a`] от [`Problem::dedup_key`]).
+    seen: std::collections::HashSet<u64>,
+    /// Статистика по 30 шаблонам (индекс — [`template_offset`] + вариант).
+    stats: Vec<TemplateStat>,
+    /// Сколько попыток подряд шаблон даёт дубль (для порога исчерпания).
+    since_progress: Vec<usize>,
 }
 
 impl MathGenerator {
@@ -412,12 +599,29 @@ impl MathGenerator {
     pub fn new(cfg: MathGenConfig) -> Result<Self> {
         cfg.validate()?;
         let rng = SplitMix64::new(derive_seed(cfg.seed, TASK_SEED_CHANNEL, 0));
-        let weights = cfg.weights.iter().map(|(_, w)| *w).collect();
+        let mut stats = Vec::with_capacity(TEMPLATE_COUNT);
+        for cat in MathCategory::ALL {
+            for name in template_names(*cat) {
+                stats.push(TemplateStat {
+                    template: name,
+                    category: *cat,
+                    written: 0,
+                    attempts: 0,
+                    duplicates: 0,
+                    saturated: false,
+                });
+            }
+        }
+        let since_progress = vec![0usize; stats.len()];
         Ok(Self {
             rng,
             cfg,
             produced: 0,
-            weights,
+            attempts: 0,
+            duplicates_skipped: 0,
+            seen: std::collections::HashSet::new(),
+            stats,
+            since_progress,
         })
     }
 
@@ -426,7 +630,22 @@ impl MathGenerator {
         self.produced
     }
 
+    /// Отчёт о дедупликации (снимок текущего состояния).
+    pub fn report(&self) -> MathGenReport {
+        MathGenReport {
+            requested: self.cfg.total,
+            produced: self.produced,
+            attempts: self.attempts,
+            duplicates_skipped: self.duplicates_skipped,
+            templates: self.stats.clone(),
+        }
+    }
+
     /// Следующая задача.
+    ///
+    /// Повторная задача (тот же шаблон и те же нормализованные параметры) не
+    /// возвращается: вместо неё сэмплируется другая. Ошибка — только когда
+    /// план исчерпан или кончилось пространство всех шаблонов.
     pub fn next_task(&mut self) -> Result<MathTask> {
         if self.produced >= self.cfg.total {
             return Err(DataError::MathGen(format!(
@@ -434,27 +653,63 @@ impl MathGenerator {
                 self.cfg.total
             )));
         }
-        let category = self.pick_category()?;
-        let problem = self.sample(category)?;
-        let solved = problem.solve()?;
-        let given = serde_json::to_value(&problem)?;
-        let index = self.produced;
-        self.produced += 1;
-        let task_seed = derive_seed(self.cfg.seed, TASK_SEED_CHANNEL, index as u64);
-        Ok(MathTask {
-            id: format!("math-{:016x}-{index:07}", self.cfg.seed),
-            category,
-            difficulty: problem.difficulty(),
-            prompt: problem.prompt(),
-            given,
-            target: solved.target,
-            answer: solved.answer,
-            solution_steps: solved.steps,
-            formulas: solved.formulas,
-            units: solved.units,
-            seed: task_seed,
-            answer_value: Some(solved.value),
-        })
+        for _ in 0..MAX_TASK_ATTEMPTS {
+            let (category, variant) = self.pick_template()?;
+            self.attempts += 1;
+            let problem = match self.sample_kind(category, variant) {
+                Ok(problem) => problem,
+                // Вырожденный набор параметров — не ошибка: пробуем другой.
+                Err(_) => continue,
+            };
+            if problem.solve().is_err() {
+                continue;
+            }
+            let index = template_offset(category) + variant;
+            self.stats[index].attempts += 1;
+            let key = fnv1a(problem.dedup_key().as_bytes());
+            if !self.seen.insert(key) {
+                self.stats[index].duplicates += 1;
+                self.duplicates_skipped += 1;
+                self.since_progress[index] += 1;
+                if self.since_progress[index] >= SATURATION_ATTEMPTS
+                    && !self.stats[index].saturated
+                {
+                    self.stats[index].saturated = true;
+                    tracing::info!(
+                        template = self.stats[index].template,
+                        written = self.stats[index].written,
+                        "пространство шаблона исчерпано: дубли больше не пишутся"
+                    );
+                }
+                continue;
+            }
+            self.since_progress[index] = 0;
+            self.stats[index].written += 1;
+            let solved = problem.solve()?;
+            let given = serde_json::to_value(&problem)?;
+            let index = self.produced;
+            self.produced += 1;
+            let task_seed = derive_seed(self.cfg.seed, TASK_SEED_CHANNEL, index as u64);
+            return Ok(MathTask {
+                id: format!("math-{:016x}-{index:07}", self.cfg.seed),
+                category,
+                difficulty: problem.difficulty(),
+                prompt: problem.prompt(),
+                given,
+                target: solved.target,
+                answer: solved.answer,
+                solution_steps: solved.steps,
+                formulas: solved.formulas,
+                units: solved.units,
+                seed: task_seed,
+                answer_value: Some(solved.value),
+            });
+        }
+        Err(DataError::MathGen(format!(
+            "не удалось подобрать новую задачу за {MAX_TASK_ATTEMPTS} попыток: \
+             пространство шаблонов исчерпано (уникальных задач уже {})",
+            self.produced
+        )))
     }
 
     /// Сгенерировать `n` задач подряд.
@@ -466,43 +721,69 @@ impl MathGenerator {
         Ok(out)
     }
 
-    fn pick_category(&mut self) -> Result<MathCategory> {
-        let index = self
-            .rng
-            .weighted_index(&self.weights)
-            .ok_or_else(|| DataError::MathGen("все веса категорий нулевые".into()))?;
-        self.cfg
-            .weights
-            .get(index)
-            .map(|(cat, _)| *cat)
-            .ok_or_else(|| DataError::MathGen(format!("нет категории с индексом {index}")))
+    /// Есть ли в категории неисчерпанный шаблон.
+    fn category_open(&self, category: MathCategory) -> bool {
+        let offset = template_offset(category);
+        self.stats[offset..offset + template_names(category).len()]
+            .iter()
+            .any(|stat| !stat.saturated)
     }
 
-    fn sample(&mut self, category: MathCategory) -> Result<Problem> {
-        // До 32 попыток: часть случайных наборов параметров даёт вырожденные
-        // конфигурации (нулевой вектор, det = 0, коллинеарные вершины) —
-        // такие задачи отбрасываются, а не «чинятся».
-        for _ in 0..32 {
-            let problem = match category {
-                MathCategory::Vectors => self.sample_vector(),
-                MathCategory::Trigonometry => self.sample_trig(),
-                MathCategory::LinearAlgebra => self.sample_linear(),
-                MathCategory::Planimetry => self.sample_plane(),
-                MathCategory::Stereometry => self.sample_solid(),
-                MathCategory::Graphics3D => self.sample_graphics(),
-            }?;
-            if problem.solve().is_ok() {
-                return Ok(problem);
-            }
+    /// Выбрать категорию (по весам, только среди неисчерпанных) и вариант.
+    fn pick_template(&mut self) -> Result<(MathCategory, usize)> {
+        let weights: Vec<f64> = self
+            .cfg
+            .weights
+            .iter()
+            .map(|(cat, weight)| {
+                if self.category_open(*cat) {
+                    *weight
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let index = self
+            .rng
+            .weighted_index(&weights)
+            .ok_or_else(|| {
+                DataError::MathGen(
+                    "пространство всех шаблонов исчерпано: новых задач этого объёма нет".into(),
+                )
+            })?;
+        let category = self.cfg.weights[index].0;
+        let variant = self.pick_variant(category)?;
+        Ok((category, variant))
+    }
+
+    /// Выбрать неисчерпанный вариант внутри категории (равновероятно).
+    fn pick_variant(&mut self, category: MathCategory) -> Result<usize> {
+        let offset = template_offset(category);
+        let open: Vec<usize> = (0..template_names(category).len())
+            .filter(|variant| !self.stats[offset + variant].saturated)
+            .collect();
+        if open.is_empty() {
+            return Err(DataError::MathGen(format!(
+                "в категории {} не осталось неисчерпанных шаблонов",
+                category.name()
+            )));
         }
-        Err(DataError::MathGen(format!(
-            "не удалось сгенерировать невырожденную задачу категории {}",
-            category.name()
-        )))
+        let pick = self.rng.below(open.len() as u64) as usize;
+        Ok(open[pick])
     }
 
     fn coord(&mut self, lo: i64, hi: i64) -> i64 {
         lo + self.rng.below((hi - lo + 1) as u64) as i64
+    }
+
+    /// Ненулевая координата (для коэффициентов, где ноль вырождает задачу).
+    fn nonzero_coord(&mut self, lo: i64, hi: i64) -> i64 {
+        loop {
+            let value = self.coord(lo, hi);
+            if value != 0 {
+                return value;
+            }
+        }
     }
 
     fn unit_axis(&mut self) -> [i64; 3] {
@@ -524,16 +805,101 @@ impl MathGenerator {
         }
     }
 
-    fn sample_vector(&mut self) -> Result<Problem> {
-        let kind = match self.rng.below(5) {
-            0 => VectorKind::Dot,
-            1 => VectorKind::Cross,
-            2 => VectorKind::Norm,
-            3 => VectorKind::Angle,
-            _ => VectorKind::Projection,
-        };
-        let mut a = [self.coord(-5, 5), self.coord(-5, 5), self.coord(-5, 5)];
-        let mut b = [self.coord(-5, 5), self.coord(-5, 5), self.coord(-5, 5)];
+    /// Стандартные разрешения кадра (для проекции и фокуса).
+    fn resolution(&mut self) -> (u32, u32) {
+        const RESOLUTIONS: [(u32, u32); 8] = [
+            (320, 240),
+            (640, 480),
+            (800, 600),
+            (1024, 768),
+            (1280, 720),
+            (1600, 900),
+            (1920, 1080),
+            (2560, 1440),
+        ];
+        RESOLUTIONS[self.rng.below(RESOLUTIONS.len() as u64) as usize]
+    }
+
+    /// Сэмплировать задачу заданного шаблона.
+    fn sample_kind(&mut self, category: MathCategory, variant: usize) -> Result<Problem> {
+        match category {
+            MathCategory::Vectors => {
+                let kind = match variant {
+                    0 => VectorKind::Dot,
+                    1 => VectorKind::Cross,
+                    2 => VectorKind::Norm,
+                    3 => VectorKind::Angle,
+                    _ => VectorKind::Projection,
+                };
+                self.sample_vector(kind)
+            }
+            MathCategory::Trigonometry => {
+                let kind = match variant {
+                    0 => TrigKind::SinCos,
+                    1 => TrigKind::Tan,
+                    2 => TrigKind::DegToRad,
+                    3 => TrigKind::LawOfCosines,
+                    _ => TrigKind::Pythagoras,
+                };
+                self.sample_trig(kind)
+            }
+            MathCategory::LinearAlgebra => {
+                let kind = match variant {
+                    0 => LinearKind::Det2,
+                    1 => LinearKind::Det3,
+                    2 => LinearKind::Inverse2,
+                    _ => LinearKind::Solve2,
+                };
+                self.sample_linear(kind)
+            }
+            MathCategory::Planimetry => {
+                let kind = match variant {
+                    0 => PlaneKind::Shoelace,
+                    1 => PlaneKind::RightTriangleArea,
+                    2 => PlaneKind::CircleArea,
+                    _ => PlaneKind::SimilarTriangle,
+                };
+                self.sample_plane(kind)
+            }
+            MathCategory::Stereometry => {
+                let kind = match variant {
+                    0 => SolidKind::BoxVolume,
+                    1 => SolidKind::BoxSurface,
+                    2 => SolidKind::BoxDiagonal,
+                    3 => SolidKind::SphereVolume,
+                    4 => SolidKind::CylinderVolume,
+                    _ => SolidKind::ConeVolume,
+                };
+                self.sample_solid(kind)
+            }
+            MathCategory::Graphics3D => {
+                let kind = match variant {
+                    0 => GraphicsKind::RotationMatrix,
+                    1 => GraphicsKind::Homogeneous,
+                    2 => GraphicsKind::PerspectiveProjection,
+                    3 => GraphicsKind::CameraIntrinsics,
+                    4 => GraphicsKind::QuaternionProduct,
+                    _ => GraphicsKind::QuaternionRotate,
+                };
+                self.sample_graphics(kind)
+            }
+        }
+    }
+
+    /// Векторы: координаты в `[-9, 9]` (пространство пар векторов — миллионы
+    /// задач), у нормы диапазон шире — там единственный вектор.
+    fn sample_vector(&mut self, kind: VectorKind) -> Result<Problem> {
+        let bound = if kind == VectorKind::Norm { 15 } else { 9 };
+        let mut a = [
+            self.coord(-bound, bound),
+            self.coord(-bound, bound),
+            self.coord(-bound, bound),
+        ];
+        let mut b = [
+            self.coord(-bound, bound),
+            self.coord(-bound, bound),
+            self.coord(-bound, bound),
+        ];
         // Для нормы/угла/проекции нулевой вектор недопустим.
         if matches!(
             kind,
@@ -549,40 +915,71 @@ impl MathGenerator {
         Ok(Problem::Vector(VectorProblem { kind, a, b }))
     }
 
-    fn sample_trig(&mut self) -> Result<Problem> {
+    /// Тригонометрия.
+    ///
+    /// Точные значения `sin`/`cos` есть только у «школьных» углов (кратных 30° и
+    /// 45°), поэтому уникальность набирается не углами, а коэффициентами
+    /// выражения: `a·sin θ + b·cos θ`, `a·tan θ + b`. Перевод в радианы берёт
+    /// любые градусы и минуты, закон косинусов — любой угол от 1° до 179°
+    /// (ответ тогда считается в `f64` с допуском), Пифагор — любые катеты.
+    fn sample_trig(&mut self, kind: TrigKind) -> Result<Problem> {
         const ANGLES: [i64; 16] = [
             0, 30, 45, 60, 90, 120, 135, 150, 180, 210, 225, 240, 270, 300, 315, 330,
         ];
-        let kind = match self.rng.below(5) {
-            0 => TrigKind::SinCos,
-            1 => TrigKind::Tan,
-            2 => TrigKind::DegToRad,
-            3 => TrigKind::LawOfCosines,
-            _ => TrigKind::Pythagoras,
-        };
-        let angle_deg = ANGLES[self.rng.below(ANGLES.len() as u64) as usize];
-        let a = self.coord(1, 12);
-        let b = self.coord(1, 12);
-        Ok(Problem::Trig(TrigProblem {
-            kind,
-            angle_deg,
-            a,
-            b,
-        }))
+        match kind {
+            TrigKind::SinCos => {
+                let angle_deg = ANGLES[self.rng.below(ANGLES.len() as u64) as usize];
+                let a = self.nonzero_coord(-9, 9);
+                let b = self.nonzero_coord(-9, 9);
+                Ok(Problem::Trig(TrigProblem {
+                    kind,
+                    angle_deg,
+                    a,
+                    b,
+                }))
+            }
+            TrigKind::Tan => {
+                // 90° и 270° вырождают tan, поэтому угол берётся только из
+                // набора, где cos ≠ 0.
+                const TAN_ANGLES: [i64; 14] = [0, 30, 45, 60, 120, 135, 150, 180, 210, 225, 240, 300, 315, 330];
+                let angle_deg = TAN_ANGLES[self.rng.below(TAN_ANGLES.len() as u64) as usize];
+                let a = self.nonzero_coord(-20, 20);
+                let b = self.coord(-20, 20);
+                Ok(Problem::Trig(TrigProblem {
+                    kind,
+                    angle_deg,
+                    a,
+                    b,
+                }))
+            }
+            TrigKind::DegToRad => Ok(Problem::Trig(TrigProblem {
+                kind,
+                angle_deg: self.coord(0, 359),
+                a: 0,
+                // Минуты угла: второй параметр того же вида.
+                b: self.coord(0, 59),
+            })),
+            TrigKind::LawOfCosines => Ok(Problem::Trig(TrigProblem {
+                kind,
+                angle_deg: self.coord(1, 179),
+                a: self.coord(1, 200),
+                b: self.coord(1, 200),
+            })),
+            TrigKind::Pythagoras => Ok(Problem::Trig(TrigProblem {
+                kind,
+                angle_deg: 0,
+                a: self.coord(1, 200),
+                b: self.coord(1, 200),
+            })),
+        }
     }
 
-    fn sample_linear(&mut self) -> Result<Problem> {
-        let kind = match self.rng.below(4) {
-            0 => LinearKind::Det2,
-            1 => LinearKind::Det3,
-            2 => LinearKind::Inverse2,
-            _ => LinearKind::Solve2,
-        };
+    fn sample_linear(&mut self, kind: LinearKind) -> Result<Problem> {
         match kind {
             LinearKind::Det2 | LinearKind::Inverse2 => {
                 let rows = vec![
-                    vec![self.coord(-6, 6), self.coord(-6, 6)],
-                    vec![self.coord(-6, 6), self.coord(-6, 6)],
+                    vec![self.coord(-9, 9), self.coord(-9, 9)],
+                    vec![self.coord(-9, 9), self.coord(-9, 9)],
                 ];
                 Ok(Problem::Linear(LinearProblem {
                     kind,
@@ -594,9 +991,9 @@ impl MathGenerator {
                 let mut rows = Vec::with_capacity(3);
                 for _ in 0..3 {
                     rows.push(vec![
-                        self.coord(-4, 4),
-                        self.coord(-4, 4),
-                        self.coord(-4, 4),
+                        self.coord(-6, 6),
+                        self.coord(-6, 6),
+                        self.coord(-6, 6),
                     ]);
                 }
                 Ok(Problem::Linear(LinearProblem {
@@ -607,10 +1004,10 @@ impl MathGenerator {
             }
             LinearKind::Solve2 => {
                 // Строим систему «сверху вниз»: сначала целое решение, потом b = M·x.
-                let x = [self.coord(-5, 5), self.coord(-5, 5)];
+                let x = [self.coord(-9, 9), self.coord(-9, 9)];
                 let rows = vec![
-                    vec![self.coord(-5, 5), self.coord(-5, 5)],
-                    vec![self.coord(-5, 5), self.coord(-5, 5)],
+                    vec![self.coord(-9, 9), self.coord(-9, 9)],
+                    vec![self.coord(-9, 9), self.coord(-9, 9)],
                 ];
                 let rhs = vec![
                     rows[0][0] * x[0] + rows[0][1] * x[1],
@@ -621,64 +1018,73 @@ impl MathGenerator {
         }
     }
 
-    fn sample_plane(&mut self) -> Result<Problem> {
-        let kind = match self.rng.below(4) {
-            0 => PlaneKind::Shoelace,
-            1 => PlaneKind::RightTriangleArea,
-            2 => PlaneKind::CircleArea,
-            _ => PlaneKind::SimilarTriangle,
-        };
-        let a = self.coord(1, 12);
-        let b = self.coord(1, 12);
-        let c = self.coord(1, 12);
-        let points = if kind == PlaneKind::Shoelace {
-            vec![
-                [self.coord(-6, 6), self.coord(-6, 6)],
-                [self.coord(-6, 6), self.coord(-6, 6)],
-                [self.coord(-6, 6), self.coord(-6, 6)],
-            ]
-        } else {
-            Vec::new()
-        };
-        Ok(Problem::Plane(PlaneProblem {
-            kind,
-            a,
-            b,
-            c,
-            points,
-        }))
+    fn sample_plane(&mut self, kind: PlaneKind) -> Result<Problem> {
+        match kind {
+            PlaneKind::Shoelace => {
+                let points = vec![
+                    [self.coord(-10, 10), self.coord(-10, 10)],
+                    [self.coord(-10, 10), self.coord(-10, 10)],
+                    [self.coord(-10, 10), self.coord(-10, 10)],
+                ];
+                Ok(Problem::Plane(PlaneProblem {
+                    kind,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    points,
+                }))
+            }
+            PlaneKind::RightTriangleArea => Ok(Problem::Plane(PlaneProblem {
+                kind,
+                a: self.coord(1, 200),
+                b: self.coord(1, 200),
+                c: 0,
+                points: Vec::new(),
+            })),
+            PlaneKind::CircleArea => Ok(Problem::Plane(PlaneProblem {
+                kind,
+                a: self.coord(1, 300),
+                b: 0,
+                c: 0,
+                points: Vec::new(),
+            })),
+            PlaneKind::SimilarTriangle => Ok(Problem::Plane(PlaneProblem {
+                kind,
+                a: self.coord(1, 40),
+                b: self.coord(1, 40),
+                c: self.coord(1, 40),
+                points: Vec::new(),
+            })),
+        }
     }
 
-    fn sample_solid(&mut self) -> Result<Problem> {
-        let kind = match self.rng.below(6) {
-            0 => SolidKind::BoxVolume,
-            1 => SolidKind::BoxSurface,
-            2 => SolidKind::BoxDiagonal,
-            3 => SolidKind::SphereVolume,
-            4 => SolidKind::CylinderVolume,
-            _ => SolidKind::ConeVolume,
+    fn sample_solid(&mut self, kind: SolidKind) -> Result<Problem> {
+        let edges = match kind {
+            // Радиус шара: единственный параметр, диапазон шире.
+            SolidKind::SphereVolume => (self.coord(1, 300), 0, 0),
+            _ => (self.coord(1, 200), self.coord(1, 200), self.coord(1, 200)),
         };
         Ok(Problem::Solid(SolidProblem {
             kind,
-            a: self.coord(1, 12),
-            b: self.coord(1, 12),
-            c: self.coord(1, 12),
+            a: edges.0,
+            b: edges.1,
+            c: edges.2,
         }))
     }
 
-    fn sample_graphics(&mut self) -> Result<Problem> {
-        let kind = match self.rng.below(6) {
-            0 => GraphicsKind::RotationMatrix,
-            1 => GraphicsKind::Homogeneous,
-            2 => GraphicsKind::PerspectiveProjection,
-            3 => GraphicsKind::CameraIntrinsics,
-            4 => GraphicsKind::QuaternionProduct,
-            _ => GraphicsKind::QuaternionRotate,
-        };
+    fn sample_graphics(&mut self, kind: GraphicsKind) -> Result<Problem> {
         let axis = self.unit_axis();
         let angle_deg = self.quarter_turn();
-        let point = [self.coord(-5, 5), self.coord(-5, 5), self.coord(-5, 5)];
-        let translate = [self.coord(-5, 5), self.coord(-5, 5), self.coord(-5, 5)];
+        let point = [
+            self.coord(-9, 9),
+            self.coord(-9, 9),
+            self.coord(-9, 9),
+        ];
+        let translate = [
+            self.coord(-9, 9),
+            self.coord(-9, 9),
+            self.coord(-9, 9),
+        ];
         // Точка перед камерой: z > 0 (иначе проекция не определена).
         let camera_point = [
             self.coord(-300, 300),
@@ -686,18 +1092,19 @@ impl MathGenerator {
             self.coord(200, 1500),
         ];
         let q1 = [
-            self.coord(-4, 4),
-            self.coord(-4, 4),
-            self.coord(-4, 4),
-            self.coord(-4, 4),
+            self.coord(-6, 6),
+            self.coord(-6, 6),
+            self.coord(-6, 6),
+            self.coord(-6, 6),
         ];
         let q2 = [
-            self.coord(-4, 4),
-            self.coord(-4, 4),
-            self.coord(-4, 4),
-            self.coord(-4, 4),
+            self.coord(-6, 6),
+            self.coord(-6, 6),
+            self.coord(-6, 6),
+            self.coord(-6, 6),
         ];
         let fov_y_deg = self.rng.uniform(30.0, 90.0);
+        let (width_px, height_px) = self.resolution();
         Ok(Problem::Graphics(GraphicsProblem {
             kind,
             axis,
@@ -709,9 +1116,14 @@ impl MathGenerator {
             translate,
             q1,
             q2,
-            fov_y_deg,
-            width_px: 640,
-            height_px: 480,
+            fov_y_deg: match kind {
+                GraphicsKind::PerspectiveProjection | GraphicsKind::CameraIntrinsics => fov_y_deg,
+                // Для остальных видов FOV не участвует в формулировке — держим
+                // его фиксированным, чтобы ключ дедупликации не шумел.
+                _ => 60.0,
+            },
+            width_px,
+            height_px,
         }))
     }
 }
@@ -798,6 +1210,148 @@ pub fn verify_all(tasks: &[MathTask]) -> Result<VerifyReport> {
 mod tests {
     use super::*;
 
+    /// Замер уникальности по шаблонам на полном объёме (не входит в обычный прогон).
+    ///
+    /// Запуск:
+    ///
+    /// ```text
+    /// MATHGEN_TOTAL=350000 MATHGEN_DUMP=/tmp/mathgen.jsonl \
+    ///   cargo test -p si-data --release -- --ignored --nocapture template_uniqueness_report
+    /// ```
+    ///
+    /// Печатает таблицу «шаблон / всего / уникальных / доля дублей» и долю
+    /// кириллицы в тексте задач. `MATHGEN_DUMP` дополнительно пишет JSONL с
+    /// текстом документов — по нему считается доля кириллицы в корпусе после
+    /// склейки с текстовыми источниками.
+    #[test]
+    #[ignore = "замер на полном объёме: задаётся MATHGEN_TOTAL"]
+    fn template_uniqueness_report() {
+        use std::collections::{BTreeMap, HashSet};
+        use std::io::Write as _;
+
+        let total: usize = std::env::var("MATHGEN_TOTAL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(350_000);
+        let seed: u64 = std::env::var("MATHGEN_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2027);
+        let cfg = MathGenConfig {
+            seed,
+            total,
+            allow_out_of_spec: true,
+            ..MathGenConfig::default()
+        };
+        let mut generator = match MathGenerator::new(cfg) {
+            Ok(g) => g,
+            Err(e) => panic!("генератор должен создаваться: {e}"),
+        };
+
+        let mut dump = std::env::var("MATHGEN_DUMP").ok().map(|path| {
+            let file = std::fs::File::create(&path).expect("файл дампа создаётся");
+            (path, std::io::BufWriter::new(file))
+        });
+
+        // (шаблон, всего, множество ключей)
+        let mut stats: BTreeMap<&'static str, (usize, HashSet<u64>)> = BTreeMap::new();
+        let mut cyr = 0usize;
+        let mut chars = 0usize;
+        let mut produced = 0usize;
+        let mut error = None;
+        for _ in 0..total {
+            let task = match generator.next_task() {
+                Ok(task) => task,
+                Err(e) => {
+                    error = Some(e.to_string());
+                    break;
+                }
+            };
+            produced += 1;
+            let problem: Problem = match serde_json::from_value(task.given.clone()) {
+                Ok(p) => p,
+                Err(e) => panic!("given не разбирается: {e}"),
+            };
+            let entry = stats.entry(problem.template()).or_insert_with(|| (0, HashSet::new()));
+            entry.0 += 1;
+            entry.1.insert(fnv1a(problem.dedup_key().as_bytes()));
+
+            let text = task_text(&task);
+            cyr += text.chars().filter(|c| is_cyrillic(*c)).count();
+            chars += text.chars().count();
+            if let Some((_, file)) = dump.as_mut() {
+                let line = serde_json::json!({ "template": problem.template(), "text": text });
+                writeln!(file, "{line}").expect("дамп пишется");
+            }
+        }
+        if let Some((path, mut file)) = dump {
+            file.flush().expect("дамп сбрасывается");
+            println!("дамп документов: {path}");
+        }
+
+        println!(
+            "запрошено {total}, сгенерировано {produced}, ошибка: {}",
+            error.as_deref().unwrap_or("нет")
+        );
+        println!(
+            "кириллица в тексте задач: {cyr} из {chars} символов = {:.2}%",
+            if chars > 0 {
+                cyr as f64 / chars as f64 * 100.0
+            } else {
+                0.0
+            }
+        );
+        println!("{:<34} {:>8} {:>10} {:>8}", "шаблон", "всего", "уникальных", "дубли");
+        let mut sum_total = 0usize;
+        let mut sum_unique = 0usize;
+        for (template, (count, keys)) in &stats {
+            sum_total += count;
+            sum_unique += keys.len();
+            println!(
+                "{template:<34} {count:>8} {:>10} {:>7.1}%",
+                keys.len(),
+                (*count - keys.len()) as f64 / (*count).max(1) as f64 * 100.0
+            );
+        }
+        println!(
+            "{:<34} {sum_total:>8} {sum_unique:>10} {:>7.1}%",
+            "ИТОГО",
+            (sum_total - sum_unique) as f64 / sum_total.max(1) as f64 * 100.0
+        );
+    }
+
+    /// Весь видимый текст задачи: формулировка, шаги решения, ответ с единицами
+    /// измерения и формулы.
+    ///
+    /// Это надмножество полей корпусного документа (сборщик корпуса в `si-cli`
+    /// печатает `prompt`, `solution_steps`, `answer` и `units`), поэтому замер
+    /// кириллицы по этой строке покрывает весь текст, который увидит модель.
+    fn task_text(task: &MathTask) -> String {
+        let mut out = String::from(task.prompt.trim());
+        for step in &task.solution_steps {
+            out.push('\n');
+            out.push_str(step.trim());
+        }
+        out.push('\n');
+        out.push_str(task.answer.trim());
+        if let Some(units) = task.units.as_deref().map(str::trim)
+            && !units.is_empty()
+        {
+            out.push(' ');
+            out.push_str(units);
+        }
+        for formula in &task.formulas {
+            out.push('\n');
+            out.push_str(formula.trim());
+        }
+        out
+    }
+
+    /// Символ кириллицы (основной блок и дополнение).
+    fn is_cyrillic(c: char) -> bool {
+        matches!(c as u32, 0x0400..=0x052F)
+    }
+
     fn small_config() -> MathGenConfig {
         MathGenConfig {
             seed: 7,
@@ -882,5 +1436,97 @@ mod tests {
             ..MathGenConfig::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    /// Видимый текст задач — английский: кириллицы в корпусе быть не должно.
+    ///
+    /// Проверяются все поля документа (формулировка, шаги решения, ответ,
+    /// единицы измерения, формулы) на объёме, который проходит через все 30
+    /// шаблонов. Кириллица допустима только во внутренних строках — текстах
+    /// ошибок, логах и `assert`-сообщениях, поэтому этот тест и есть граница
+    /// между «видимым» и «служебным» текстом.
+    #[test]
+    fn task_text_is_english_only() {
+        let cfg = MathGenConfig {
+            seed: 2027,
+            total: 200,
+            allow_out_of_spec: true,
+            ..MathGenConfig::default()
+        };
+        let mut generator = match MathGenerator::new(cfg) {
+            Ok(g) => g,
+            Err(e) => panic!("генератор должен создаваться: {e}"),
+        };
+        let tasks = match generator.generate(200) {
+            Ok(t) => t,
+            Err(e) => panic!("задачи должны генерироваться: {e}"),
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for task in &tasks {
+            let problem: Problem = match serde_json::from_value(task.given.clone()) {
+                Ok(p) => p,
+                Err(e) => panic!("given не разбирается: {e}"),
+            };
+            seen.insert(problem.template());
+            let text = task_text(task);
+            let found: String = text.chars().filter(|c| is_cyrillic(*c)).collect();
+            assert!(
+                found.is_empty(),
+                "шаблон {}: кириллица в видимом тексте задачи: {found:?}, текст:\n{text}",
+                problem.template()
+            );
+        }
+        assert_eq!(seen.len(), 30, "замер покрывает все шаблоны: {seen:?}");
+    }
+
+    /// Ключ дедупликации выводится из шаблона и параметров, а не из текста.
+    ///
+    /// `given` хранит только параметры задачи (`Problem`). Если переписать
+    /// формулировку, шаги, ответ и единицы, а `given` не трогать, ключ не
+    /// меняется: значит, перевод формулировки не может ни склеить, ни развести
+    /// две задачи.
+    #[test]
+    fn dedup_key_depends_on_parameters_only() {
+        let cfg = MathGenConfig {
+            seed: 7,
+            total: 30,
+            allow_out_of_spec: true,
+            ..MathGenConfig::default()
+        };
+        let mut generator = match MathGenerator::new(cfg) {
+            Ok(g) => g,
+            Err(e) => panic!("генератор должен создаваться: {e}"),
+        };
+        let tasks = match generator.generate(30) {
+            Ok(t) => t,
+            Err(e) => panic!("задачи должны генерироваться: {e}"),
+        };
+        for task in &tasks {
+            let problem: Problem = match serde_json::from_value(task.given.clone()) {
+                Ok(p) => p,
+                Err(e) => panic!("given не разбирается: {e}"),
+            };
+            let key = problem.dedup_key();
+            assert!(key.is_ascii(), "ключ дедупликации должен быть ASCII: {key}");
+            assert!(
+                key.starts_with(problem.template()),
+                "ключ строится от шаблона: {key}"
+            );
+            // Видимый текст переписан, параметры (`given`) — нет.
+            let mut rewritten = task.clone();
+            rewritten.prompt = "Rewritten prompt.".into();
+            rewritten.answer = "Rewritten answer.".into();
+            rewritten.solution_steps = vec!["Rewritten step.".into()];
+            rewritten.units = Some("m".into());
+            let from_given: Problem = match serde_json::from_value(rewritten.given.clone()) {
+                Ok(p) => p,
+                Err(e) => panic!("given не разбирается: {e}"),
+            };
+            assert_eq!(
+                from_given.dedup_key(),
+                key,
+                "ключ не зависит от формулировки"
+            );
+        }
     }
 }

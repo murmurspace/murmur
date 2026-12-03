@@ -1,0 +1,137 @@
+
+ВЕКТОРЫ
+==============
+
+[math-00000000000007ea-0000000 | Vectors | сложность 1]
+Условие: Given a = (-4, 1, 4) and b = (-1, -1, 5), compute a · b.
+Решение:
+  - a = (-4, 1, 4), b = (-1, -1, 5)
+  - a · b = (-4)·(-1) + (1)·(-1) + (4)·(5) = 23
+Ответ: a · b = 23
+Формулы: a · b = Σ_i a_i·b_i
+given (JSON): {"a":[-4,1,4],"b":[-1,-1,5],"kind":"dot","problem":"vector"}
+
+[math-00000000000007ea-0000001 | Vectors | сложность 2]
+Условие: Given a = (-4, -2, -1) and b = (2, 1, 2), compute the cross product a × b.
+Решение:
+  - a × b = (a₂b₃ − a₃b₂, a₃b₁ − a₁b₃, a₁b₂ − a₂b₁)
+  - = (-3, 6, 0)
+Ответ: a × b = (-3, 6, 0)
+Формулы: a × b = (a₂b₃−a₃b₂, a₃b₁−a₁b₃, a₁b₂−a₂b₁)
+given (JSON): {"a":[-4,-2,-1],"b":[2,1,2],"kind":"cross","problem":"vector"}
+
+ТРИГОНОМЕТРИЯ
+==========================
+
+[math-00000000000007eb-0000000 | Trigonometry | сложность 3]
+Условие: Compute tan of 135 degrees.
+Решение:
+  - sin = sqrt(2)/2 ≈ 0.707107
+  - cos = -sqrt(2)/2 ≈ -0.707107
+  - tan = sin / cos ≈ -1.000000
+Ответ: tan(135) = sqrt(2)/2 / -sqrt(2)/2 ≈ -1.000000
+Формулы: tan x = sin x / cos x
+given (JSON): {"a":1,"angle_deg":135,"b":1,"kind":"tan","problem":"trig"}
+
+[math-00000000000007eb-0000001 | Trigonometry | сложность 1]
+Условие: Convert 0 degrees to radians.
+Решение:
+  - 0·π/180
+  - = 0.000000 rad
+Ответ: 0° = 0.000000 rad
+Единицы: rad
+Формулы: 1° = π/180 rad
+given (JSON): {"a":7,"angle_deg":0,"b":11,"kind":"deg_to_rad","problem":"trig"}
+
+ЛИНЕЙНАЯ АЛГЕБРА
+===============================
+
+[math-00000000000007ec-0000000 | LinearAlgebra | сложность 3]
+Условие: Compute det M for M = [3, 4, 0], [2, -4, 0], [-2, -3, 3].
+Решение:
+  - det = a·M₁₁ − b·M₁₂ + c·M₁₃ (разложение по первой строке)
+  - M₁₁ = -12, M₁₂ = 6, M₁₃ = -14
+  - det = 3·-12 − 4·6 + 0·-14 = -60
+Ответ: det = -60
+Формулы: det M = a(ei − fh) − b(di − fg) + c(dh − eg)
+given (JSON): {"kind":"det3","problem":"linear","rhs":[],"rows":[[3,4,0],[2,-4,0],[-2,-3,3]]}
+
+[math-00000000000007ec-0000001 | LinearAlgebra | сложность 3]
+Условие: Solve M x = b for M = [4, 5], [-5, 0] and b = [16, -20].
+Решение:
+  - det = 25
+  - x = (e·d − b·f)/det = (16·0 − 5·-20) / 25
+  - y = (a·f − e·c)/det = (4·-20 − 16·-5) / 25
+  - (x, y) = (4, 0)
+Ответ: (x, y) = (4, 0)
+Формулы: x = det Mₓ / det M, y = det M_y / det M (Крамер)
+given (JSON): {"kind":"solve2","problem":"linear","rhs":[16,-20],"rows":[[4,5],[-5,0]]}
+
+ПЛАНИМЕТРИЯ
+======================
+
+[math-00000000000007ed-0000000 | Planimetry | сложность 3]
+Условие: Two triangles are similar. The first has sides 6 cm and 1 cm; in the second the side corresponding to 6 cm is 1 cm. Find the side corresponding to 1 cm, in cm.
+Решение:
+  - коэффициент подобия k = 1 / 6
+  - x = b·k = 1·1/6 = 1/6
+Ответ: x = 1/6 cm
+Единицы: cm
+Формулы: a / c = b / x ⇒ x = b·c / a
+given (JSON): {"a":6,"b":1,"c":1,"kind":"similar_triangle","points":[],"problem":"plane"}
+
+[math-00000000000007ed-0000001 | Planimetry | сложность 3]
+Условие: A triangle has vertices (5, -3), (5, 1), (4, 1) in centimetres. Compute its area in cm².
+Решение:
+  - 2S = |Σ (x_i·y_{i+1} − x_{i+1}·y_i)| = |4|
+  - S = 2 cm²
+Ответ: S = 2 cm²
+Единицы: cm^2
+Формулы: S = ½·|Σ (x_i·y_{i+1} − x_{i+1}·y_i)|
+given (JSON): {"a":1,"b":4,"c":8,"kind":"shoelace","points":[[5,-3],[5,1],[4,1]],"problem":"plane"}
+
+СТЕРЕОМЕТРИЯ
+========================
+
+[math-00000000000007ee-0000000 | Stereometry | сложность 3]
+Условие: A rectangular box has edge lengths 1 cm, 1 cm and 7 cm. Compute the length of its space diagonal in cm.
+Решение:
+  - d² = a² + b² + c² = 51
+  - d ≈ 7.141428 cm
+Ответ: d = sqrt(51) ≈ 7.141428 cm
+Единицы: cm
+Формулы: d = sqrt(a² + b² + c²)
+given (JSON): {"a":1,"b":1,"c":7,"kind":"box_diagonal","problem":"solid"}
+
+[math-00000000000007ee-0000001 | Stereometry | сложность 4]
+Условие: A sphere has radius 4 cm. Compute its volume in cm³.
+Решение:
+  - V = (4/3)·π·r³ = (4/3)·π·4³
+  - V ≈ 268.082573 cm³
+Ответ: V = (4/3)·π·4³ ≈ 268.082573 cm³
+Единицы: cm^3
+Формулы: V = (4/3)·π·r³
+given (JSON): {"a":4,"b":5,"c":4,"kind":"sphere_volume","problem":"solid"}
+
+3D-ГРАФИКА
+=================
+
+[math-00000000000007ef-0000000 | Graphics3D | сложность 3]
+Условие: Compute the Hamilton product q1 * q2 for q1 = (-3, 1, 0, 4) and q2 = (-3, 4, 3, -3).
+Решение:
+  - w = w₁w₂ − x₁x₂ − y₁y₂ − z₁z₂
+  - w = 17, x = -27, y = 10, z = 0
+Ответ: q1*q2 = (17, -27, 10, 0)
+Формулы: q1*q2 = (w₁w₂ − v₁·v₂, w₁v₂ + w₂v₁ + v₁×v₂)
+given (JSON): {"angle_deg":270,"axis":[-1,0,0],"fov_y_deg":60.88010619794891,"height_px":480,"kind":"quaternion_product","point":[4,5,0],"problem":"graphics","q1":[-3,1,0,4],"q2":[-3,4,3,-3],"translate":[4,2,3],"width_px":640}
+
+[math-00000000000007ef-0000001 | Graphics3D | сложность 2]
+Условие: A camera has vertical FOV 31.53° and image height 480 px. Compute the focal length in pixels.
+Решение:
+  - f = H / (2·tan(FOV_y/2))
+  - H = 480 px, FOV_y = 31.53°
+  - f = 849.9841 px
+Ответ: f = 849.9841 px
+Единицы: px
+Формулы: fy = (H/2) / tan(FOV_y/2)
+given (JSON): {"angle_deg":180,"axis":[-1,0,0],"fov_y_deg":31.534925321702044,"height_px":480,"kind":"camera_intrinsics","point":[3,2,-4],"problem":"graphics","q1":[-3,-3,-2,-4],"q2":[-2,-2,-1,-3],"translate":[1,2,3],"width_px":640}

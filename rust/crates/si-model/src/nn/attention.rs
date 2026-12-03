@@ -13,6 +13,8 @@ use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
 use burn::tensor::activation;
 
+use crate::state::KvCache;
+
 /// Конфигурация голов (GQA).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KvHeadConfig {
@@ -75,12 +77,23 @@ impl GqaAttention {
     /// строятся на каждом проходе (для seq ≤ 2048 это дешевле, чем держать
     /// состояние, и исключает расхождение позиций при resume).
     fn apply_rope(&self, x: Tensor<4>, cfg: KvHeadConfig) -> Tensor<4> {
+        self.apply_rope_at(x, cfg, 0)
+    }
+
+    /// То же, что [`Self::apply_rope`], но позиции начинаются с `offset`.
+    ///
+    /// Нужно декод-пути: там в тензоре одна позиция, но её абсолютный номер
+    /// (`offset`) обязан совпадать с номером, который она имела бы в полном
+    /// forward-е по всей последовательности, иначе поворот будет другим и
+    /// логиты разойдутся. Для полного forward-а `offset = 0` — ровно то же
+    /// поведение, что было до появления offset-а.
+    fn apply_rope_at(&self, x: Tensor<4>, cfg: KvHeadConfig, offset: usize) -> Tensor<4> {
         let [b, h, s, dh] = x.dims();
         let half = dh / 2;
         let device = x.device();
 
         // pos: [S,1], freq: [1,half] → angles: [S,half]
-        let pos = Tensor::<1, Int>::arange(0..s as i64, &device)
+        let pos = Tensor::<1, Int>::arange(offset as i64..(offset + s) as i64, &device)
             .float()
             .reshape([s, 1]);
         let freq = self.inv_freq.val().reshape([1, half]);
@@ -143,6 +156,60 @@ impl GqaAttention {
         let probs = activation::softmax(scores, 3);
         let ctx = probs.matmul(v); // [B,H,S,Dh]
         let ctx = ctx.swap_dims(1, 2).reshape([b, s, nh * dh]);
+        self.o_proj.forward(ctx)
+    }
+
+    /// Один шаг декодирования: `x : [B, 1, D]`, `pos` — абсолютный номер
+    /// позиции этого токена в последовательности.
+    ///
+    /// Эквивалент [`Self::forward`] по всей последовательности: K/V прошлых
+    /// позиций берутся из `cache` (там ровно позиции `0 ..= pos`), маска не
+    /// нужна — кэш по построению содержит только прошлое и текущую позицию.
+    /// RoPE применяется со сдвигом `pos`, поэтому поворот тот же, что и в
+    /// полном проходе.
+    ///
+    /// Формы: `q` — `[B, n_heads, 1, d_head]`, в кэш пишутся `[B, n_kv_heads, 1, d_head]`.
+    pub fn forward_decode(
+        &self,
+        x: Tensor<3>,
+        cfg: KvHeadConfig,
+        cache: &mut KvCache,
+        pos: usize,
+    ) -> Tensor<3> {
+        let [b, s, _d] = x.dims();
+        assert_eq!(s, 1, "GqaAttention::forward_decode ожидает одну позицию");
+        let (nh, nkv, dh) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
+        assert_eq!(cfg.n_heads % cfg.n_kv_heads, 0, "GQA: n_heads % n_kv_heads");
+        let group = nh / nkv;
+
+        let q = Self::to_heads(self.q_proj.forward(x.clone()), nh, dh);
+        let k = Self::to_heads(self.k_proj.forward(x.clone()), nkv, dh);
+        let v = Self::to_heads(self.v_proj.forward(x), nkv, dh);
+
+        let q = self.apply_rope_at(q, cfg, pos);
+        let k = self.apply_rope_at(k, cfg, pos);
+
+        cache.push(k, v);
+        let keys = cache.keys().expect("кэш только что пополнен");
+        let vals = cache.values().expect("кэш только что пополнен");
+        let t = keys.dims()[2];
+        debug_assert_eq!(t, pos + 1, "KV-кэш обязан содержать ровно pos+1 позиций");
+
+        // GQA: k,v повторяются по group-осям (та же раскладка, что в forward).
+        let keys = keys
+            .unsqueeze_dim::<5>(2)
+            .repeat_dim(2, group)
+            .reshape([b, nh, t, dh]);
+        let vals = vals
+            .unsqueeze_dim::<5>(2)
+            .repeat_dim(2, group)
+            .reshape([b, nh, t, dh]);
+
+        let scale = 1.0 / (dh as f64).sqrt();
+        let scores = q.matmul(keys.swap_dims(2, 3)) * scale; // [B,H,1,T]
+        let probs = activation::softmax(scores, 3);
+        let ctx = probs.matmul(vals); // [B,H,1,Dh]
+        let ctx = ctx.swap_dims(1, 2).reshape([b, 1, nh * dh]);
         self.o_proj.forward(ctx)
     }
 }

@@ -28,7 +28,17 @@
 //! |---|---|---|
 //! | `<name>.model.bpk` | веса модели, burnpack | `ModuleRecord::into_bytes` + [`write_atomic`] |
 //! | `<name>.opt.bpk` | полное состояние `ModuleOptimizer` (в т.ч. моменты AdamW) | `ModuleOptimizer::into_bytes` + [`write_atomic`] |
-//! | `<name>.meta.json` | `cfg_hash`, шаг, `rng_state`, `ModelConfig`, дескриптор оптимизатора | [`write_atomic`], **последней** |
+//! | `<name>.meta.json` | `cfg_hash`, шаг, позиция потока данных, `rng_state`, `ModelConfig`, дескриптор оптимизатора | [`write_atomic`], **последней** |
+//!
+//! ## Позиция в потоке данных
+//!
+//! `.meta.json` несёт `position = (epoch, cursor)` — место в источнике батчей
+//! (см. [`crate::data_loader::BatchPosition`]). Без него resume восстанавливал
+//! веса, оптимизатор и номер шага, но начинал **другую** эпоху с нулевого окна:
+//! обучение продолжалось на других данных, и все сравнения «до/после рестарта»
+//! (SPEC §14.9) были недействительны. Поле `Option` с `#[serde(default)]`,
+//! поэтому чекпоинты, записанные до его появления, читаются как прежде
+//! (`position = None` — resume честно предупреждает, что окна не совпадут).
 //!
 //! **Несовместимость.** В версии 1 (Burn 0.21) веса писались MessagePack-ом
 //! (`.model.mpk`) через файловый рекордер, а состояние оптимизатора было только
@@ -39,6 +49,27 @@
 //! формата с явной ошибкой, а не пытается их «как-то» прочитать. Продовых
 //! чекпоинтов на момент миграции нет (план §9.10), так что миграция старых
 //! каталогов не реализуется.
+//!
+//! ## Retention (чистка каталога)
+//!
+//! Один чекпоинт — тройка `meta + model + opt`, на модели проекта это ~550 МБ.
+//! Ночной прогон `runs/night2` накопил 16 ГБ на 29 чекпоинтах, а прогон на
+//! 39 332 шага при `ckpt_every = 1000` дал бы ~22 ГБ. Поэтому у каталога есть
+//! правило хранения ([`CheckpointManager::prune`]):
+//!
+//! * «последние `n` по шагу» (`TrainConfig::ckpt_keep`) **плюс** лучший по
+//!   валидации — [`CheckpointManager::write_best`] кладёт маркер `best.json`,
+//!   и такой чекпоинт не удаляется никогда;
+//! * удаляются только **целые тройки** файлов шага (если хоть одного файла нет,
+//!   шаг пропускается с `WARN`: полуудалённое состояние не создаётся);
+//! * шаг, который сейчас читается ([`CheckpointManager::hold_read`]), не
+//!   удаляется (в пределах процесса: чужой процесс виден только по `flock`,
+//!   которого здесь нет);
+//! * чистка идёт **после** успешной записи нового чекпоинта, а не до;
+//! * `keep = None`/`0` — ничего не удаляется (прежнее поведение).
+//!
+//! Мета удаляется первой: наличие `.meta.json` — признак завершённой записи,
+//! поэтому прерванная чистка не оставляет мету без весов.
 //!
 //! ## Почему мета несёт `ModelConfig`
 //!
@@ -55,7 +86,9 @@
 //! Копирование тензоров в свежесозданную модель вместо загрузки дало бы новые
 //! `ParamId` и потерю моментов — так делать нельзя.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use burn::module::Module;
@@ -65,8 +98,9 @@ use burn::tensor::{Bytes, Device};
 use serde::{Deserialize, Serialize};
 use si_core::config::{ModelConfig, RunConfig};
 use si_model::SpatialIntel;
-use tracing::warn;
+use tracing::{info, warn};
 
+use crate::data_loader::BatchPosition;
 use crate::error::{Result, TrainError};
 
 /// Версия формата чекпоинта (меняется при несовместимом изменении файлов/меты).
@@ -86,6 +120,12 @@ pub const OPT_SUFFIX: &str = ".opt.bpk";
 /// Суффикс файла весов модели (burnpack).
 pub const MODEL_SUFFIX: &str = ".model.bpk";
 
+/// Файл-маркер лучшего по валидации чекпоинта (лежит в каталоге чекпоинтов).
+///
+/// Отдельный файл, а не поле меты: лучший шаг может быть признан лучшим позже
+/// (после валидации), и переписывать ради этого 550-МБ чекпоинт нельзя.
+pub const BEST_MARKER_FILE: &str = "best.json";
+
 /// Полный чекпоинт: веса + состояние оптимизатора + позиция в обучении.
 ///
 /// Модель хранится **по значению**: `Module::into_record` потребляет модуль
@@ -103,6 +143,11 @@ pub struct Checkpoint<'a> {
     pub step: usize,
     /// Сколько токенов модель видела (для сравнения matched-data, SPEC §11).
     pub tokens_seen: u64,
+    /// Позиция в потоке данных: эпоха и курсор окон на момент записи.
+    ///
+    /// `None` — источник позицию не сообщает (прочие провайдеры); тогда resume
+    /// продолжит с начала потока, и мета честно это фиксирует.
+    pub position: Option<BatchPosition>,
     /// Веса модели.
     pub model: SpatialIntel,
     /// Полное состояние AdamW; `None` — чекпоинт только с весами.
@@ -122,6 +167,7 @@ impl std::fmt::Debug for Checkpoint<'_> {
         f.debug_struct("Checkpoint")
             .field("step", &self.step)
             .field("tokens_seen", &self.tokens_seen)
+            .field("position", &self.position)
             .field("cfg_hash", &self.cfg_hash)
             .field("optimizer", &self.optimizer.is_some())
             .field("rng_state", &self.rng_state)
@@ -140,6 +186,12 @@ pub struct CheckpointMeta {
     pub step: usize,
     /// Токенов просмотрено.
     pub tokens_seen: u64,
+    /// Позиция в потоке данных (эпоха + курсор окон) на момент записи.
+    ///
+    /// `None` в чекпоинтах, записанных до появления поля: resume обязан
+    /// предупредить, что окна после рестарта совпадать не обязаны.
+    #[serde(default)]
+    pub position: Option<BatchPosition>,
     /// Счётное состояние ГПСЧ.
     pub rng_state: u64,
     /// Хэш конфигурации.
@@ -179,6 +231,11 @@ impl CheckpointMeta {
     /// Сохранено ли полное состояние оптимизатора (моменты AdamW).
     pub fn has_optimizer_state(&self) -> bool {
         !self.optimizer_file.is_empty()
+    }
+
+    /// Позиция в потоке данных, если она сохранена.
+    pub fn position(&self) -> Option<BatchPosition> {
+        self.position
     }
 }
 
@@ -220,6 +277,69 @@ impl OptimizerState {
             eps: cfg.eps,
             weight_decay: cfg.weight_decay,
             contents: "full".to_string(),
+        }
+    }
+}
+
+/// Лучший по валидации чекпоинт (маркер [`BEST_MARKER_FILE`]).
+///
+/// Хранится один маркер на каталог: «лучший» — свойство текущего прогона.
+/// Когда появляется новый лучший, прежний перестаёт быть особенным и живёт по
+/// общему правилу (`ckpt_keep`) — иначе каталог рос бы вместе с числом
+/// улучшений валидации.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BestCheckpoint {
+    /// Шаг лучшего чекпоинта.
+    pub step: usize,
+    /// Валидационная perplexity на этом шаге.
+    pub val_ppl: f64,
+    /// Unix-время, когда шаг был признан лучшим (секунды).
+    #[serde(default)]
+    pub created_unix_s: u64,
+}
+
+/// Что сделала чистка каталога ([`CheckpointManager::prune`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Шаги, которые оставлены (последние `n` и лучший).
+    pub kept: Vec<usize>,
+    /// Шаги, чьи тройки файлов удалены.
+    pub removed: Vec<usize>,
+    /// Шаг, помеченный лучшим по валидации (`None` — маркера нет).
+    pub best_step: Option<usize>,
+    /// Шаги, не удалённые из-за открытого чтения.
+    pub kept_open_reads: Vec<usize>,
+    /// Шаги, не удалённые из-за неполной тройки файлов.
+    pub kept_incomplete: Vec<usize>,
+    /// Освобождено байт (по размеру удалённых файлов).
+    pub bytes_freed: u64,
+}
+
+impl PruneReport {
+    /// Ничего не удалено (чистка выключена или удалять было нечего).
+    pub fn is_empty(&self) -> bool {
+        self.removed.is_empty()
+    }
+}
+
+/// Реестр открытых чтений чекпоинтов (пути мет) в пределах процесса.
+///
+/// Retention обязан пропускать шаг, который читают прямо сейчас: удаление файла
+/// из-под читателя — гонка, из-за которой `resume`/`eval` падают на середине.
+static ACTIVE_READS: LazyLock<Mutex<BTreeSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
+/// Хранитель открытого чтения: пока жив, чекпоинт не удаляется чисткой.
+#[derive(Debug)]
+pub struct CheckpointReadGuard {
+    /// Путь меты читаемого чекпоинта.
+    path: PathBuf,
+}
+
+impl Drop for CheckpointReadGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = ACTIVE_READS.lock() {
+            set.remove(&self.path);
         }
     }
 }
@@ -320,6 +440,7 @@ impl CheckpointManager {
         let Checkpoint {
             step,
             tokens_seen,
+            position,
             model,
             optimizer,
             optimizer_state,
@@ -365,6 +486,7 @@ impl CheckpointManager {
             version: CHECKPOINT_FORMAT_VERSION,
             step,
             tokens_seen,
+            position,
             rng_state,
             cfg_hash,
             model_file,
@@ -437,6 +559,8 @@ impl CheckpointManager {
         expect_cfg_hash: Option<&str>,
     ) -> Result<(SpatialIntel, CheckpointMeta)> {
         let meta = self.read_meta(name)?;
+        // Пока живёт хранитель, retention не удалит файлы этого шага.
+        let _reading = self.hold_meta(self.meta_path(name));
         if let Some(expected) = expect_cfg_hash
             && expected != meta.cfg_hash
         {
@@ -457,6 +581,198 @@ impl CheckpointManager {
         Ok((model, meta))
     }
 
+    /// Путь к маркеру лучшего по валидации чекпоинта.
+    pub fn best_path(&self) -> PathBuf {
+        self.dir.join(BEST_MARKER_FILE)
+    }
+
+    /// Записать маркер «лучший по валидации» для шага `step`.
+    ///
+    /// Маркер пишется **после** чекпоинта: retention читает его и не удаляет
+    /// помеченный шаг (см. [`Self::prune`]).
+    pub fn write_best(&self, step: usize, val_ppl: f64) -> Result<BestCheckpoint> {
+        let best = BestCheckpoint {
+            step,
+            val_ppl,
+            created_unix_s: unix_now(),
+        };
+        write_atomic(&self.best_path(), &serde_json::to_vec_pretty(&best)?)?;
+        info!(
+            step,
+            val_ppl,
+            path = %self.best_path().display(),
+            "чекпоинт помечен лучшим по валидации: retention его не удалит"
+        );
+        Ok(best)
+    }
+
+    /// Прочитать маркер лучшего чекпоинта (`None` — маркера нет или он битый).
+    pub fn read_best(&self) -> Option<BestCheckpoint> {
+        let path = self.best_path();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "маркер лучшего чекпоинта не читается");
+                return None;
+            }
+        };
+        match serde_json::from_slice::<BestCheckpoint>(&bytes) {
+            Ok(best) => Some(best),
+            Err(e) => {
+                warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "маркер лучшего чекпоинта битый: лучший шаг считается неизвестным"
+                );
+                None
+            }
+        }
+    }
+
+    /// Отметить чтение чекпоинта шага `step`: пока хранитель жив, чистка его не
+    /// тронет.
+    pub fn hold_read(&self, step: usize) -> CheckpointReadGuard {
+        self.hold_meta(self.meta_path(&CheckpointMeta::name_for_step(step)))
+    }
+
+    /// То же по пути меты (в [`Self::load`] известен `name`, а не шаг).
+    fn hold_meta(&self, path: PathBuf) -> CheckpointReadGuard {
+        if let Ok(mut set) = ACTIVE_READS.lock() {
+            set.insert(path.clone());
+        }
+        CheckpointReadGuard { path }
+    }
+
+    /// Читается ли чекпоинт шага `step` прямо сейчас (в этом процессе).
+    pub fn is_reading(&self, step: usize) -> bool {
+        let path = self.meta_path(&CheckpointMeta::name_for_step(step));
+        ACTIVE_READS
+            .lock()
+            .map(|set| set.contains(&path))
+            .unwrap_or(false)
+    }
+
+    /// Почистить каталог: оставить последние `keep` шагов и лучший по валидации.
+    ///
+    /// Правила (см. документацию модуля):
+    ///
+    /// * `keep = None`/`Some(0)` — ничего не удаляется, прежнее поведение;
+    /// * шаг с маркером [`BEST_MARKER_FILE`] не удаляется никогда;
+    /// * удаляется только целая тройка `meta + model + opt`; неполная тройка
+    ///   пропускается с `WARN` (полуудалённое состояние не создаётся);
+    /// * шаг с открытым чтением ([`Self::hold_read`]) пропускается;
+    /// * мета удаляется первой — прерванная чистка не оставляет мету без весов.
+    ///
+    /// Вызывать **после** успешной записи нового чекпоинта: иначе каталог на
+    /// мгновение остался бы без самого свежего шага.
+    pub fn prune(&self, keep: Option<usize>) -> Result<PruneReport> {
+        let mut report = PruneReport {
+            best_step: self.read_best().map(|b| b.step),
+            ..PruneReport::default()
+        };
+        let Some(keep_n) = keep.filter(|n| *n > 0) else {
+            info!(
+                dir = %self.dir.display(),
+                "retention выключен (ckpt_keep = None/0): чекпоинты не удаляются"
+            );
+            return Ok(report);
+        };
+
+        let metas = self.list()?;
+        let total = metas.len();
+        // Последние `n` по шагу: `list()` уже отсортирован по возрастанию.
+        let mut keep_steps: BTreeSet<usize> =
+            metas.iter().rev().take(keep_n).map(|m| m.step).collect();
+        if let Some(best) = report.best_step
+            && metas.iter().any(|m| m.step == best)
+        {
+            keep_steps.insert(best);
+        }
+
+        for meta in &metas {
+            if keep_steps.contains(&meta.step) {
+                report.kept.push(meta.step);
+                continue;
+            }
+            if self.is_reading(meta.step) {
+                warn!(
+                    step = meta.step,
+                    "retention: чекпоинт читается прямо сейчас — не удаляю"
+                );
+                report.kept_open_reads.push(meta.step);
+                continue;
+            }
+
+            // Тройка файлов шага: без меты чекпоинт не загрузить, без весов —
+            // тем более, поэтому неполную тройку не трогаем.
+            let mut files = vec![self.meta_path(&CheckpointMeta::name_for_step(meta.step))];
+            for file in [&meta.model_file, &meta.optimizer_file] {
+                if !file.is_empty() {
+                    files.push(self.dir.join(file));
+                }
+            }
+            if let Some(missing) = files.iter().find(|p| !p.exists()) {
+                warn!(
+                    step = meta.step,
+                    missing = %missing.display(),
+                    "retention: тройка файлов неполная — шаг оставлен как есть"
+                );
+                report.kept_incomplete.push(meta.step);
+                continue;
+            }
+
+            let bytes: u64 = files
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .sum();
+            // Мета — первой: наличие `.meta.json` означает завершённую запись.
+            let mut removed_files = 0usize;
+            for path in &files {
+                match std::fs::remove_file(path) {
+                    Ok(()) => removed_files += 1,
+                    Err(e) => {
+                        // Ночной прогон не должен падать из-за чистки, но
+                        // молчать об этом нельзя: иначе диск кончится тихо.
+                        warn!(
+                            step = meta.step,
+                            path = %path.display(),
+                            error = %e,
+                            "retention: файл чекпоинта не удалился"
+                        );
+                    }
+                }
+            }
+            if removed_files == files.len() {
+                report.removed.push(meta.step);
+                report.bytes_freed = report.bytes_freed.saturating_add(bytes);
+                info!(
+                    step = meta.step,
+                    keep = keep_n,
+                    best_step = report.best_step,
+                    bytes_freed = bytes,
+                    reason = "шаг не входит в последние N и не лучший по валидации",
+                    "retention: чекпоинт удалён"
+                );
+            }
+        }
+
+        info!(
+            dir = %self.dir.display(),
+            keep = keep_n,
+            total_before = total,
+            best_step = report.best_step,
+            kept = ?report.kept,
+            removed = ?report.removed,
+            kept_open_reads = ?report.kept_open_reads,
+            kept_incomplete = ?report.kept_incomplete,
+            bytes_freed = report.bytes_freed,
+            "retention: каталог чекпоинтов почищен"
+        );
+        Ok(report)
+    }
+
     /// Восстановить состояние оптимизатора из чекпоинта `name`.
     ///
     /// `optimizer` — текущий оптимизатор тренера: `ModuleOptimizer::from_bytes`
@@ -469,6 +785,7 @@ impl CheckpointManager {
         optimizer: ModuleOptimizer,
     ) -> Result<ModuleOptimizer> {
         let meta = self.read_meta(name)?;
+        let _reading = self.hold_meta(self.meta_path(name));
         if !meta.has_optimizer_state() {
             warn!(
                 step = meta.step,
@@ -506,6 +823,7 @@ impl From<RecordError> for TrainError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burn::optim::AdamWConfig;
     use si_core::config::{LrSchedule, TrainConfig};
 
     fn run_cfg(name: &str) -> RunConfig {
@@ -549,6 +867,254 @@ mod tests {
         dir
     }
 
+    /// Сохранить крошечный чекпоинт шага `step` (модель + состояние AdamW).
+    ///
+    /// Retention работает с файлами, а не с весами, поэтому модель берётся
+    /// минимальная: цель теста — состав тройки `meta + model + opt`.
+    fn save_tiny(
+        manager: &CheckpointManager,
+        model_cfg: &ModelConfig,
+        device: &Device,
+        optimizer: &ModuleOptimizer,
+        step: usize,
+    ) {
+        let model = SpatialIntel::init(model_cfg, device);
+        let train = TrainConfig::default();
+        let ckpt = Checkpoint {
+            step,
+            tokens_seen: step as u64,
+            position: Some(BatchPosition {
+                epoch: 0,
+                cursor: step,
+            }),
+            model,
+            optimizer: Some(optimizer),
+            optimizer_state: Some(OptimizerState::full(&train, step, 1e-3)),
+            rng_state: 0,
+            cfg_hash: "00000000000000ab".to_string(),
+            model_config: model_cfg.clone(),
+        };
+        manager.save(ckpt).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// Шаги завершённых чекпоинтов каталога (по возрастанию).
+    fn steps_in(manager: &CheckpointManager) -> Vec<usize> {
+        manager
+            .list()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .iter()
+            .map(|m| m.step)
+            .collect()
+    }
+
+    /// `keep = 2` и лучший шаг 3: остаются лучший и два последних, старые
+    /// удаляются целиком (мета + веса + состояние оптимизатора).
+    #[test]
+    fn prune_keeps_last_two_plus_best_and_removes_whole_triples() {
+        let dir = temp_dir("prune-keep2");
+        let manager = CheckpointManager::new(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let device = Device::flex().autodiff();
+        let model_cfg = tiny_model_cfg();
+        let optimizer = AdamWConfig::new().init();
+        for step in 1..=6 {
+            save_tiny(&manager, &model_cfg, &device, &optimizer, step);
+        }
+        manager
+            .write_best(3, 12.5)
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let report = manager.prune(Some(2)).unwrap_or_else(|e| panic!("{e}"));
+
+        assert_eq!(steps_in(&manager), vec![3, 5, 6], "состав каталога после чистки");
+        assert_eq!(report.best_step, Some(3));
+        assert_eq!(report.removed, vec![1, 2, 4], "удалены не те шаги");
+        assert!(report.bytes_freed > 0, "освобождение не посчитано");
+
+        // Удалённые шаги исчезли тройками: меты без весов не остаётся.
+        for step in [1usize, 2, 4] {
+            let name = CheckpointMeta::name_for_step(step);
+            assert!(!manager.meta_path(&name).exists(), "мета шага {step} цела");
+            assert!(
+                !manager.model_path(&name).exists(),
+                "веса шага {step} целы"
+            );
+            assert!(
+                !manager.optimizer_path(&name).exists(),
+                "состояние AdamW шага {step} цело"
+            );
+        }
+        // Оставленные шаги целы целиком (загружаемы).
+        for step in [3usize, 5, 6] {
+            let name = CheckpointMeta::name_for_step(step);
+            assert!(manager.meta_path(&name).exists());
+            assert!(manager.model_path(&name).exists());
+            assert!(manager.optimizer_path(&name).exists());
+            manager
+                .load(&name, &device, Some("00000000000000ab"))
+                .unwrap_or_else(|e| panic!("чекпоинт шага {step} не читается: {e}"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Лучший по валидации не удаляется, даже когда он самый старый.
+    #[test]
+    fn best_checkpoint_survives_every_prune_even_when_old() {
+        let dir = temp_dir("prune-best-old");
+        let manager = CheckpointManager::new(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let device = Device::flex().autodiff();
+        let model_cfg = tiny_model_cfg();
+        let optimizer = AdamWConfig::new().init();
+        for step in 1..=3 {
+            save_tiny(&manager, &model_cfg, &device, &optimizer, step);
+        }
+        manager
+            .write_best(1, 7.25)
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        // Дальше — ещё семь записей с чисткой на каждой (как ночной прогон).
+        for step in 4..=10 {
+            save_tiny(&manager, &model_cfg, &device, &optimizer, step);
+            manager.prune(Some(2)).unwrap_or_else(|e| panic!("{e}"));
+            assert!(
+                manager.meta_path(&CheckpointMeta::name_for_step(1)).exists(),
+                "лучший шаг 1 удалён на шаге {step}"
+            );
+        }
+        assert_eq!(steps_in(&manager), vec![1, 9, 10]);
+        // Маркер перечитывается и после чисток.
+        assert_eq!(manager.read_best().map(|b| b.step), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `keep = None` и `keep = 0` — прежнее поведение: ничего не удаляется.
+    #[test]
+    fn prune_disabled_keeps_everything() {
+        let dir = temp_dir("prune-off");
+        let manager = CheckpointManager::new(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let device = Device::flex().autodiff();
+        let model_cfg = tiny_model_cfg();
+        let optimizer = AdamWConfig::new().init();
+        for step in 1..=4 {
+            save_tiny(&manager, &model_cfg, &device, &optimizer, step);
+        }
+        for keep in [None, Some(0)] {
+            let report = manager.prune(keep).unwrap_or_else(|e| panic!("{e}"));
+            assert!(report.is_empty(), "при keep = {keep:?} что-то удалено");
+            assert_eq!(steps_in(&manager), vec![1, 2, 3, 4]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Тройка файлов неполная — шаг не трогаем (иначе остался бы мусор).
+    #[test]
+    fn prune_skips_incomplete_triple() {
+        let dir = temp_dir("prune-incomplete");
+        let manager = CheckpointManager::new(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let device = Device::flex().autodiff();
+        let model_cfg = tiny_model_cfg();
+        let optimizer = AdamWConfig::new().init();
+        for step in 1..=3 {
+            save_tiny(&manager, &model_cfg, &device, &optimizer, step);
+        }
+        // Имитация оборванной записи: весов первого шага нет.
+        let name = CheckpointMeta::name_for_step(1);
+        std::fs::remove_file(manager.model_path(&name)).unwrap_or_else(|e| panic!("{e}"));
+
+        let report = manager.prune(Some(1)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.kept_incomplete, vec![1]);
+        assert!(report.removed.is_empty() || report.removed == vec![2]);
+        assert!(
+            manager.meta_path(&name).exists(),
+            "мета неполной тройки удалена — шаг стал нечитаемым молча"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Пока чекпоинт читается, retention его не удаляет.
+    #[test]
+    fn prune_does_not_delete_checkpoint_under_open_read() {
+        let dir = temp_dir("prune-open-read");
+        let manager = CheckpointManager::new(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let device = Device::flex().autodiff();
+        let model_cfg = tiny_model_cfg();
+        let optimizer = AdamWConfig::new().init();
+        for step in 1..=3 {
+            save_tiny(&manager, &model_cfg, &device, &optimizer, step);
+        }
+
+        let guard = manager.hold_read(1);
+        assert!(manager.is_reading(1), "чтение не отмечено");
+        let report = manager.prune(Some(1)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.kept_open_reads, vec![1]);
+        assert!(
+            manager.meta_path(&CheckpointMeta::name_for_step(1)).exists(),
+            "чекпоинт удалён из-под читателя"
+        );
+        drop(guard);
+
+        // Чтение закрыто — шаг снова подлежит чистке.
+        assert!(!manager.is_reading(1));
+        manager.prune(Some(1)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(steps_in(&manager), vec![3]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Битый маркер лучшего чекпоинта не роняет чистку: считаем, что лучшего нет.
+    #[test]
+    fn broken_best_marker_is_tolerated() {
+        let dir = temp_dir("prune-broken-best");
+        let manager = CheckpointManager::new(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let device = Device::flex().autodiff();
+        let model_cfg = tiny_model_cfg();
+        let optimizer = AdamWConfig::new().init();
+        for step in 1..=2 {
+            save_tiny(&manager, &model_cfg, &device, &optimizer, step);
+        }
+        std::fs::write(manager.best_path(), b"{ not json").unwrap_or_else(|e| panic!("{e}"));
+        assert!(manager.read_best().is_none());
+        let report = manager.prune(Some(1)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.best_step, None);
+        assert_eq!(report.removed, vec![1]);
+        assert_eq!(steps_in(&manager), vec![2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Старый `config.json` (записанный до появления `ckpt_keep`) читается, а
+    /// его сериализация байт-в-байт прежняя — значит `cfg_hash` чужих
+    /// чекпоинтов не меняется и `--resume` проходит.
+    ///
+    /// Фикстура — реальный `runs/night1b/config.json` прогона ночи (1833 байта).
+    #[test]
+    fn old_config_json_still_deserializes_and_hashes_identically() {
+        const OLD_CONFIG: &str = include_str!("../tests/fixtures/config-night1b-old.json");
+        let cfg: RunConfig = serde_json::from_str(OLD_CONFIG)
+            .unwrap_or_else(|e| panic!("старый config.json не читается: {e}"));
+        assert_eq!(
+            cfg.train.ckpt_keep, None,
+            "в старом конфиге нет ключа — retention обязан быть выключен"
+        );
+        assert_eq!(cfg.train.ckpt_keep_effective(), None);
+
+        let pretty = serde_json::to_string_pretty(&cfg).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            pretty,
+            OLD_CONFIG.trim_end(),
+            "сериализация старого config.json изменилась: cfg_hash поедет и resume \
+             на прежних чекпоинтах сломается"
+        );
+        assert!(
+            !serde_json::to_string(&cfg.train)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .contains("ckpt_keep"),
+            "при ckpt_keep = None ключ не должен попадать в канонический JSON"
+        );
+        assert_eq!(
+            cfg_hash(&cfg).unwrap_or_else(|e| panic!("{e}")),
+            "f237965004717257",
+            "cfg_hash старого прогона изменился"
+        );
+    }
+
     #[test]
     fn cfg_hash_is_deterministic_and_sensitive() {
         let a = run_cfg("a");
@@ -566,6 +1132,39 @@ mod tests {
     #[test]
     fn name_for_step_is_zero_padded() {
         assert_eq!(CheckpointMeta::name_for_step(7), "step-00000007");
+    }
+
+    /// Обратная совместимость: мета, записанная до появления `position`,
+    /// читается без паники, а отсутствие позиции видно вызывающему коду.
+    #[test]
+    fn old_meta_without_position_is_still_readable() {
+        let dir = temp_dir("old-meta");
+        let manager = CheckpointManager::new(&dir).unwrap_or_else(|e| panic!("{e}"));
+        // Ровно формат v2 без поля `position` (так писали до фикса).
+        let old_meta = r#"{
+  "version": 2,
+  "step": 5,
+  "tokens_seen": 1024,
+  "rng_state": 7,
+  "cfg_hash": "00000000000000aa",
+  "model_file": "step-00000005.model.bpk",
+  "optimizer_file": "",
+  "optimizer": null,
+  "model_config": "{}",
+  "created_unix_s": 0,
+  "notes": []
+}"#;
+        write_atomic(&manager.meta_path("step-00000005"), old_meta.as_bytes())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let meta = manager
+            .read_meta("step-00000005")
+            .unwrap_or_else(|e| panic!("старая мета обязана читаться: {e}"));
+        assert_eq!(meta.step, 5);
+        assert_eq!(
+            meta.position, None,
+            "без поля позиция неизвестна — resume обязан предупредить"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -604,6 +1203,10 @@ mod tests {
         let ckpt = Checkpoint {
             step: 3,
             tokens_seen: 4_096,
+            position: Some(BatchPosition {
+                epoch: 2,
+                cursor: 17,
+            }),
             model,
             optimizer: None,
             optimizer_state: Some(OptimizerState::full(&train, 3, 1e-3)),
@@ -614,6 +1217,14 @@ mod tests {
         let meta = manager.save(ckpt).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(meta.version, CHECKPOINT_FORMAT_VERSION);
         assert_eq!(meta.model_file, "step-00000003.model.bpk");
+        assert_eq!(
+            meta.position,
+            Some(BatchPosition {
+                epoch: 2,
+                cursor: 17
+            }),
+            "позиция потока данных обязана попасть в мету"
+        );
         assert!(manager.model_path("step-00000003").exists());
         assert!(!meta.has_optimizer_state(), "оптимизатор не передавался");
 
@@ -669,6 +1280,10 @@ mod tests {
         let ckpt = Checkpoint {
             step: 1,
             tokens_seen: 4,
+            position: Some(BatchPosition {
+                epoch: 1,
+                cursor: 5,
+            }),
             model,
             optimizer: Some(&optimizer),
             optimizer_state: Some(OptimizerState::full(&train, 1, 1e-3)),
@@ -753,3 +1368,4 @@ mod tests {
         collector.out
     }
 }
+

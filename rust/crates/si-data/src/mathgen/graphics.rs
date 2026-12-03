@@ -78,7 +78,7 @@ pub(crate) fn solve_graphics(p: &GraphicsProblem) -> Result<Solved> {
                 answer: format!("R·p = {}", fmt_vec_r(&out)),
                 value: components(out.to_vec()),
                 steps: vec![
-                    format!("ось {:?}, угол {}°", p.axis, p.angle_deg),
+                    format!("axis {:?}, angle {}°", p.axis, p.angle_deg),
                     format!("p = {}", fmt_i128_triple(p.point)),
                     format!("R·p = {}", fmt_vec_r(&out)),
                 ],
@@ -101,11 +101,11 @@ pub(crate) fn solve_graphics(p: &GraphicsProblem) -> Result<Solved> {
                 answer: rendered.clone(),
                 value: components(out),
                 steps: vec![
-                    format!("R — поворот вокруг Z на {}°", p.angle_deg),
-                    format!("T — перенос {}", fmt_i128_triple(p.translate)),
+                    format!("R = rotation about Z by {}°", p.angle_deg),
+                    format!("T = translation {}", fmt_i128_triple(p.translate)),
                     rendered,
                 ],
-                formulas: vec!["[p'; 1] = [R t; 0 1]·[p; 1] — однородные координаты".into()],
+                formulas: vec!["[p'; 1] = [R t; 0 1]·[p; 1] (homogeneous coordinates)".into()],
                 units: None,
             })
         }
@@ -212,7 +212,7 @@ pub(crate) fn solve_graphics(p: &GraphicsProblem) -> Result<Solved> {
                 answer: format!("v' = {}", fmt_vec_r(&out)),
                 value: components(out.to_vec()),
                 steps: vec![
-                    format!("q = (cos45°, sin45°·{:?}) — поворот на 90°", p.axis),
+                    format!("q = (cos 45°, sin 45°·{:?}), rotation by 90°", p.axis),
                     format!("v' = q·v·q⁻¹ = {}", fmt_vec_r(&out)),
                 ],
                 formulas: vec!["v' = q·v·q⁻¹, |q| = 1".into()],

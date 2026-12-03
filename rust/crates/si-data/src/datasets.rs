@@ -173,11 +173,7 @@ impl License {
 
     /// Годится ли лицензия для открытого релиза датасета/модели.
     pub fn is_release_safe(&self) -> bool {
-        match self {
-            License::Unverified { .. } => false,
-            License::CcByNcSa4 => false,
-            _ => true,
-        }
+        !matches!(self, License::Unverified { .. } | License::CcByNcSa4)
     }
 
     /// Пояснение для отчёта.
@@ -617,10 +613,10 @@ pub fn check_no_leakage(train: &[ExampleKey], eval: &[ExampleKey]) -> Result<()>
     }
     let mut family_dupes = Vec::new();
     for key in eval {
-        if let Some(family) = key.family {
-            if train_families.contains(&(key.dataset.clone(), family)) {
-                family_dupes.push(format!("{}/family={family}", key.dataset));
-            }
+        if let Some(family) = key.family
+            && train_families.contains(&(key.dataset.clone(), family))
+        {
+            family_dupes.push(format!("{}/family={family}", key.dataset));
         }
     }
     if !family_dupes.is_empty() {

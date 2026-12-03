@@ -24,6 +24,17 @@
 //!   причинности общая (визуальные токены — префикс, они видны всем текстовым);
 //! * выход `forward_logits` — логиты, а не loss: loss считает `si-train`
 //!   (разделение ответственности).
+//!
+//! ## Два пути: префикс целиком и пошаговый декод
+//!
+//! * [`SpatialIntel::forward_logits`] — вся последовательность за раз (обучение,
+//!   оценка, префилл);
+//! * [`SpatialIntel::forward_logits_decode`] — **один** токен за вызов с
+//!   переносом состояния ([`crate::state::ModelState`]): рекуррентный `ssm`
+//!   GDN-2, кэши причинной свёртки, KV-кэши attention-слоёв и состояние ядра
+//!   loop-а **на итерацию**. Именно этот путь использует `si generate`, и он
+//!   обязан давать те же логиты, что полный forward (тест
+//!   `tests/decode_equivalence.rs`, допуск 1e-4 по всем логитам).
 
 use burn::module::{Module, ModuleVisitor, Param};
 use burn::nn::{Embedding, EmbeddingConfig, Initializer};
@@ -36,6 +47,7 @@ use crate::nn::attention::causal_mask;
 use crate::nn::block::TransformerBlock;
 use crate::nn::loop_core::{LoopCore, LoopModulation};
 use crate::nn::rmsnorm::{ModulatedRmsNorm, Modulation};
+use crate::state::ModelState;
 use crate::vision::VisionAdapter;
 
 /// Батч модели.
@@ -131,11 +143,28 @@ impl SpatialIntel {
         n_iter: Option<usize>,
         cfg: &ModelConfig,
     ) -> Tensor<3> {
-        let (h, w) = self.forward_hidden(tokens, images, n_iter, cfg);
+        self.forward_logits_with_exit(tokens, images, n_iter, cfg, false).0
+    }
+
+    /// Логиты **и** (опционально) логиты exit-гейта `[B, S_text_total, R]`.
+    ///
+    /// `want_exit = true` — тренировочный путь с термом `β · H(exit)` (SPEC,
+    /// Loop Conditioning): гейт считается на каждой итерации и отдаётся наружу.
+    /// `want_exit = false` — инференс: exit-гейт **не считается вовсе**, ни
+    /// одного лишнего узла графа ([`LoopCore::forward_with_exit`]).
+    pub fn forward_logits_with_exit(
+        &self,
+        tokens: Tensor<2, Int>,
+        images: Option<Tensor<4>>,
+        n_iter: Option<usize>,
+        cfg: &ModelConfig,
+        want_exit: bool,
+    ) -> (Tensor<3>, Option<Tensor<3>>) {
+        let (h, w, exits) = self.forward_hidden_with_exit(tokens, images, n_iter, cfg, want_exit);
         // Weight tying: выходная матрица — та же, что у эмбеддинга (SPEC §9:
         // бюджет 30–60M не позволяет держать вторую матрицу vocab×d).
         let w: Tensor<3> = w.transpose().unsqueeze_dim::<3>(0); // [1, d, vocab]
-        h.matmul(w) // [B, S, vocab]
+        (h.matmul(w), exits) // [B, S, vocab]
     }
 
     /// Скрытые состояния **до** проекции в словарь плюс матрица эмбеддинга.
@@ -152,6 +181,22 @@ impl SpatialIntel {
         n_iter: Option<usize>,
         cfg: &ModelConfig,
     ) -> (Tensor<3>, Tensor<2>) {
+        let (h, w, _) = self.forward_hidden_with_exit(tokens, images, n_iter, cfg, false);
+        (h, w)
+    }
+
+    /// [`Self::forward_hidden`] плюс логиты exit-гейта `[B, S_total, R]`.
+    ///
+    /// `exit_logits` — `None` при `want_exit = false`: тогда гейт не считается, и
+    /// в графе нет ни одного узла под него (`β = 0` ⇒ нулевые накладные расходы).
+    pub fn forward_hidden_with_exit(
+        &self,
+        tokens: Tensor<2, Int>,
+        images: Option<Tensor<4>>,
+        n_iter: Option<usize>,
+        cfg: &ModelConfig,
+        want_exit: bool,
+    ) -> (Tensor<3>, Tensor<2>, Option<Tensor<3>>) {
         let [b, _s] = tokens.dims();
         let device = tokens.device();
 
@@ -184,23 +229,109 @@ impl SpatialIntel {
         }
 
         let r = n_iter.unwrap_or_else(|| Self::default_iterations(cfg));
-        let (h_core, exit_logits) = self.core.forward(h, cfg, mask.clone(), history, r);
+        let (h_core, exit_logits) =
+            self.core
+                .forward_with_exit(h, cfg, mask.clone(), history, r, want_exit);
         h = h_core;
-        // exit_logits используются loss-ом регуляризации в `si-train`;
-        // здесь они не нужны (инференс), но факт их наличия фиксируется:
-        debug_assert_eq!(exit_logits.dims()[0], b);
+        if let Some(exits) = &exit_logits {
+            debug_assert_eq!(exits.dims()[0], b);
+            debug_assert_eq!(exits.dims()[2], r);
+        }
 
         for blk in &self.post {
             h = blk.forward(h, cfg, mask.clone(), &[], None);
         }
 
         let h = self.final_norm.forward(h, None);
-        (h, self.embed.weight.val())
+        (h, self.embed.weight.val(), exit_logits)
     }
 
     /// Удобная обёртка над [`Self::forward_logits`].
     pub fn forward(&self, batch: ModelBatch, cfg: &ModelConfig) -> Tensor<3> {
         self.forward_logits(batch.tokens, batch.images, batch.n_iter, cfg)
+    }
+
+    // -----------------------------------------------------------------
+    // Декод-путь: один токен за вызов, состояние переносится между шагами
+    // -----------------------------------------------------------------
+
+    /// Скрытое состояние для **одного** токена (инкрементальный путь).
+    ///
+    /// Это последовательный двойник [`Self::forward_hidden_with_exit`]: тот же
+    /// граф (`embed → pre → core×R → post → final_norm`), но вместо всей
+    /// последовательности на вход приходит один токен, а всё, что зависит от
+    /// прошлого, лежит в [`ModelState`] и обновляется на месте:
+    ///
+    /// * GDN-2-слои — рекуррентный `ssm` + кэши причинной свёртки (размер не
+    ///   зависит от длины контекста);
+    /// * attention-слои — K/V-кэш прошлых позиций;
+    /// * core-блоки — состояние **на итерацию** loop-а (`state.core[r][j]`).
+    ///
+    /// Эквивалентность полному forward-у (в пределах 1e-4 по логитам)
+    /// зафиксирована тестом `tests/decode_equivalence.rs`: decode-путь — это
+    /// оптимизация, а не другая модель.
+    ///
+    /// Изображений здесь нет: визуальный префикс — часть промпта, и его дешевле
+    /// прогнать полным forward-ом один раз (см. `si generate`: картинок у него
+    /// нет вовсе).
+    pub fn forward_hidden_decode(
+        &self,
+        token: Tensor<2, Int>,
+        state: &mut ModelState,
+        n_iter: Option<usize>,
+        cfg: &ModelConfig,
+    ) -> Tensor<3> {
+        let [b, s] = token.dims();
+        assert_eq!(s, 1, "forward_hidden_decode: один токен на вызов");
+        assert!(
+            state.pos < cfg.max_seq_len,
+            "decode: позиция {} вышла за max_seq_len {}",
+            state.pos,
+            cfg.max_seq_len
+        );
+        let pos = state.pos;
+
+        let mut h = self.embed.forward(token); // [B, 1, D]
+
+        // история слоёв для DCA — по текущей позиции (DCA работает по глубине)
+        let mut history: Vec<Tensor<3>> = Vec::with_capacity(cfg.n_layers);
+
+        for (i, blk) in self.pre.iter().enumerate() {
+            h = blk.forward_decode(h, cfg, &history, None, &mut state.pre[i], pos);
+            history.push(h.clone());
+        }
+
+        let r = n_iter.unwrap_or_else(|| Self::default_iterations(cfg));
+        h = self
+            .core
+            .forward_decode(h, cfg, history, r, &mut state.core, pos);
+
+        // post-блоки в полном пути получают пустую историю DCA (см.
+        // `forward_hidden_with_exit`); декод-путь обязан вести себя так же.
+        for (i, blk) in self.post.iter().enumerate() {
+            h = blk.forward_decode(h, cfg, &[], None, &mut state.post[i], pos);
+        }
+
+        state.pos += 1;
+        let _ = b;
+        self.final_norm.forward(h, None)
+    }
+
+    /// Логиты для одного токена: `[B, 1, vocab]` ([`Self::forward_hidden_decode`] + weight tying).
+    ///
+    /// Один вызов = один шаг декода; стоимость шага не зависит от длины уже
+    /// обработанной последовательности (кроме `O(S)` внутри attention-слоёв
+    /// гибрида 3:1).
+    pub fn forward_logits_decode(
+        &self,
+        token: Tensor<2, Int>,
+        state: &mut ModelState,
+        n_iter: Option<usize>,
+        cfg: &ModelConfig,
+    ) -> Tensor<3> {
+        let h = self.forward_hidden_decode(token, state, n_iter, cfg);
+        let w: Tensor<3> = self.embed.weight.val().transpose().unsqueeze_dim::<3>(0);
+        h.matmul(w)
     }
 
     /// Человекочитаемая сводка архитектуры (для логов запуска).
@@ -379,10 +510,12 @@ pub fn estimate_params(cfg: &ModelConfig) -> ParamSummary {
 //
 // * `Recompute::None` идёт по прежнему пути ([`SpatialIntel::forward_logits`]):
 //   ни одного лишнего умножения, ни одного лишнего узла графа.
-// * `exit_logits` (exit-гейт) в рекомпьют-путь не входят: их не возвращает
-//   `forward_logits`, лосс от них не зависит (см. `si-train::trainer`), поэтому
-//   ни выход, ни градиенты параметров от этого не меняются — в обоих путях у
-//   `exit_gate` градиента нет.
+// * exit-гейт входит в план **только** когда запрошен терм `β · H(exit)`
+//   ([`SpatialIntel::forward_backward_recompute_with_exit`], `β > 0`): на
+//   итерацию появляется один сегмент [`StageKind::Exit`] (`d → 1`), исполняемый
+//   в pass-2 на уже сохранённой границе хвоста. При `β = 0` (и в CE-вариантах
+//   без exit) план, значения и градиенты **побитово** прежние — в обоих путях у
+//   `exit_gate` градиента нет, и это проверяют тесты эквивалентности ниже.
 
 /// Слот `scale` AdaLN-модуляции в выходе сегмента модуляции.
 const SLOT_SCALE: usize = 0;
@@ -463,6 +596,13 @@ enum StageKind {
     Core { iter: usize, block: usize },
     /// Хвост итерации `iter`: post-norm + history state.
     Tail(usize),
+    /// Логит exit-гейта после итерации `iter` ([`LoopCore::exit_logit`]).
+    ///
+    /// Сегмент появляется в плане **только** при `β > 0`
+    /// (`si_core::config::LoopConfig::exit_entropy_weight`): при выключенном
+    /// терме `β · H(exit)` ни одного узла под гейт не строится, и план сегментов
+    /// совпадает с прежним (это же проверяют тесты эквивалентности `Recompute::None`).
+    Exit(usize),
     /// final-norm + tied lm_head.
     Head,
 }
@@ -890,7 +1030,69 @@ impl SpatialIntel {
     where
         L: FnOnce(Tensor<3>) -> Tensor<1>,
     {
-        self.recompute_core(tokens, images, n_iter, cfg, policy, false, loss)
+        self.recompute_core(
+            tokens,
+            images,
+            n_iter,
+            cfg,
+            policy,
+            false,
+            loss,
+            None::<fn(Tensor<3>) -> Tensor<1>>,
+        )
+    }
+
+    /// [`Self::forward_backward_recompute`] плюс терм `β · H(exit)`
+    /// (SPEC, Loop Conditioning).
+    ///
+    /// `exit_loss` получает логиты гейта `[B, S, R]` (ось `R` — итерации, тот же
+    /// порядок, что у обычного forward-а) и обязан вернуть **скаляр** терма.
+    /// Математика энтропии живёт в `si-train` (`loss_ce::exit_entropy_penalty`),
+    /// а `si-model` отвечает только за то, чтобы логиты пришли на графе.
+    ///
+    /// Возвращаемое значение — `CE + β·H` (ровно то, что печатается и проверяется
+    /// на конечность в тренере).
+    ///
+    /// ## Граф и рекомпьют
+    ///
+    /// Терм **не** добавляет блоков в план: на итерацию в плане появляется один
+    /// сегмент `Exit` (линейный слой `d → 1` на `[B,S,1]`), который исполняется
+    /// в pass-2 на границе хвоста итерации. Поэтому:
+    /// * пик памяти не зависит от `R` (границы `[B,S,d]` уже сохранены планом);
+    /// * `∂H/∂h_r` маршрутизируется в слот хвоста итерации `r` — дальше обычный
+    ///   проход по сегментам доносит его до параметров так же, как градиент CE,
+    ///   то есть градиенты остаются **точными**, а не «только по exit_gate».
+    ///
+    /// Как и в CE-пути, суррогатный backward каждого сегмента отдельный:
+    /// `β·H` — второй независимый `backward` (в 0.22 нет `retain_graph`).
+    // 8 аргументов: те же 6, что у `forward_backward_recompute`, плюс `loss` и
+    // `exit_loss`. Собирать их в структуру ради clippy здесь хуже: вызов стал бы
+    // двухшаговым, а `FnOnce`-замыкания всё равно живут только в нём.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_backward_recompute_with_exit<L, E>(
+        &self,
+        tokens: Tensor<2, Int>,
+        images: Option<Tensor<4>>,
+        n_iter: Option<usize>,
+        cfg: &ModelConfig,
+        policy: Recompute,
+        loss: L,
+        exit_loss: E,
+    ) -> (f32, GradientsParams)
+    where
+        L: FnOnce(Tensor<3>) -> Tensor<1>,
+        E: FnOnce(Tensor<3>) -> Tensor<1>,
+    {
+        self.recompute_core(
+            tokens,
+            images,
+            n_iter,
+            cfg,
+            policy,
+            false,
+            loss,
+            Some(exit_loss),
+        )
     }
 
     /// То же, но голова отдаёт **скрытое состояние** (без проекции в словарь),
@@ -912,15 +1114,53 @@ impl SpatialIntel {
         L: FnOnce(Tensor<3>, Tensor<2>) -> Tensor<1>,
     {
         let weight = self.embed.weight.val();
-        self.recompute_core(tokens, images, n_iter, cfg, policy, true, move |head_out| {
-            loss(head_out, weight)
-        })
+        self.recompute_core(
+            tokens,
+            images,
+            n_iter,
+            cfg,
+            policy,
+            true,
+            move |head_out| loss(head_out, weight),
+            None::<fn(Tensor<3>) -> Tensor<1>>,
+        )
     }
 
-    /// Общее тело обоих публичных вариантов: `head_hidden` выбирает, что
-    /// возвращает голова (логиты или скрытое состояние).
+    /// То же плюс терм `β · H(exit)` — см.
+    /// [`Self::forward_backward_recompute_with_exit`].
     #[allow(clippy::too_many_arguments)]
-    fn recompute_core<L>(
+    pub fn forward_backward_recompute_hidden_with_exit<L, E>(
+        &self,
+        tokens: Tensor<2, Int>,
+        images: Option<Tensor<4>>,
+        n_iter: Option<usize>,
+        cfg: &ModelConfig,
+        policy: Recompute,
+        loss: L,
+        exit_loss: E,
+    ) -> (f32, GradientsParams)
+    where
+        L: FnOnce(Tensor<3>, Tensor<2>) -> Tensor<1>,
+        E: FnOnce(Tensor<3>) -> Tensor<1>,
+    {
+        let weight = self.embed.weight.val();
+        self.recompute_core(
+            tokens,
+            images,
+            n_iter,
+            cfg,
+            policy,
+            true,
+            move |head_out| loss(head_out, weight),
+            Some(exit_loss),
+        )
+    }
+
+    /// Общее тело публичных вариантов: `head_hidden` выбирает, что возвращает
+    /// голова (логиты или скрытое состояние), `exit_loss` — считать ли терм
+    /// `β · H(exit)` (`None` — не считать вовсе, ни одного лишнего узла графа).
+    #[allow(clippy::too_many_arguments)]
+    fn recompute_core<L, E>(
         &self,
         tokens: Tensor<2, Int>,
         images: Option<Tensor<4>>,
@@ -929,19 +1169,46 @@ impl SpatialIntel {
         policy: Recompute,
         head_hidden: bool,
         loss: L,
+        exit_loss: Option<E>,
     ) -> (f32, GradientsParams)
     where
         L: FnOnce(Tensor<3>) -> Tensor<1>,
+        E: FnOnce(Tensor<3>) -> Tensor<1>,
     {
+        let want_exit = exit_loss.is_some();
         let Some(granularity) = Self::granularity(policy) else {
-            let out = if head_hidden {
-                self.forward_hidden(tokens, images, n_iter, cfg).0
+            // `Recompute::None` — один граф на всё: `L = CE + β·H(exit)`.
+            // Терм входит в **тот же** `backward`, а значение складывается из
+            // двух скаляров так же, как в рекомпьют-пути (иначе `f32`-сумма
+            // двух readback-ов и readback суммы могли бы разойтись в последнем
+            // бите — а именно побитовое равенство проверяют тесты
+            // эквивалентности путей).
+            let (out, exits) = if head_hidden {
+                let (hidden, _, exits) =
+                    self.forward_hidden_with_exit(tokens, images, n_iter, cfg, want_exit);
+                (hidden, exits)
             } else {
-                self.forward_logits(tokens, images, n_iter, cfg)
+                let (logits, exits) =
+                    self.forward_logits_with_exit(tokens, images, n_iter, cfg, want_exit);
+                (logits, exits)
             };
-            let loss = loss(out);
-            let value = read_scalar(&loss);
-            return (value, GradientsParams::from_grads(loss.backward(), self));
+            let ce = loss(out);
+            let value = read_scalar(&ce);
+            let total = match exit_loss {
+                Some(exit_loss) => {
+                    let exits = exits.expect(
+                        "want_exit = true: модель обязана вернуть логиты exit-гейта",
+                    );
+                    let term = exit_loss(exits);
+                    let exit_value = read_scalar(&term);
+                    return (
+                        value + exit_value,
+                        GradientsParams::from_grads((ce + term).backward(), self),
+                    );
+                }
+                None => ce,
+            };
+            return (value, GradientsParams::from_grads(total.backward(), self));
         };
 
         let r = n_iter.unwrap_or_else(|| Self::default_iterations(cfg));
@@ -949,7 +1216,7 @@ impl SpatialIntel {
         // pass-1: forward без графа (`valid()` — параметры вне автодиффа).
         let cache = self
             .valid()
-            .record_stages(tokens, images, r, cfg, granularity);
+            .record_stages(tokens, images, r, cfg, granularity, want_exit);
 
         // pass-2: хвост (final-norm + голова) и сам лосс — один граф: он даёт
         // `∂L/∂logits` и `∂L/∂h` для последнего сегмента.
@@ -979,6 +1246,18 @@ impl SpatialIntel {
             .map(|stage| vec![None; stage.slots])
             .collect();
         route_grad(&mut pending, head_input.from, g_head);
+
+        // ---- терм `β · H(exit)` (SPEC, Loop Conditioning) --------------------
+        // Считается **до** прохода по сегментам: `∂H/∂h_r` попадает в
+        // `pending[хвост итерации r]`, и дальше обычный backward доносит его до
+        // всех параметров ниже, в том числе через `prev`/`prev2` и историю DCA.
+        let exit_value = match exit_loss {
+            Some(exit_loss) => {
+                self.exit_term(&cache, cfg, &mask, exit_loss, &mut pending, &mut acc)
+            }
+            None => 0.0,
+        };
+        let value = value + exit_value;
 
         // Обратный проход по сегментам: у каждого свой граф и свой `backward`.
         for idx in (0..head).rev() {
@@ -1060,6 +1339,78 @@ impl SpatialIntel {
         }
 
         (value, acc)
+    }
+
+    /// Терм `β · H(exit)` в рекомпьют-пути: граф, значение и маршрутизация
+    /// `∂H/∂h_r` на плечи сегментов.
+    ///
+    /// Шаги:
+    /// 1. собираем все сегменты [`StageKind::Exit`] **в порядке итераций** —
+    ///    ось `R` распределения выхода обязана совпадать с обычным forward-ом;
+    /// 2. на границе хвоста каждой итерации ставим лист с `require_grad` и
+    ///    прогоняем сегмент через [`Self::run_stage`] (тот же код, что в pass-1 —
+    ///    требование `hderiv`), получая `[B,S,1]` на графе;
+    /// 3. `cat → [B,S,R]`, терм считает вызывающий (энтропия — в `si-train`),
+    ///    один `backward` на весь терм: энтропия связывает итерации, по
+    ///    сегментам её разрезать нельзя;
+    /// 4. `∂H/∂h_r` уходит в слот `0` производителя хвоста итерации `r`,
+    ///    градиенты `exit_gate` — в общий аккумулятор.
+    ///
+    /// Возвращает значение терма (`f32`) — его прибавляет к лоссу вызывающий.
+    #[allow(clippy::too_many_arguments)]
+    fn exit_term<E>(
+        &self,
+        cache: &StageCache,
+        cfg: &ModelConfig,
+        mask: &Tensor<4, Bool>,
+        exit_loss: E,
+        pending: &mut [Vec<Option<Tensor<3>>>],
+        acc: &mut GradientsParams,
+    ) -> f32
+    where
+        E: FnOnce(Tensor<3>) -> Tensor<1>,
+    {
+        let exits: Vec<usize> = cache
+            .stages
+            .iter()
+            .enumerate()
+            .filter(|(_, stage)| matches!(stage.kind, StageKind::Exit(_)))
+            .map(|(idx, _)| idx)
+            .collect();
+        if exits.is_empty() {
+            // Loop выключен (`R = 0`): распределения выхода не существует.
+            return 0.0;
+        }
+
+        let mut logits: Vec<Tensor<3>> = Vec::with_capacity(exits.len());
+        let mut leaves: Vec<Tensor<3>> = Vec::with_capacity(exits.len());
+        let mut owners: Vec<Option<Producer>> = Vec::with_capacity(exits.len());
+        for idx in exits {
+            let stage = &cache.stages[idx];
+            let input = stage
+                .inputs
+                .first()
+                .expect("у exit-сегмента обязан быть вход");
+            let leaf = gradient_leaf(&input.value);
+            let mut ctx = StageCtx::base(cache.batch, Some(mask));
+            ctx.put(InputRole::Hidden, leaf.clone());
+            let out = self.run_stage(stage.kind, cfg, &mut ctx).into_hidden();
+            logits.push(out);
+            leaves.push(leaf);
+            owners.push(input.from);
+        }
+
+        // `[B, S, R]`: ось 2 — итерации (как в `LoopCore::forward`).
+        let term = exit_loss(Tensor::cat(logits, 2));
+        let value = read_scalar(&term);
+        let mut grads = term.backward();
+
+        for (leaf, from) in leaves.iter().zip(owners) {
+            route_grad(pending, from, leaf.grad(&grads));
+        }
+        let fresh = GradientsParams::from_module(&mut grads, self);
+        merge_grads(acc, fresh, self);
+        value
     }
 
     /// Причинная маска на том же устройстве, что и параметры модели.
@@ -1152,6 +1503,12 @@ impl SpatialIntel {
                 );
                 StageOut::hidden(x)
             }
+            StageKind::Exit(_) => {
+                // Единственная реализация гейта — `LoopCore::exit_logit` (тот же
+                // код, что в обычном forward-е): `[B,S,D] → [B,S,1]`.
+                let x = need(&mut ctx.hidden, "hidden (exit)");
+                StageOut::hidden(self.core.exit_logit(x))
+            }
             StageKind::Head => {
                 let x = need(&mut ctx.hidden, "hidden (head)");
                 let h = self.final_norm.forward(x, None);
@@ -1179,6 +1536,7 @@ impl SpatialIntel {
         n_iter: usize,
         cfg: &ModelConfig,
         granularity: Granularity,
+        want_exit: bool,
     ) -> StageCache {
         let [batch, _s] = tokens.dims();
         let mut stages: Vec<Stage> = Vec::new();
@@ -1321,6 +1679,21 @@ impl SpatialIntel {
             ));
             cur = x;
             cur_from = x_from;
+
+            // Exit-гейт итерации — только когда терм `β·H(exit)` включён.
+            //
+            // Сегмент **регистрируется**, но не исполняется (как и голова): его
+            // вход — ровно граница хвоста итерации, то есть значение, к которому
+            // применяется гейт. Значения pass-1 нужны только для того, чтобы
+            // pass-2 мог построить граф терма на тех же числах (`hderiv`:
+            // один вычислительный путь — `run_stage(StageKind::Exit)`).
+            if want_exit {
+                stages.push(Stage {
+                    kind: StageKind::Exit(iter),
+                    inputs: vec![hidden_input(&cur, cur_from)],
+                    slots: 1,
+                });
+            }
         }
 
         // --- post-блоки и голова --------------------------------------------
@@ -1544,6 +1917,164 @@ mod tests {
                     value
                 );
             }
+        }
+    }
+
+    /// Веса exit-терма `[B, S, R]` — линейный суррогат `⟨exit_logits, w⟩`.
+    ///
+    /// Терм энтропии проверяется в `si-train` (там живёт его математика); здесь
+    /// важно ровно одно: **граф** exit-гейта проходит через рекомпьют так же,
+    /// как через обычный forward — с теми же значениями и градиентами.
+    fn exit_weights(
+        batch: usize,
+        seq: usize,
+        iters: usize,
+        device: &Device,
+    ) -> Tensor<3> {
+        let mut data = vec![0.0f32; batch * seq * iters];
+        // Разные веса по итерациям: если бы `∂/∂h_r` маршрутизировался не туда
+        // (например, всем итерациям достался градиент последней), это было бы
+        // видно как расхождение, а не как «всё ноль».
+        for (i, value) in data.iter_mut().enumerate() {
+            *value = 0.25 + (i % iters) as f32;
+        }
+        Tensor::from_data(TensorData::new(data, [batch, seq, iters]), device)
+    }
+
+    /// Exit-гейт не меняет скрытое состояние и не ломает `Recompute::None`.
+    ///
+    /// `want_exit = false` — гейт не считается вовсе (`None`), а логиты
+    /// совпадают с `want_exit = true` **побитово**: гейт читает выход итерации,
+    /// но не влияет на него.
+    #[test]
+    fn exit_gate_does_not_change_logits() {
+        let cfg = recompute_test_cfg();
+        cfg.validate().expect("тестовая конфигурация обязана быть валидной");
+        let device = Device::flex();
+        let model = SpatialIntel::init(&cfg, &device);
+        let tokens = Tensor::<2, Int>::from_ints([[1i32, 2, 3, 4, 5, 6, 7, 8]], &device);
+
+        let (plain, no_exit) =
+            model.forward_logits_with_exit(tokens.clone(), None, None, &cfg, false);
+        assert!(no_exit.is_none(), "при want_exit = false логиты гейта не считаются");
+        let (with_exit, exits) =
+            model.forward_logits_with_exit(tokens, None, None, &cfg, true);
+        let exits = exits.expect("при want_exit = true логиты гейта обязаны быть");
+        assert_eq!(
+            exits.dims(),
+            [1, 8, cfg.rec.n_iter_train],
+            "форма логитов гейта [B, S, R]"
+        );
+        assert_eq!(
+            plain.into_data().bytes(),
+            with_exit.into_data().bytes(),
+            "exit-гейт не имеет права менять скрытое состояние"
+        );
+    }
+
+    /// Градиенты **всех** параметров (включая `exit_gate`) совпадают у
+    /// `Recompute::None` и сегментного рекомпьюта при включённом терме
+    /// `loss(exit_logits)`.
+    ///
+    /// Это и есть проверка «exit-гейт не ломает рекомпьют-путь»: сегменты
+    /// `Exit` появляются в плане, но `∂/∂h_r` маршрутизируется в хвост итерации
+    /// `r`, поэтому градиент скрытых состояний (и всех параметров ниже) остаётся
+    /// точным, а не «только по весам гейта».
+    ///
+    /// ## Допуск `1e-5`, а не `1e-6` (измерено в этом дереве)
+    ///
+    /// Терм `loss(exit_logits)` добавляет вершине `h_r` **второго** потребителя
+    /// градиента. В обычном пути оба вклада накапливаются в одном сквозном
+    /// `backward`, в рекомпьют-пути — приходят из разных вызовов `backward` и
+    /// складываются как тензоры, то есть в другом порядке. При `max|∇θ| ≈ 7e8`
+    /// (единица последнего разряда f32 там ≈ 64) это даёт `max_abs ≈ 1e3`, или
+    /// `rel ≈ 1.1e-6…2.5e-6` на 5 прогонах. Что это именно порядок сложения, а
+    /// не потеря вклада, показывает контрольный замер: если обнулить CE-часть и
+    /// оставить градиент **только** от exit-терма, пути сходятся с `rel ≈ 1e-8`
+    /// при 81 из 84 побитово равных параметрах. Допуск `1e-5` держит запас ~4×
+    /// над шумом, оставаясь на 4 порядка строже любой реальной ошибки
+    /// маршрутизации (`rel` порядка единицы), а градиент самих весов гейта ниже
+    /// по-прежнему сверяется **побитово**.
+    #[test]
+    fn recompute_gradients_match_plain_with_exit_gate() {
+        // Шумовая база f32 при двух потребителях `h_r` (см. докстринг выше).
+        const REL_TOL: f64 = 1e-5;
+        let cfg = recompute_test_cfg();
+        cfg.validate().expect("тестовая конфигурация обязана быть валидной");
+        let device = Device::flex().autodiff();
+        let mut model = SpatialIntel::init(&cfg, &device);
+        // `exit_gate` по умолчанию инициализирован нулями (`Initializer::Zeros`):
+        // тогда `β·H(exit)` тождественно `0 · ln R`, и тест проверял бы «0 == 0».
+        // Подставляем ненулевые веса — только так видно маршрутизацию `∂H/∂h_r`.
+        let d = cfg.d_model;
+        let mut gate = Vec::with_capacity(d);
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..d {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            gate.push(((state >> 40) as f32 / 16.0) - 1.0);
+        }
+        // Раскладка весов `Linear` в 0.22 — `[d_in, d_out]`, у гейта `[d, 1]`.
+        model.core.exit_gate.weight = Param::from_tensor(Tensor::<2>::from_data(
+            TensorData::new(gate, [d, 1]),
+            &device,
+        ));
+        let tokens = Tensor::<2, Int>::from_ints([[1i32, 2, 3, 4, 5, 6, 7, 8]], &device);
+        let weights = loss_weights(1, 8, cfg.vocab_size, LossWeights::Random, &device);
+        let w_exit = exit_weights(1, 8, cfg.rec.n_iter_train, &device);
+
+        for policy in [Recompute::EveryIteration, Recompute::LoopOnly] {
+            let (loss_plain, grads_plain) = model.forward_backward_recompute_with_exit(
+                tokens.clone(),
+                None,
+                None,
+                &cfg,
+                Recompute::None,
+                |logits| linear_loss(logits, weights.clone()),
+                |exits| (exits * w_exit.clone()).sum(),
+            );
+            let (loss, grads) = model.forward_backward_recompute_with_exit(
+                tokens.clone(),
+                None,
+                None,
+                &cfg,
+                policy,
+                |logits| linear_loss(logits, weights.clone()),
+                |exits| (exits * w_exit.clone()).sum(),
+            );
+            assert_eq!(
+                loss_plain.to_bits(),
+                loss.to_bits(),
+                "{policy:?}: значение лосса с exit-термом не совпало побитово"
+            );
+            let diff = compare_gradients(&model, &grads_plain, &grads);
+            assert!(
+                diff.within(REL_TOL),
+                "{policy:?}: градиенты с exit-термом разошлись: rel = {:.3e}, abs = {:.3e}, \
+                 расхождений в наборе параметров {} (сверено {})",
+                diff.max_rel,
+                diff.max_abs,
+                diff.presence_mismatch,
+                diff.compared
+            );
+            // Градиент самих весов гейта: ненулевой и совпадает у обоих путей.
+            let gate = |g: &GradientsParams| -> Vec<f32> {
+                g.get::<2>(model.core.exit_gate.weight.id)
+                    .expect("у exit_gate обязан быть градиент")
+                    .into_data()
+                    .try_to_vec_as::<f32>()
+                    .expect("чтение градиента exit_gate")
+            };
+            let (g_plain, g_recompute) = (gate(&grads_plain), gate(&grads));
+            assert!(
+                g_plain.iter().any(|v| *v != 0.0 && v.is_finite()),
+                "градиент exit_gate нулевой/нефинитный в обычном пути: {g_plain:?}"
+            );
+            assert_eq!(
+                g_plain, g_recompute,
+                "{policy:?}: градиент exit_gate разошёлся между путями"
+            );
         }
     }
 

@@ -828,6 +828,42 @@ impl BBox3 {
 }
 
 // ---------------------------------------------------------------------------
+// Видимость объектов в кадре
+// ---------------------------------------------------------------------------
+
+/// Признак видимости объекта в отрендеренном кадре.
+///
+/// «Видим» = **объект даёт хотя бы один пиксель** в кадре. Ни требование
+/// «все восемь углов AABB в кадре», ни «не перекрыт целиком» больше не
+/// участвуют: объект, срезанный краем кадра, на картинке есть, и вопрос
+/// «сколько объектов видно» обязан считать его видимым.
+///
+/// Считается аналитической растеризацией примитивов
+/// ([`crate::blender::raster::derive_visibility`]) и **проверяется по
+/// instance-маске реального рендера** ([`crate::blender::validate`]):
+/// расхождение — это отбраковка сцены, а не «повод поправить метку молча».
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ObjectVisibility {
+    /// Идентификатор объекта.
+    pub object_id: u32,
+    /// Объект даёт пиксели внутри кадра (не «целиком в кадре»).
+    pub in_frame: bool,
+    /// Доля видимого силуэта `visible_px / silhouette_px`, `[0, 1]`.
+    ///
+    /// Частичная видимость выражается числом: `0` — перекрыт целиком, `1` —
+    /// виден весь силуэт.
+    pub visible_fraction: f64,
+    /// `visible_px > 0`: объект присутствует в изображении.
+    pub visible: bool,
+    /// Пиксели, где этот объект ближе всех (`0` — не видно).
+    #[serde(default)]
+    pub visible_px: u32,
+    /// Пиксели силуэта без учёта перекрытий (`0` — объект вне кадра).
+    #[serde(default)]
+    pub silhouette_px: u32,
+}
+
+// ---------------------------------------------------------------------------
 // Отношения
 // ---------------------------------------------------------------------------
 
@@ -1205,6 +1241,13 @@ pub struct SceneGroundTruth {
     pub bboxes: Vec<BBox3>,
     /// Идентификаторы, видимые в instance-маске.
     pub instance_ids: Vec<u32>,
+    /// Признак видимости по каждому объекту (в кадре и не перекрыт целиком).
+    ///
+    /// Именно на него опираются вопросы «сколько объектов» и «что закрывает
+    /// что»: считать по всем объектам сцены нельзя — полностью перекрытый
+    /// объект на картинке не виден, и ответ противоречил бы изображению.
+    #[serde(default)]
+    pub visibility: Vec<ObjectVisibility>,
     /// Отношения между объектами.
     #[serde(default)]
     pub relationships: Vec<Relationship>,
@@ -1307,6 +1350,38 @@ impl SceneGroundTruth {
             .iter()
             .filter(|b| self.instance_ids.contains(&b.object_id))
             .collect()
+    }
+
+    /// Идентификаторы видимых объектов — единственный источник счёта для QA.
+    ///
+    /// Приоритет источников: явный признак [`ObjectVisibility`] (его пишет
+    /// [`crate::blender::SceneSpec::ground_truth`]), затем `instance_ids`
+    /// (маска), затем все боксы — чтобы GT без признака видимости (например,
+    /// собранный тестом или старым пайплайном) не терял вопросы целиком.
+    pub fn visible_ids(&self) -> Vec<u32> {
+        if !self.visibility.is_empty() {
+            let mut ids: Vec<u32> = self
+                .visibility
+                .iter()
+                .filter(|v| v.visible)
+                .map(|v| v.object_id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        } else if !self.instance_ids.is_empty() {
+            let mut ids = self.instance_ids.clone();
+            ids.sort_unstable();
+            ids
+        } else {
+            let mut ids: Vec<u32> = self.bboxes.iter().map(|b| b.object_id).collect();
+            ids.sort_unstable();
+            ids
+        }
+    }
+
+    /// Видим ли объект `id` (см. [`Self::visible_ids`]).
+    pub fn is_visible(&self, id: u32) -> bool {
+        self.visible_ids().contains(&id)
     }
 }
 

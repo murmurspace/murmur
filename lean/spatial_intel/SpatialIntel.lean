@@ -11,3 +11,4 @@ import SpatialIntel.CE
 import SpatialIntel.SolveTril
 import SpatialIntel.FpBounds
 import SpatialIntel.MainTheorem
+import SpatialIntel.SmoothClamp

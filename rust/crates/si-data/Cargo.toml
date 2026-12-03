@@ -16,6 +16,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true }
 tokenizers = { workspace = true }
+# Чтение instance-маски и глубины из EXR, который пишет Blender: без этого
+# валидатор QA по картинке невозможен (см. `blender::exr`, `blender::validate`).
+exr = { workspace = true }
 
 [features]
 default = []

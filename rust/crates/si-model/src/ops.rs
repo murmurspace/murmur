@@ -32,6 +32,7 @@
 //! `Self`), и пока реализован единственным носителем [`CpuReference`].
 
 use burn::prelude::*;
+use burn::tensor::DType;
 
 /// Операции, которые в быстром пути заменяются fused-ядрами (`si-kernels`).
 ///
@@ -99,18 +100,23 @@ pub fn solve_tril(n: Tensor<4>) -> Tensor<4> {
     Tensor::from_data(data, &device)
 }
 
-/// Эталон/медленный путь: `T = Σ_{l < C} (−N)^l` прямой тензорной суммой.
+/// Эталон/медленный путь: `T = Σ_{l < C} (−N)^l` прямой тензорной суммой
+/// **в f32** в dtype входа.
 ///
 /// Пишется ровно так, как доказывает нильпотентность Lean: `N^C = 0`, значит
-/// серия обрывается на `l = C − 1`. Используется как (а) рабочее тело
-/// `chunkwise::solve_unit_lower` без фичи `fused`, (б) эталон в тестах сверки
-/// путей.
+/// серия обрывается на `l = C − 1`. На f32-входах этот путь **неустойчив**:
+/// `cubek-matmul` для f32 сам включает TF32 (10 бит мантиссы вместо 24), а ряд
+/// усиливает эту ошибку на 1e4–1e5 (`|T| ≈ 11.7` вместо `1.000`) — это и была
+/// причина ночных `NaN`. Оставлен как эталон «как было» и для теста
+/// `tf32_emulation_breaks_series_not_substitution`; рабочий путь —
+/// [`solve_tril_series_f64`] либо `chunkwise::solve_unit_lower`.
 pub fn solve_tril_series(n: Tensor<4>) -> Tensor<4> {
     let [b, h, c, c2] = n.dims();
     assert_eq!(c, c2, "solve_tril_series: матрица должна быть квадратной");
     let device = n.device();
+    let dtype = n.dtype();
 
-    let identity = eye(c, &device).expand([b, h, c, c]);
+    let identity = eye(c, &device, dtype).expand([b, h, c, c]);
     let neg = n.neg();
 
     let mut term = identity.clone();
@@ -122,13 +128,51 @@ pub fn solve_tril_series(n: Tensor<4>) -> Tensor<4> {
     acc
 }
 
-/// Единичная матрица `[1, 1, C, C]` в float-типе по умолчанию.
-fn eye(c: usize, device: &Device) -> Tensor<4> {
+/// `T = Σ_{l < C} (−N)^l` с **накоплением в f64**, результат — в dtype входа.
+///
+/// Гипотеза, которую этот путь проверяет: неточность ряда вызвана не формулой
+/// `Σ(−N)^l`, а f32-матмулами, где cubek подменяет тип на TF32. В f64 TF32 не
+/// включается (`adjust_dtypes` трогает только f32/flex32), поэтому форма серии
+/// сохраняется целиком, а ошибка не усиливается.
+///
+/// Стоимость: как у f32-ряда — `C − 1` матмулов `[B,H,C,C]×[B,H,C,C]`, без
+/// чтения на хост (в отличие от [`solve_tril`] под фичей `fused`) и без
+/// последовательных `slice_assign` (в отличие от подстановки). Граф автодиффа
+/// в f64 вдвое тяжелее по памяти на этих узлах, но узлы — `C × C`, а не
+/// `C × (dK + dV)`.
+pub fn solve_tril_series_f64(n: Tensor<4>) -> Tensor<4> {
+    let [b, h, c, c2] = n.dims();
+    assert_eq!(c, c2, "solve_tril_series_f64: матрица должна быть квадратной");
+    let device = n.device();
+    let out_dtype = n.dtype();
+
+    let n64 = n.cast(DType::F64);
+    let identity = eye(c, &device, DType::F64).expand([b, h, c, c]);
+    let neg = n64.neg();
+
+    let mut term = identity.clone();
+    let mut acc = identity;
+    for _ in 1..c {
+        term = term.matmul(neg.clone());
+        acc = acc + term.clone();
+    }
+
+    // Обратно в dtype входа: state GDN-2 всегда f32, f64 живёт только внутри.
+    acc.cast(out_dtype)
+}
+
+/// Единичная матрица `[1, 1, C, C]` в заданном dtype.
+///
+/// Строится всегда в `f32` и **кастуется** к `dtype`: `Tensor::from_data` на
+/// `Flex`-устройстве приводит данные к float-типу по умолчанию (f32), поэтому
+/// `TensorData::new(Vec<f64>, …)` не даёт f64-тензор. `cast` f32→f64 для
+/// единиц и нулей точен.
+fn eye(c: usize, device: &Device, dtype: DType) -> Tensor<4> {
     let mut data = vec![0.0f32; c * c];
     for i in 0..c {
         data[i * c + i] = 1.0;
     }
-    Tensor::<4>::from_data(TensorData::new(data, [1, 1, c, c]), device)
+    Tensor::<4>::from_data(TensorData::new(data, [1, 1, c, c]), device).cast(dtype)
 }
 
 #[cfg(all(test, feature = "fused"))]

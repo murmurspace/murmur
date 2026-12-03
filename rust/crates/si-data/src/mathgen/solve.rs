@@ -6,10 +6,10 @@
 //! генератор построил задачу.
 
 use super::exact::{Rational, integer_sqrt};
-use super::helpers::{components, exact, integer, reals, scalar};
+use super::helpers::{components, exact, integer, scalar};
 use super::problems::{
     LinearKind, LinearProblem, PlaneKind, PlaneProblem, SolidKind, SolidProblem, TrigKind,
-    TrigProblem, VectorKind, VectorProblem, fmt_i128_triple, fmt_vec_r,
+    TrigProblem, VectorKind, VectorProblem, fmt_i128_triple, fmt_term, fmt_vec_r,
 };
 use super::{Solved, fmt_r};
 use crate::error::{DataError, Result};
@@ -210,54 +210,79 @@ pub(crate) fn solve_vector(p: &VectorProblem) -> Result<Solved> {
 pub(crate) fn solve_trig(p: &TrigProblem) -> Result<Solved> {
     match p.kind {
         TrigKind::SinCos => {
+            // Точные значения берутся из таблицы «школьных» углов; выражение
+            // `a·sin θ + b·cos θ` проверяется численно (погрешность — только
+            // округление последнего знака), а каждый шаг показывает, откуда
+            // взялось слагаемое.
             let (sin_v, sin_sym) = special_sin(p.angle_deg).ok_or_else(|| {
                 DataError::MathGen(format!(
-                    "угол {}° не даёт точного sin/cos из таблицы",
+                    "angle {}° has no exact sin/cos value in the table",
                     p.angle_deg
                 ))
             })?;
             let (cos_v, cos_sym) = special_cos(p.angle_deg).ok_or_else(|| {
                 DataError::MathGen(format!(
-                    "угол {}° не даёт точного cos из таблицы",
+                    "angle {}° has no exact cos value in the table",
                     p.angle_deg
                 ))
             })?;
+            let (a, b) = (p.a, p.b);
+            let value = a as f64 * sin_v + b as f64 * cos_v;
+            let (term, deg) = (fmt_term(b), p.angle_deg);
             Ok(Solved {
-                target: "sin, cos".into(),
+                target: format!("{a}·sin({deg}°) {term}·cos({deg}°)"),
                 answer: format!(
-                    "sin({}) = {sin_sym} ≈ {sin_v:.6}; cos({}) = {cos_sym} ≈ {cos_v:.6}",
-                    p.angle_deg, p.angle_deg
+                    "{a}·sin({deg}°) {term}·cos({deg}°) = {a}·({sin_sym}) {term}·({cos_sym}) ≈ \
+                     {value:.6}"
                 ),
-                value: reals(vec![sin_v, cos_v], 1e-9),
+                value: scalar(value, 1e-9),
                 steps: vec![
-                    format!("угол {}° приводим к первой четверти", p.angle_deg),
-                    format!("sin = {sin_sym}, cos = {cos_sym}"),
+                    format!("sin({deg}°) = {sin_sym} ≈ {sin_v:.6}"),
+                    format!("cos({deg}°) = {cos_sym} ≈ {cos_v:.6}"),
+                    format!("{a}·({sin_sym}) {term}·({cos_sym}) ≈ {value:.6}"),
                 ],
-                formulas: vec!["sin²x + cos²x = 1".into()],
+                formulas: vec![
+                    "sin²x + cos²x = 1".into(),
+                    "exact sin/cos at 30°, 45°, 60° and the symmetric angles".into(),
+                ],
                 units: None,
             })
         }
 
         TrigKind::Tan => {
-            let (sin_v, sin_sym) = special_sin(p.angle_deg)
-                .ok_or_else(|| DataError::MathGen(format!("tan {}° не из таблицы", p.angle_deg)))?;
-            let (cos_v, cos_sym) = special_cos(p.angle_deg)
-                .ok_or_else(|| DataError::MathGen(format!("tan {}° не из таблицы", p.angle_deg)))?;
+            let (sin_v, sin_sym) = special_sin(p.angle_deg).ok_or_else(|| {
+                DataError::MathGen(format!(
+                    "tan {}° is not in the exact-value table",
+                    p.angle_deg
+                ))
+            })?;
+            let (cos_v, cos_sym) = special_cos(p.angle_deg).ok_or_else(|| {
+                DataError::MathGen(format!(
+                    "tan {}° is not in the exact-value table",
+                    p.angle_deg
+                ))
+            })?;
             if cos_v.abs() < 1e-12 {
                 return Err(DataError::MathGen(format!(
-                    "tan {}° не определён (cos = 0)",
+                    "tan {}° is undefined (cos = 0)",
                     p.angle_deg
                 )));
             }
             let tan_v = sin_v / cos_v;
+            let (a, b) = (p.a, p.b);
+            let value = a as f64 * tan_v + b as f64;
+            let (term, deg) = (fmt_term(b), p.angle_deg);
             Ok(Solved {
-                target: "tan".into(),
-                answer: format!("tan({}) = {sin_sym} / {cos_sym} ≈ {tan_v:.6}", p.angle_deg),
-                value: scalar(tan_v, 1e-9),
+                target: format!("{a}·tan({deg}°) {term}"),
+                answer: format!(
+                    "{a}·tan({deg}°) {term} = {a}·({sin_sym} / {cos_sym}) {term} ≈ {value:.6}"
+                ),
+                value: scalar(value, 1e-9),
                 steps: vec![
-                    format!("sin = {sin_sym} ≈ {sin_v:.6}"),
-                    format!("cos = {cos_sym} ≈ {cos_v:.6}"),
-                    format!("tan = sin / cos ≈ {tan_v:.6}"),
+                    format!("sin({deg}°) = {sin_sym} ≈ {sin_v:.6}"),
+                    format!("cos({deg}°) = {cos_sym} ≈ {cos_v:.6}"),
+                    format!("tan({deg}°) = sin / cos ≈ {tan_v:.6}"),
+                    format!("{a}·{tan_v:.6} {term} ≈ {value:.6}"),
                 ],
                 formulas: vec!["tan x = sin x / cos x".into()],
                 units: None,
@@ -265,13 +290,21 @@ pub(crate) fn solve_trig(p: &TrigProblem) -> Result<Solved> {
         }
 
         TrigKind::DegToRad => {
-            let rad = p.angle_deg as f64 * std::f64::consts::PI / 180.0;
+            // Второй параметр вида — минуты угла (0..59): «37° 45′» даёт
+            // 21 600 различных углов вместо 24 «школьных».
+            let deg = p.angle_deg;
+            let min = p.b.clamp(0, 59);
+            let total = deg as f64 + min as f64 / 60.0;
+            let rad = total * std::f64::consts::PI / 180.0;
             Ok(Solved {
-                target: "радианы".into(),
-                answer: format!("{}° = {rad:.6} rad", p.angle_deg),
+                target: "radians".into(),
+                answer: format!("{deg}° {min}′ = {rad:.6} rad"),
                 value: scalar(rad, 1e-12),
-                steps: vec![format!("{}·π/180", p.angle_deg), format!("= {rad:.6} rad")],
-                formulas: vec!["1° = π/180 rad".into()],
+                steps: vec![
+                    format!("{deg}° {min}′ = {total}°"),
+                    format!("{total}·π/180 ≈ {rad:.6} rad"),
+                ],
+                formulas: vec!["d° = d·π/180 rad".into()],
                 units: Some("rad".into()),
             })
         }
@@ -280,7 +313,7 @@ pub(crate) fn solve_trig(p: &TrigProblem) -> Result<Solved> {
             let a = p.a as i128;
             let b = p.b as i128;
             if a <= 0 || b <= 0 {
-                return Err(DataError::MathGen("стороны должны быть > 0".into()));
+                return Err(DataError::MathGen("sides must be > 0".into()));
             }
             match rational_cos(p.angle_deg) {
                 Some(cos) => {
@@ -307,9 +340,16 @@ pub(crate) fn solve_trig(p: &TrigProblem) -> Result<Solved> {
                     })
                 }
                 None => {
-                    let (cos_v, cos_sym) = special_cos(p.angle_deg).ok_or_else(|| {
-                        DataError::MathGen(format!("угол {}° не из таблицы", p.angle_deg))
-                    })?;
+                    // Угол не из таблицы точных значений — считаем в `f64` с
+                    // допуском. Если угол всё же «школьный» (30°, 45°, …),
+                    // берём табличное значение: так строка решения честнее.
+                    let (cos_v, cos_sym) = match special_cos(p.angle_deg) {
+                        Some((value, symbol)) => (value, symbol),
+                        None => {
+                            let value = (p.angle_deg as f64).to_radians().cos();
+                            (value, format!("{value:.6}"))
+                        }
+                    };
                     let c2 = (a * a + b * b) as f64 - 2.0 * (a * b) as f64 * cos_v;
                     Ok(Solved {
                         target: "c²".into(),
@@ -317,7 +357,7 @@ pub(crate) fn solve_trig(p: &TrigProblem) -> Result<Solved> {
                         value: scalar(c2, 1e-6),
                         steps: vec![
                             "c² = a² + b² − 2ab·cos γ".into(),
-                            format!("cos γ = {cos_sym} ≈ {cos_v:.6}"),
+                            format!("cos {}° = {cos_sym} ≈ {cos_v:.6}", p.angle_deg),
                             format!("c² ≈ {c2:.6}"),
                         ],
                         formulas: vec!["c² = a² + b² − 2ab·cos γ".into()],
@@ -419,7 +459,7 @@ pub(crate) fn solve_linear(p: &LinearProblem) -> Result<Solved> {
                 answer: format!("det = {det}"),
                 value: integer(det),
                 steps: vec![
-                    "det = a·M₁₁ − b·M₁₂ + c·M₁₃ (разложение по первой строке)".into(),
+                    "det = a·M₁₁ − b·M₁₂ + c·M₁₃ (cofactor expansion along the first row)".into(),
                     format!("M₁₁ = {minor1}, M₁₂ = {minor2}, M₁₃ = {minor3}"),
                     format!("det = {a}·{minor1} − {b}·{minor2} + {c}·{minor3} = {det}"),
                 ],
@@ -496,7 +536,7 @@ pub(crate) fn solve_linear(p: &LinearProblem) -> Result<Solved> {
                     ),
                     format!("(x, y) = ({}, {})", x.format(), y.format()),
                 ],
-                formulas: vec!["x = det Mₓ / det M, y = det M_y / det M (Крамер)".into()],
+                formulas: vec!["x = det Mₓ / det M, y = det M_y / det M (Cramer's rule)".into()],
                 units: None,
             })
         }
@@ -532,7 +572,7 @@ pub(crate) fn solve_plane(p: &PlaneProblem) -> Result<Solved> {
             }
             let area = Rational::new(twice.abs(), 2)?;
             Ok(Solved {
-                target: "площадь".into(),
+                target: "area".into(),
                 answer: format!("S = {} cm²", area.format()),
                 value: exact(area),
                 steps: vec![
@@ -549,7 +589,7 @@ pub(crate) fn solve_plane(p: &PlaneProblem) -> Result<Solved> {
             }
             let area = Rational::new(p.a as i128 * p.b as i128, 2)?;
             Ok(Solved {
-                target: "площадь".into(),
+                target: "area".into(),
                 answer: format!("S = {} cm²", area.format()),
                 value: exact(area),
                 steps: vec![
@@ -567,7 +607,7 @@ pub(crate) fn solve_plane(p: &PlaneProblem) -> Result<Solved> {
             let r = p.a as f64;
             let area = std::f64::consts::PI * r * r;
             Ok(Solved {
-                target: "площадь".into(),
+                target: "area".into(),
                 answer: format!("S = π·{r}² ≈ {area:.6} cm²"),
                 value: scalar(area, 1e-9),
                 steps: vec![format!("S = π·r² = π·{r}²"), format!("S ≈ {area:.6} cm²")],
@@ -585,7 +625,7 @@ pub(crate) fn solve_plane(p: &PlaneProblem) -> Result<Solved> {
                 answer: format!("x = {} cm", x.format()),
                 value: exact(x),
                 steps: vec![
-                    format!("коэффициент подобия k = {} / {}", p.c, p.a),
+                    format!("similarity ratio k = {} / {}", p.c, p.a),
                     format!("x = b·k = {}·{}/{} = {}", p.b, p.c, p.a, x.format()),
                 ],
                 formulas: vec!["a / c = b / x ⇒ x = b·c / a".into()],
@@ -608,7 +648,7 @@ pub(crate) fn solve_solid(p: &SolidProblem) -> Result<Solved> {
             }
             let volume = p.a as i128 * p.b as i128 * p.c as i128;
             Ok(Solved {
-                target: "объём".into(),
+                target: "volume".into(),
                 answer: format!("V = {volume} cm³"),
                 value: integer(volume),
                 steps: vec![
@@ -626,7 +666,7 @@ pub(crate) fn solve_solid(p: &SolidProblem) -> Result<Solved> {
             let (a, b, c) = (p.a as i128, p.b as i128, p.c as i128);
             let area = 2 * (a * b + b * c + a * c);
             Ok(Solved {
-                target: "площадь поверхности".into(),
+                target: "surface area".into(),
                 answer: format!("S = {area} cm²"),
                 value: integer(area),
                 steps: vec![
@@ -648,7 +688,7 @@ pub(crate) fn solve_solid(p: &SolidProblem) -> Result<Solved> {
             let d = (sq as f64).sqrt();
             let root = integer_sqrt(sq);
             Ok(Solved {
-                target: "диагональ".into(),
+                target: "diagonal".into(),
                 answer: match root {
                     Some(root) => format!("d = {root} cm"),
                     None => format!("d = sqrt({sq}) ≈ {d:.6} cm"),
@@ -672,7 +712,7 @@ pub(crate) fn solve_solid(p: &SolidProblem) -> Result<Solved> {
             let r = p.a as f64;
             let volume = 4.0 / 3.0 * std::f64::consts::PI * r * r * r;
             Ok(Solved {
-                target: "объём".into(),
+                target: "volume".into(),
                 answer: format!("V = (4/3)·π·{r}³ ≈ {volume:.6} cm³"),
                 value: scalar(volume, 1e-6),
                 steps: vec![
@@ -690,7 +730,7 @@ pub(crate) fn solve_solid(p: &SolidProblem) -> Result<Solved> {
             let (r, h) = (p.a as f64, p.b as f64);
             let volume = std::f64::consts::PI * r * r * h;
             Ok(Solved {
-                target: "объём".into(),
+                target: "volume".into(),
                 answer: format!("V = π·r²·h = π·{r}²·{h} ≈ {volume:.6} cm³"),
                 value: scalar(volume, 1e-6),
                 steps: vec![
@@ -708,7 +748,7 @@ pub(crate) fn solve_solid(p: &SolidProblem) -> Result<Solved> {
             let (r, h) = (p.a as f64, p.b as f64);
             let volume = std::f64::consts::PI * r * r * h / 3.0;
             Ok(Solved {
-                target: "объём".into(),
+                target: "volume".into(),
                 answer: format!("V = (1/3)·π·r²·h ≈ {volume:.6} cm³"),
                 value: scalar(volume, 1e-6),
                 steps: vec![
@@ -818,18 +858,32 @@ mod tests {
 
     #[test]
     fn sin_of_30_is_exactly_one_half() {
+        // `SinCos` — выражение `a·sin θ + b·cos θ`: при `a = 2`, `b = 0` и θ = 30°
+        // получается ровно 1, потому что в таблице sin 30° = 1/2, а не 0.4999…
         let p = Problem::Trig(TrigProblem {
             kind: TrigKind::SinCos,
             angle_deg: 30,
-            a: 0,
+            a: 2,
             b: 0,
         });
         match solved(&p).value {
-            CheckValue::Reals { values, .. } => {
-                assert!((values[0] - 0.5).abs() < 1e-12);
-                assert!((values[1] - (3.0f64).sqrt() / 2.0).abs() < 1e-12);
+            CheckValue::Scalar { value, .. } => assert!((value - 1.0).abs() < 1e-12),
+            other => panic!("ожидался Scalar, получено {other:?}"),
+        }
+        // Таблица точных значений — источник этого ответа.
+        match special_sin(30) {
+            Some((value, symbol)) => {
+                assert!((value - 0.5).abs() < 1e-12);
+                assert_eq!(symbol, "1/2");
             }
-            other => panic!("ожидался Reals, получено {other:?}"),
+            None => panic!("sin 30° должен быть в таблице"),
+        }
+        match special_cos(30) {
+            Some((value, symbol)) => {
+                assert!((value - (3.0f64).sqrt() / 2.0).abs() < 1e-12);
+                assert_eq!(symbol, "sqrt(3)/2");
+            }
+            None => panic!("cos 30° должен быть в таблице"),
         }
     }
 

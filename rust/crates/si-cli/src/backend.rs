@@ -104,9 +104,23 @@ pub fn device(_kind: DeviceKind) -> Result<Device> {
 }
 
 #[cfg(feature = "cuda")]
-pub fn device(_kind: DeviceKind) -> Result<Device> {
-    // Индекс 0 — первая CUDA-карта (`burn-tensor-0.22.1/src/device.rs:340-348`).
-    Ok(Device::cuda(0))
+pub fn device(kind: DeviceKind) -> Result<Device> {
+    match kind {
+        // Индекс 0 — первая CUDA-карта (`burn-tensor-0.22.1/src/device.rs:340-348`).
+        DeviceKind::Gpu => Ok(Device::cuda(0)),
+        // В cuda-сборке CPU-устройства нет вовсе: ветки выбираются `cfg`, и
+        // единственный скомпилированный конструктор — `Device::cuda`. Молча
+        // отдать GPU вместо `--device cpu` нельзя: замер «на CPU» оказался бы
+        // замером на GPU, а такие числа в отчётах (SPEC §12: MFU, токены/с,
+        // пик памяти) невозможно отличить от настоящих. Поэтому — ошибка с
+        // точной инструкцией, что пересобрать.
+        DeviceKind::Cpu => anyhow::bail!(
+            "cpu недоступен в cuda-сборке, пересоберите без --features cuda \
+             (например --no-default-features --features flex); \
+             cuda-сборка содержит только GPU-устройство, а подмена его на --device cpu \
+             сделала бы замеры на другом железе"
+        ),
+    }
 }
 
 /// Получить устройство обучения: то же устройство, но с включённым autodiff.

@@ -42,24 +42,36 @@ pub fn step(
     assert_eq!(g.dims(), [b, h, 1], "recurrent: g shape");
     assert_eq!(state.dims(), [b, h, dk, dv], "recurrent: state shape");
 
+    // State живёт в f32 (THEORY §2), активации — в dtype устройства. Если
+    // dtype-ы разошлись (bf16-модель), считаем в dtype активаций, а state
+    // возвращаем обратно в f32: точность «в покое» сохраняется, а matmul не
+    // падает на mismatch. При совпадении dtype оба `cast` — no-op.
+    let dtype = q.dtype();
+    let mut st = if state.dtype() == dtype {
+        state
+    } else {
+        state.cast(dtype)
+    };
+
     // h ← h ⊙ e^g  (decay скаляр на голову, трансляция по обеим матричным осям)
     let decay = g.clone().exp().unsqueeze_dim::<4>(3).unsqueeze_dim::<5>(4);
-    let mut h = state * decay.reshape([b, h, 1, 1]);
+    st = st * decay.reshape([b, h, 1, 1]);
 
     // v' = wv − u h   (u h : [B,H,1,dV]); эталон: r[j] = Σ_a u[a]·S[a][j],
     // т.е. вектор-строка на матрицу — БЕЗ transpose (transpose меняет две
     // последние оси и дал бы [B,H,dK,1] × [B,H,dK,dV], что несовместимо при dK>1).
-    let erased = u.clone().matmul(h.clone());
+    let erased = u.clone().matmul(st.clone());
     let v_prime = wv - erased;
 
     // h ← h + k v'ᵀ
     let write = k.clone().transpose().matmul(v_prime.clone());
-    h = h + write;
+    st = st + write;
 
     // o = q h (чтение, эталон read_out: o[j] = Σ_a q[a]·S[a][j]) — снова
     // вектор-строка на матрицу, без transpose.
-    let o = q.clone().matmul(h.clone());
-    (o, h)
+    let o = q.clone().matmul(st.clone());
+    // state возвращается в f32 (THEORY §2); при f32-активациях это no-op.
+    (o, st.cast(DType::F32))
 }
 
 /// Шаг по последовательности целиком (для тестов эквивалентности и для

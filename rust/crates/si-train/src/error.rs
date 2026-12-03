@@ -67,10 +67,26 @@ pub enum TrainError {
         what: &'static str,
     },
 
+    /// Не удалось прочитать скаляр лосса с устройства (исполнение ядра).
+    ///
+    /// Отдельный вариант, а не `NonFinite`, намеренно: `NaN` в лоссе — это
+    /// **математика** (inf/NaN в активациях, выброс в батче, схлопнувшийся гейт),
+    /// её лечат данными и расписанием. Ошибка исполнения — это **железо/драйвер**
+    /// (не собрался JIT-кернел, OOM при чтении буфера, потеря контекста CUDA), её
+    /// лечат перезапуском и памятью. Пока оба случая выглядели как `NaN`, тренер
+    /// честно пропускал шаг и шёл дальше — то есть падение устройства выглядело
+    /// как «нестабильный лосс» (наблюдение ночи #1).
+    #[error("чтение скаляра «{what}» не удалось (исполнение ядра): {details}")]
+    Kernel {
+        /// Что читали: `loss`, `val_loss`, `exit_entropy`, ...
+        what: &'static str,
+        /// Текст ошибки устройства/рантайма.
+        details: String,
+    },
+
     /// Ошибка работы с чекпоинтами (запись, чтение, отсутствие).
     #[error("чекпоинт: {0}")]
     Checkpoint(String),
-
     /// `cfg_hash` загруженного чекпоинта не совпал с текущей конфигурацией.
     #[error(
         "cfg_hash не совпал: в чекпоинте {expected}, в конфигурации {got}; \
@@ -104,6 +120,7 @@ impl TrainError {
             Self::Data(_) => "data",
             Self::Model(_) => "model",
             Self::NonFinite { .. } => "non_finite",
+            Self::Kernel { .. } => "kernel",
             Self::Checkpoint(_) => "checkpoint",
             Self::CfgHashMismatch { .. } => "cfg_hash_mismatch",
             Self::Rl(_) => "rl",
@@ -120,6 +137,38 @@ mod tests {
     fn codes_are_stable() {
         assert_eq!(TrainError::Config("x".into()).code(), "config");
         assert_eq!(TrainError::LoopWarmup { got: 10 }.code(), "loop_warmup");
+        assert_eq!(
+            TrainError::Kernel {
+                what: "loss",
+                details: "cuda: device lost".into()
+            }
+            .code(),
+            "kernel"
+        );
+    }
+
+    /// Ошибка исполнения ядра обязана быть **отличима** от математического `NaN`
+    /// в лоссе: у них разные причины и разные действия (перезапуск/память против
+    /// данных и расписания).
+    #[test]
+    fn kernel_error_is_distinguishable_from_nonfinite_loss() {
+        let kernel = TrainError::Kernel {
+            what: "loss",
+            details: "JIT compile failed".into(),
+        };
+        let nan = TrainError::NonFinite {
+            step: 7,
+            what: "loss",
+        };
+        assert_ne!(kernel.code(), nan.code());
+        let msg = kernel.to_string();
+        assert!(msg.contains("loss"), "в сообщении нет what: {msg}");
+        assert!(
+            msg.contains("JIT compile failed"),
+            "в сообщении нет причины: {msg}"
+        );
+        // Текст «NaN-лосс» не должен подменять причину ошибки устройства.
+        assert!(!msg.contains("нефинитное"), "сообщения не должны сливаться: {msg}");
     }
 
     #[test]

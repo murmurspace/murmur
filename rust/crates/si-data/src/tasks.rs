@@ -383,6 +383,9 @@ pub fn derive_relationships(
 // Построители QAItem
 // ---------------------------------------------------------------------------
 
+// Семь осмысленных параметров вопроса читаются лучше, чем структура-обёртка,
+// которая использовалась бы ровно в одном месте.
+#[allow(clippy::too_many_arguments)]
 fn scalar_item(
     question: String,
     answer: String,
@@ -407,6 +410,7 @@ fn scalar_item(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn vector_item(
     question: String,
     answer: String,
@@ -451,10 +455,16 @@ fn flag_item(
     )
 }
 
-fn kind_program(gt: &crate::manifest::SceneGroundTruth) -> Vec<TaskOp> {
+/// Программная разметка счётчика: какие примитивы реально встречаются среди
+/// **видимых** объектов (по ним проверяется ответ «сколько ... объектов»).
+fn kind_program(gt: &crate::manifest::SceneGroundTruth, visible: &[u32]) -> Vec<TaskOp> {
     let mut ops = Vec::new();
     for kind in crate::manifest::Primitive::ALL {
-        if gt.objects.iter().any(|o| o.kind == *kind) {
+        if gt
+            .objects
+            .iter()
+            .any(|o| o.kind == *kind && visible.contains(&o.id))
+        {
             ops.push(TaskOp::Count { kind: *kind });
         }
     }
@@ -488,41 +498,60 @@ fn qa_objects_relations(
             gt.scene_id
         )));
     }
+    // Считаем только видимые объекты: полностью перекрытого объекта на картинке
+    // нет, и вопрос «сколько объектов» с ответом по всей сцене учил бы модель
+    // отвечать против изображения.
+    let visible_ids = gt.visible_ids();
+    let visible = visible_ids.len();
+    if visible == 0 {
+        return Err(DataError::Task(format!(
+            "сцена {}: нет видимых объектов — считать нечего",
+            gt.scene_id
+        )));
+    }
 
     items.push(scalar_item(
-        "How many objects are in the scene?".to_string(),
-        format!("{n} objects"),
-        n as f64,
+        "How many objects are visible in the rendered image \
+         (in frame and not fully occluded)?"
+            .to_string(),
+        format!("{visible} objects"),
+        visible as f64,
         "objects",
         0.0,
         QACategory::ObjectsRelations,
-        kind_program(gt),
+        kind_program(gt, &visible_ids),
         1,
     ));
 
-    let visible = gt.instance_ids.len();
-    if visible > 0 && visible != n {
+    // Вопрос «сколько объектов в сцене» имеет смысл только когда он не
+    // противоречит картинке: все объекты видимы.
+    if visible == n {
         items.push(scalar_item(
-            "How many objects are visible (not fully occluded) in the rendered image?".to_string(),
-            format!("{visible} objects"),
-            visible as f64,
+            "How many objects are in the scene?".to_string(),
+            format!("{n} objects"),
+            n as f64,
             "objects",
             0.0,
             QACategory::ObjectsRelations,
-            kind_program(gt),
-            2,
+            kind_program(gt, &visible_ids),
+            1,
         ));
     }
 
-    // Счётчики по типам — только если есть полные записи объектов.
+    // Счётчики по типам — только если есть полные записи объектов; тоже по
+    // видимым объектам.
     if !gt.objects.is_empty() {
         for kind in crate::manifest::Primitive::ALL {
-            let count = gt.objects.iter().filter(|o| o.kind == *kind).count();
+            let count = gt
+                .objects
+                .iter()
+                .filter(|o| o.kind == *kind && visible_ids.contains(&o.id))
+                .count();
             if count == 0 {
                 continue;
             }
             items.push(scalar_item(
-                format!("How many {} objects are in the scene?", kind.name()),
+                format!("How many {} objects are visible in the image?", kind.name()),
                 format!("{count} objects"),
                 count as f64,
                 "objects",
@@ -535,11 +564,17 @@ fn qa_objects_relations(
     }
 
     // Отношения: используем разметку сцены, а если её нет — выводим геометрией.
-    let relationships = if gt.relationships.is_empty() {
+    // Для вопросов об изображении («что закрывает что») оставляем только пары
+    // видимых объектов: отношение с невидимым участником на картинке не
+    // наблюдается.
+    let relationships: Vec<_> = if gt.relationships.is_empty() {
         derive_relationships(gt, cam, cfg.size_tolerance_m, cfg.image_margin_px)?
     } else {
         gt.relationships.clone()
-    };
+    }
+    .into_iter()
+    .filter(|r| visible_ids.contains(&r.subject) && visible_ids.contains(&r.object))
+    .collect();
 
     if !relationships.is_empty() {
         // Положительные примеры: отношение действительно выполняется.
@@ -626,9 +661,9 @@ fn qa_objects_relations(
         ));
     }
 
-    // Кто ближе всех к камере — числом (глубина).
+    // Кто ближе всех к камере — числом (глубина), среди видимых объектов.
     let mut nearest: Option<(u32, f64)> = None;
-    for b in &gt.bboxes {
+    for b in gt.bboxes.iter().filter(|b| visible_ids.contains(&b.object_id)) {
         let p = cam.project(b.center())?;
         if p.behind_camera {
             continue;
@@ -665,8 +700,9 @@ fn qa_objects_relations(
 
 fn qa_size(gt: &crate::manifest::SceneGroundTruth, cam: &CameraParams, cfg: &QaConfig) -> Result<Vec<QAItem>> {
     let mut items = Vec::new();
-    let mut ids: Vec<u32> = gt.bboxes.iter().map(|b| b.object_id).collect();
-    ids.sort_unstable();
+    // Только видимые объекты: про невидимый объект нельзя спросить «сколько
+    // пикселей занимает его силуэт».
+    let ids: Vec<u32> = gt.visible_ids();
 
     for id in ids.iter().take(cfg.max_per_category.max(1)) {
         let b = gt.require_bbox(*id)?;
@@ -727,9 +763,9 @@ fn qa_size(gt: &crate::manifest::SceneGroundTruth, cam: &CameraParams, cfg: &QaC
 
     // Сравнение: два объекта, у которых больше физический размер, но меньше
     // угловой (или наоборот) — ключевой вопрос «physical vs apparent».
-    if gt.bboxes.len() >= 2 {
-        let a = gt.require_bbox(gt.bboxes[0].object_id)?;
-        let b = gt.require_bbox(gt.bboxes[1].object_id)?;
+    if ids.len() >= 2 {
+        let a = gt.require_bbox(ids[0])?;
+        let b = gt.require_bbox(ids[1])?;
         let ra = 0.5 * a.diagonal_m();
         let rb = 0.5 * b.diagonal_m();
         let da = geo::distance(cam.position, a.center());
@@ -776,7 +812,8 @@ fn qa_distances(
     cfg: &QaConfig,
 ) -> Result<Vec<QAItem>> {
     let mut items = Vec::new();
-    let ids: Vec<u32> = gt.bboxes.iter().map(|b| b.object_id).collect();
+    // Пары и углы — только между видимыми объектами (см. `visible_ids`).
+    let ids: Vec<u32> = gt.visible_ids();
     if ids.len() < 2 {
         return Ok(items);
     }
@@ -963,10 +1000,10 @@ fn qa_camera(
         1,
     ));
 
+    // Проекции и глубины — только для видимых объектов.
     for id in gt
-        .bboxes
-        .iter()
-        .map(|b| b.object_id)
+        .visible_ids()
+        .into_iter()
         .take(cfg.max_per_category.max(1))
     {
         let b = gt.require_bbox(id)?;
@@ -1052,7 +1089,13 @@ fn qa_transforms(
         return Ok(items);
     }
 
-    for object in gt.objects.iter().take(cfg.max_per_category.max(1)) {
+    let visible = gt.visible_ids();
+    for object in gt
+        .objects
+        .iter()
+        .filter(|o| visible.contains(&o.id))
+        .take(cfg.max_per_category.max(1))
+    {
         let local = [0.1, 0.0, 0.0];
         let world = local_to_world(object, local)?;
         items.push(vector_item(
@@ -1156,6 +1199,14 @@ pub fn generate_qa(gt: &crate::manifest::SceneGroundTruth, cfg: &QaConfig) -> Re
             gt.scene_id
         )));
     }
+    // Без видимых объектов вопросы об изображении были бы противоречивы:
+    // такую сцену нужно отбрасывать, а не писать с пустым/неверным QA.
+    if gt.visible_ids().is_empty() {
+        return Err(DataError::Task(format!(
+            "сцена {}: нет видимых объектов (в кадре и не перекрытых целиком)",
+            gt.scene_id
+        )));
+    }
 
     let seed = derive_seed(gt.scene_id, QA_SEED_CHANNEL, cfg.salt);
     let mut rng = SplitMix64::new(seed);
@@ -1193,7 +1244,7 @@ pub fn generate_qa(gt: &crate::manifest::SceneGroundTruth, cfg: &QaConfig) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{Primitive, Projection, SceneGroundTruth};
+    use crate::manifest::{ObjectVisibility, Primitive, Projection, SceneGroundTruth};
 
     fn camera() -> CameraParams {
         let c = CameraParams::from_look_at(
@@ -1227,6 +1278,9 @@ mod tests {
             seg_path: "seg.png".into(),
             bboxes: vec![a, b],
             instance_ids: vec![0, 1],
+            // Признак видимости пуст: `visible_ids()` тогда опирается на
+            // `instance_ids` (оба объекта видимы).
+            visibility: Vec::new(),
             relationships: Vec::new(),
             objects: vec![
                 ObjectRecord {
@@ -1352,6 +1406,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Видимость считается по пикселям и живёт в `blender::raster` (там же её
+    /// тесты на реальных примитивах). Здесь проверяется только то, ради чего
+    /// она нужна слою задач: **счёт объектов в QA** идёт по видимым, а не по
+    /// всей сцене, и вопрос «сколько в сцене» при частично видимой сцене не
+    /// задаётся.
+    ///
+    /// Прежний тест сверял аналитическую модель с вручную собранными боксами —
+    /// то есть сам с собой, и ничего не говорил о картинке. Заменён на этот.
+    /// Вопрос «сколько объектов» считается по видимым, а не по всей сцене.
+    #[test]
+    fn qa_counts_only_visible_objects() {
+        let mut gt = scene();
+        gt.visibility = vec![
+            ObjectVisibility {
+                object_id: 0,
+                in_frame: true,
+                visible_fraction: 1.0,
+                visible: true,
+                visible_px: 900,
+                silhouette_px: 900,
+            },
+            ObjectVisibility {
+                object_id: 1,
+                in_frame: true,
+                visible_fraction: 0.0,
+                visible: false,
+                visible_px: 0,
+                silhouette_px: 120,
+            },
+        ];
+        gt.instance_ids = vec![0];
+        assert_eq!(gt.visible_ids(), vec![0]);
+
+        let qa = generate_qa(&gt, &QaConfig::default());
+        let qa = match qa {
+            Ok(q) => q,
+            Err(e) => panic!("QA должна генерироваться: {e}"),
+        };
+
+        let count = qa
+            .iter()
+            .find(|q| q.question.contains("visible in the rendered image"));
+        let count = match count {
+            Some(q) => q,
+            None => panic!("нет вопроса о числе видимых объектов"),
+        };
+        assert_eq!(count.answer_value, Some(1.0), "ответ: {}", count.answer);
+
+        // Вопрос «сколько в сцене» не задаётся: он противоречил бы картинке.
+        assert!(
+            !qa.iter()
+                .any(|q| q.question == "How many objects are in the scene?"),
+            "при невидимом объекте нельзя спрашивать «сколько в сцене»"
+        );
+        // Ни один вопрос не адресован невидимому объекту.
+        assert!(
+            !qa.iter().any(|q| q.question.contains("object_1")),
+            "вопросы не должны ссылаться на невидимый объект"
+        );
     }
 
     #[test]

@@ -5728,6 +5728,7 @@ dependencies = [
  "cubecl",
  "serde",
  "serde_json",
+ "sha2",
  "si-core",
  "si-data",
  "si-eval",
@@ -5753,6 +5754,7 @@ dependencies = [
 name = "si-data"
 version = "0.1.0"
 dependencies = [
+ "exr",
  "serde",
  "serde_json",
  "si-core",

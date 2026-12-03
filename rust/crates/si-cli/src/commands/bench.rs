@@ -210,6 +210,19 @@ impl BatchProvider for SyntheticProvider {
         self.epoch
     }
 
+    /// У синтетического источника нет позиции в корпусе: батчи он выдумывает.
+    fn cursor(&self) -> usize {
+        0
+    }
+
+    /// Позиционирование синтетическому источнику не нужно и не поддерживается:
+    /// молча «прыгнуть в никуда» здесь было бы ложью (замер не воспроизводим).
+    fn seek(&mut self, epoch: u64, cursor: usize) -> std::result::Result<(), TrainError> {
+        Err(TrainError::Data(format!(
+            "синтетический батч-провайдер замера не поддерживает seek({epoch}, {cursor})"
+        )))
+    }
+
     fn tokens_emitted(&self) -> u64 {
         self.tokens_emitted
     }

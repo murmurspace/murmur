@@ -11,7 +11,8 @@
 //! | [`trainer`] | шаг обучения: forward → masked CE → backward → clip → AdamW; цикл с eval/ckpt |
 //! | [`data_loader`] | упаковка токенов, детерминированные эпохи, padding-маска, батчи в тензоры |
 //! | [`recompute`] | какие сегменты forward терять из графа (gradient checkpointing) |
-//! | [`checkpoint`] | атомарная запись, `cfg_hash`, resume |
+//! | [`checkpoint`] | атомарная запись, `cfg_hash`, retention, resume |
+//! | [`history`] | append-only журнал истории шагов (`history.json`) |
 //! | [`grpo`] | групповой rollout, относительный advantage, clipped objective, KL, награды |
 //! | [`error`] | [`TrainError`] / [`Result`] |
 //!
@@ -71,6 +72,7 @@ pub mod checkpoint;
 pub mod data_loader;
 pub mod error;
 pub mod grpo;
+pub mod history;
 // Chunked CE с суррогатным backward — R-T1 (`rust/docs/perf-plan.md` §2.1-b).
 // По умолчанию выключена: включается фичей `ce_chunked` (плюс всегда собирается
 // в тестовой сборке, чтобы критерий приёмки проверялся обычным
@@ -78,17 +80,21 @@ pub mod grpo;
 #[cfg(any(test, feature = "ce_chunked"))]
 pub mod loss_ce;
 pub mod recompute;
+pub mod skip_trend;
 pub mod trainer;
 
 pub use checkpoint::{
-    CHECKPOINT_FORMAT_VERSION, Checkpoint, CheckpointManager, CheckpointMeta, OptimizerState,
-    cfg_hash,
+    BEST_MARKER_FILE, CHECKPOINT_FORMAT_VERSION, BestCheckpoint, Checkpoint, CheckpointManager,
+    CheckpointMeta, CheckpointReadGuard, OptimizerState, PruneReport, cfg_hash,
 };
 pub use data_loader::{
-    Batch, BatchProvider, BatchSpec, Batcher, Document, ImageTensor, PackingMode, PackedSample,
-    pack_documents, read_flat_tokens,
+    Batch, BatchPosition, BatchProvider, BatchSpec, Batcher, Document, ImageTensor, PackingMode,
+    PackedSample, free_pad_token, pack_documents, read_flat_tokens,
 };
 pub use error::{MIN_LOOP_WARMUP, Result, TrainError};
+pub use history::{
+    AppendOutcome, HISTORY_FILE_NAME, HISTORY_MEMORY_TAIL, HistoryLog,
+};
 pub use grpo::{
     Completion, GrpoReport, GrpoTrainer, NumericReward, Reference, RewardBreakdown, RlTask,
     SamplingConfig, Sampler, SymbolicReward, SymbolicVerifier, VerifiableReward, advantages,
@@ -100,6 +106,7 @@ pub use loss_ce::{
     masked_cross_entropy_chunked, register_embedding_grad,
 };
 pub use recompute::{CoreRange, RecomputePlan, Segment, StepBoundaries};
+pub use skip_trend::{SkipLevel, SkipTrend, SkipVerdict};
 pub use trainer::{
     DEFAULT_EVAL_BATCHES, EvalStats, StepStats, TrainSummary, Trainer, align_targets,
     masked_cross_entropy, validate_run,

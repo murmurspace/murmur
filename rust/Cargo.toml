@@ -66,6 +66,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 memmap2 = "0.9"
 bytemuck = { version = "1", features = ["derive"] }
+# `si prepare-data` считает sha256 файлов `tokens.bin`/`tokenizer.json` для
+# `meta.json`. Крейт уже есть в графе зависимостей (через pbkdf2/cubecl), так что
+# новых транзитивных зависимостей не появляется.
+sha2 = "0.10"
+# `si-data::blender::exr` читает instance-маску (`index_0001.exr`) и карту
+# глубины, которые пишет Blender. Крейт уже есть в графе зависимостей (через
+# image/ravif), так что новых транзитивных зависимостей не появляется — но
+# теперь он линкуется напрямую, а не «где-то есть».
+exr = "1.74"
 
 [profile.dev]
 opt-level = 1

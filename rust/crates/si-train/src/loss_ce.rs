@@ -363,11 +363,23 @@ pub fn chunked_cross_entropy(
             )));
         }
         for row in 0..len {
+            let row_weight = f64::from(weights[start + row]);
+            // Позиция вне лосса (`m_i = 0`) не даёт вклада **по определению**
+            // (`CE.chunked_ce_eq`: сумма по маске). Считать её всё равно нельзя:
+            // при мусорных логитах (`±inf` от переполнения) `log_z − z_y` даёт
+            // `inf − inf = NaN`, и `0 · NaN = NaN` утащил бы в NaN ВЕСЬ лосс
+            // батча — ровно та же ловушка `0 · inf`, что и в плотном
+            // `masked_cross_entropy` (`trainer.rs`), только на уровне строки.
+            // Пропуск строки — это тождественное `+0.0` в f64, а не «примерно
+            // ноль»: сумма не меняется ни на бит.
+            if row_weight == 0.0 {
+                continue;
+            }
             let shift = f64::from(packed[row * 3]);
             let sum_exp = f64::from(packed[row * 3 + 1]).max(f64::MIN_POSITIVE);
             let log_z = shift + sum_exp.ln();
             let target_logit = f64::from(packed[row * 3 + 2]);
-            loss_sum += f64::from(weights[start + row]) * (log_z - target_logit);
+            loss_sum += row_weight * (log_z - target_logit);
         }
 
         // --- `(p − δ)`, взвешенное маской и нормировкой ------------------------
@@ -381,12 +393,25 @@ pub fn chunked_cross_entropy(
         let one_hot = Tensor::<2>::zeros([len, vocab], &work).mask_fill(target_mask, 1.0f32);
         // `(p − δ) · m_i / N` — масштаб применяется один раз, до обоих matmul,
         // поэтому и `ĝ_h`, и `dE` уже нормированы по маске и по `N`.
-        let centred = probability.sub(one_hot).mul(weight);
+        let centred = probability.sub(one_hot).mul(weight.clone());
+        // Замаскированные строки обнуляются **до** matmul, а не гасятся
+        // умножением на ноль после: `(p − δ)` такой строки — `NaN` (в `z` уже
+        // был `±inf`), а `NaN · 0 = NaN` утёк бы и в `ĝ_h`, и в `dE`, то есть
+        // в градиенты всех параметров. `mask_fill` даёт ровно ноль.
+        let dead_rows = weight.equal_elem(0.0);
+        let centred = centred.mask_fill(dead_rows.clone().expand([len, vocab]), 0.0f32);
 
         // `∂L/∂h_i = Σ_v (p − δ)_v E_v` (`CE.ce_grad`): `[len, V] × [V, d]`.
         gradient_chunks.push(centred.clone().matmul(e.clone()));
         // `∂L/∂E = Σ (p − δ) hᵀ` (`CE.ce_grad_E`): `[V, len] × [len, d]`.
-        let chunk_gradient = centred.transpose().matmul(h_chunk);
+        //
+        // Скрытые состояния замаскированных строк тоже обнуляются: их вклад в
+        // `dE` равен нулю по определению (`centred = 0`), но `0 · inf = NaN`,
+        // если в активации уже был `inf`. Обнуление меняет только этот
+        // недостижимый в математике случай — сумму по живым строкам оно не
+        // трогает (её слагаемые не изменились).
+        let h_chunk_safe = h_chunk.mask_fill(dead_rows.expand([len, dim]), 0.0f32);
+        let chunk_gradient = centred.transpose().matmul(h_chunk_safe);
         // Порядок суммирования: чанки по возрастанию `t0`, слева направо.
         weight_gradient = Some(match weight_gradient {
             Some(acc) => acc.add(chunk_gradient),
@@ -1084,6 +1109,71 @@ mod tests {
         assert!(
             grad_embed.iter().all(|value| *value == 0.0),
             "при пустой маске градиент эмбеддинга обязан быть нулевым"
+        );
+    }
+
+    /// Мусорные (`±inf`) логиты в **замаскированной** строке не портят лосс и
+    /// градиенты chunked-пути.
+    ///
+    /// Та же ловушка, что в плотном `masked_cross_entropy`: позиция с `m_i = 0`
+    /// не входит в лосс по определению, но `0 · (inf − inf) = NaN` утащил бы в
+    /// NaN и значение лосса, и `ĝ_h`/`dE` (то есть градиенты всех параметров).
+    /// Здесь строка 1 имеет `m = 0` и `±inf` в скрытом состоянии.
+    #[test]
+    fn chunked_ce_ignores_nonfinite_masked_rows() {
+        let device = Device::flex().autodiff();
+        let (seq, vocab, dim) = (2usize, 4usize, 2usize);
+        // Строка 0 — нули (CE = ln 4), строка 1 — `inf` (маска 0).
+        let hidden = Tensor::<3>::from_data(
+            TensorData::new(
+                vec![0.0f32, 0.0, f32::INFINITY, 0.0],
+                [1, seq, dim],
+            ),
+            &device,
+        )
+        .require_grad();
+        let embed = Tensor::<2>::from_data(
+            TensorData::new(vec![0.0f32; vocab * dim], [vocab, dim]),
+            &device,
+        )
+        .require_grad();
+        let targets = Tensor::<2, Int>::from_ints([[0i32, 1]], &device);
+        let loss_mask = Tensor::<2>::from_floats([[1.0f32, 0.0]], &device);
+
+        let ce = chunked_cross_entropy(hidden.clone(), embed.clone(), targets, loss_mask, 2)
+            .unwrap_or_else(|err| panic!("chunked CE: {err}"));
+        let expected = f64::from(4.0f32.ln());
+        assert!(
+            ce.loss.is_finite(),
+            "0 · (inf − inf) в маскированной строке убил chunked-лосс: {}",
+            ce.loss
+        );
+        assert!(
+            (ce.loss - expected).abs() < 1e-6,
+            "chunked-лосс {} != ln 4 = {expected}: маскированная строка дала вклад",
+            ce.loss
+        );
+
+        let grads = ce.surrogate.backward();
+        let grad_h: Vec<f32> = hidden
+            .grad(&grads)
+            .unwrap_or_else(|| panic!("нет градиента по h"))
+            .into_data()
+            .try_to_vec_as::<f32>()
+            .unwrap_or_else(|err| panic!("чтение dL/dh: {err}"));
+        assert!(
+            grad_h.iter().all(|v| v.is_finite()),
+            "нефинитный градиент по h: {grad_h:?}"
+        );
+        let grad_e: Vec<f32> = embed
+            .grad(&grads)
+            .unwrap_or_else(|| panic!("нет градиента по E"))
+            .into_data()
+            .try_to_vec_as::<f32>()
+            .unwrap_or_else(|err| panic!("чтение dL/dE: {err}"));
+        assert!(
+            grad_e.iter().all(|v| v.is_finite()),
+            "нефинитный градиент по E: {grad_e:?}"
         );
     }
 
