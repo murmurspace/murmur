@@ -1639,6 +1639,25 @@ def make_material(spec):
     return mat
 
 
+def add_zero_aov(mat):
+    """Записать 0 в AOV `si_index` — поверхность не является объектом.
+
+    Нужно потому, что AOV заполняется **только теми материалами, у которых есть
+    узел `Output AOV`**. Пол и мир занимают почти всё кадр, и без узла их
+    пиксели остаются неопределёнными: буфер AOV хранит там мусор, который
+    округляется до произвольных id. На живой сцене это давало 94 «выброса» из
+    173 пикселей объекта 0 и bbox во всю ширину кадра при силуэте 23x43.
+    """
+    tree = mat.node_tree
+    if tree is None:
+        return
+    value = tree.nodes.new("ShaderNodeValue")
+    value.outputs[0].default_value = 0.0
+    aov = tree.nodes.new("ShaderNodeOutputAOV")
+    aov.aov_name = AOV_NAME
+    tree.links.new(value.outputs[0], aov.inputs["Value"])
+
+
 def add_index_aov(mat):
     """Записать `pass_index` объекта в AOV `si_index` (instance-маска).
     
@@ -1728,6 +1747,9 @@ def add_floor(spec):
     plane.name = "si_floor"
     plane.data.materials.append(mat)
     plane.pass_index = 0
+    # Пол — не объект ground truth, но его пиксели обязаны дать в маске 0,
+    # а не мусор (см. `add_zero_aov`).
+    add_zero_aov(mat)
     return plane
 
 
@@ -1741,6 +1763,10 @@ def setup_world(spec):
     if node is not None:
         node.inputs[0].default_value = (color[0], color[1], color[2], 1.0)
         node.inputs[1].default_value = float(background.get("strength", 1.0))
+    # Мир тоже обязан писать 0 в маску: иначе его пиксели (а это фон вокруг
+    # объектов) остаются неопределёнными и дают случайные id.
+    if world.node_tree is not None:
+        add_zero_aov(world)
     bpy.context.scene.world = world
     return world
 

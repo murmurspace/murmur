@@ -169,6 +169,15 @@ pub struct GenDataArgs {
     #[arg(long)]
     pub validate_only: bool,
 
+    /// Применить вердикт сверки к датасету при `--validate-only`.
+    ///
+    /// Без этого флага `--validate-only` **ничего не меняет**: только читает и
+    /// пишет отчёт. Иначе проверка оказывалась разрушающей — первый же запуск
+    /// в режиме `reject` выкидывал сцены из манифеста, и повторная сверка
+    /// падала с «в манифесте нет сцен».
+    #[arg(long)]
+    pub apply_validation: bool,
+
     /// При расхождении переписать `visible` фактами маски вместо отбраковки.
     ///
     /// При этом `qa.jsonl` сцены **перегенерируется**: вопросы про окклюзию
@@ -575,16 +584,28 @@ fn run_validate_only(args: &GenDataArgs) -> Result<()> {
         counts.add(entry.split);
     }
     let mut summary = ValidationSummary::new(&report, &report_path);
-    if cfg.mode == ValidationMode::RewriteVisible {
+    if !args.apply_validation {
+        // Проверка не разрушает: манифест, ground truth и QA остаются как были.
+        // Отбракованные сцены перечислены в отчёте — решение принимает человек.
+        if report.rejected_scenes > 0 {
+            warn!(
+                rejected = report.rejected_scenes,
+                apply = "--apply-validation",
+                "сцены с расхождением НЕ убраны: сверка только отчиталась"
+            );
+        }
+    } else if cfg.mode == ValidationMode::RewriteVisible {
         let (rewritten, dropped) =
             apply_rewrites(&report, &specs, &mut gts, &mut manifest, args, &mut counts)?;
         info!(rewritten, dropped, "visible перезаписан фактами маски");
         summary.rejected_scenes = dropped;
+        write_json(&manifest_path, &manifest)?;
     } else {
         let dropped = drop_rejected(&report, &mut manifest, &mut counts);
         summary.rejected_scenes = dropped;
+        info!(dropped, "сцены с расхождением убраны из манифеста");
+        write_json(&manifest_path, &manifest)?;
     }
-    write_json(&manifest_path, &manifest)?;
 
     let out = GenDataReport {
         scenes: manifest.scenes.len(),
@@ -1027,6 +1048,7 @@ mod tests {
             timeout_secs: 1,
             validate: false,
             validate_only: false,
+            apply_validation: false,
             rewrite_visible: false,
             min_pixel_agreement:
                 si_data::blender::validate::DEFAULT_MIN_PIXEL_AGREEMENT,

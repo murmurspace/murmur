@@ -160,8 +160,16 @@ pub struct ObjectCheck {
     pub actual_fraction: f64,
     /// Видим ли объект по маске.
     pub actual_visible: bool,
-    /// Границы пикселей объекта по маске.
+    /// Границы пикселей объекта по маске (сырые, включая выбросы AA).
     pub actual_bounds: Option<PixelBounds>,
+    /// Устойчивые границы: без одиночных пикселей без соседей того же id.
+    ///
+    /// Именно они сравниваются с аналитикой: сглаживание EEVEE оставляет
+    /// единичные пиксели с чужим/округлённым `pass_index`, и сырой bbox
+    /// растягивается на полкадра (у объекта 0 — 221x104 при силуэте 23x43).
+    pub actual_bounds_core: Option<PixelBounds>,
+    /// Сколько пикселей объекта отброшено как одиночные выбросы.
+    pub stray_px: u64,
     /// Границы силуэта по аналитике.
     pub bounds: Option<PixelBounds>,
     /// IoU границ «маска vs аналитика» (`0`, если одной из границ нет).
@@ -449,6 +457,7 @@ pub fn check_scene(
     let mut actual_px: BTreeMap<u32, u64> = BTreeMap::new();
     let mut agree = 0u64;
     let mut compared = 0u64;
+    let mut background_samples = 0u64;
     for sy in 0..raster.samples_y() {
         for sx in 0..raster.samples_x() {
             let (u, v) = raster.sample_center(sx, sy);
@@ -457,6 +466,18 @@ pub fn check_scene(
             let v = (v.floor() as usize).min(mask.height.saturating_sub(1));
             let fact = mask.id_at(u, v);
             let predicted = raster.nearest_at(index);
+
+            // Сравниваются только **спорные** точки: где хотя бы одна сторона
+            // утверждает, что здесь объект. Считать весь кадр нельзя — на
+            // боевой сцене 98.9% пикселей пустой фон, обе стороны там
+            // совпадают автоматически, и «согласие 0.998» выглядело приговором
+            // датасету только в хорошем смысле: 509 из 682 пикселей объекта 0
+            // стояли не там, а метрика этого не показывала.
+            let disputed = fact.is_some() || predicted.is_some();
+            if !disputed {
+                background_samples += 1;
+                continue;
+            }
             compared += 1;
             if fact == predicted {
                 agree += 1;
@@ -466,8 +487,17 @@ pub fn check_scene(
             }
         }
     }
+    check.mask_counts.insert(
+        // Не id объекта, а служебный счётчик фона: нужен, чтобы `compared`
+        // читался вместе с контекстом. Ключ `u32::MAX` заведомо не занят.
+        u32::MAX,
+        background_samples,
+    );
+    // Доля согласия **среди спорных** точек. `compared == 0` (обе стороны
+    // говорят «фон») — это согласие, а не отсутствие данных: иначе пустая
+    // сцена получала бы 0 и отбраковывалась за пустоту.
     check.pixel_agreement = if compared == 0 {
-        0.0
+        1.0
     } else {
         agree as f64 / compared as f64
     };
@@ -494,8 +524,12 @@ pub fn check_scene(
             (pixels as f64 / silhouette as f64).min(1.0)
         };
         let actual_bounds = mask.bounds_of(id);
+        let (actual_bounds_core, stray) = mask.core_bounds_of(id, 1);
         let bounds = raster.silhouette_bounds(id);
-        let bounds_iou = match (&actual_bounds, &bounds) {
+        // Сравниваем устойчивые границы: одиночный выброс — это шум сглаживания,
+        // а не «объект не там». Сырые остаются в отчёте рядом, чтобы подмена
+        // была видна, а не спрятана.
+        let bounds_iou = match (&actual_bounds_core, &bounds) {
             (Some(fact), Some(theory)) => fact.iou(theory),
             _ => 0.0,
         };
@@ -569,6 +603,8 @@ pub fn check_scene(
             actual_fraction,
             actual_visible,
             actual_bounds,
+            actual_bounds_core,
+            stray_px: stray,
             bounds,
             bounds_iou,
             occluded_by,
@@ -767,7 +803,15 @@ mod tests {
         assert!(check.is_checked(), "маска была: {}", check.note);
         assert_eq!(check.mismatch_count(), 0, "расхождений нет: {}", check.note);
         assert!(!check.rejected, "сцена принята: {}", check.note);
-        assert!(check.pixel_agreement > 0.999);
+        // Метрика считается только по спорным точкам, поэтому остаточные
+        // 4–5% — это края силуэтов, где сетка растеризации аналитики и пиксели
+        // маски расходятся на один шаг. Раньше порог 0.999 держался за счёт
+        // 98.9% пустого фона, который совпадал автоматически.
+        assert!(
+            check.pixel_agreement > 0.9,
+            "согласие среди спорных точек = {}",
+            check.pixel_agreement
+        );
         assert!(check.pairs.iter().all(|pair| pair.verified));
 
         std::fs::remove_dir_all(&dir).ok();

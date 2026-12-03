@@ -213,6 +213,64 @@ impl InstanceMask {
         }
         acc
     }
+
+    /// Устойчивые границы: пиксели объекта, у которых есть хотя бы
+    /// `min_neighbours` соседей (4-связность) с тем же id.
+    ///
+    /// Зачем отдельно от [`Self::bounds_of`]. Рендер в EEVEE пишет AOV через
+    /// сглаживание, и по краям силуэта остаются **одиночные** пиксели, где
+    /// значение `pass_index` округлилось до соседнего объекта. Их единицы, но
+    /// bbox они растягивают катастрофически: у объекта 0 на живой сцене 173
+    /// пикселя дали bbox 221x104 при настоящем силуэте 23x43.
+    ///
+    /// Такие пиксели нельзя выбрасывать из подсчёта видимости (они — часть
+    /// покрытия объекта), но нельзя и позволять им определять границы. Здесь
+    /// они отфильтрованы ровно как шум: одиночный пиксель без соседей того же
+    /// id — не силуэт.
+    ///
+    /// Возвращает `(границы, сколько пикселей объекта отброшено)`.
+    pub fn core_bounds_of(&self, id: u32, min_neighbours: usize) -> (Option<PixelBounds>, u64) {
+        let mut acc: Option<PixelBounds> = None;
+        let mut dropped = 0u64;
+        for v in 0..self.height {
+            for u in 0..self.width {
+                if self.id_at(u, v) != Some(id) {
+                    continue;
+                }
+                let mut neighbours = 0usize;
+                for (du, dv) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+                    let nu = u as i64 + du;
+                    let nv = v as i64 + dv;
+                    if nu < 0 || nv < 0 || nu >= self.width as i64 || nv >= self.height as i64 {
+                        continue;
+                    }
+                    if self.id_at(nu as usize, nv as usize) == Some(id) {
+                        neighbours += 1;
+                    }
+                }
+                if neighbours < min_neighbours {
+                    dropped += 1;
+                    continue;
+                }
+                let pixel = PixelBounds {
+                    min_u: u as u32,
+                    min_v: v as u32,
+                    max_u: u as u32,
+                    max_v: v as u32,
+                };
+                acc = Some(match acc {
+                    None => pixel,
+                    Some(current) => PixelBounds {
+                        min_u: current.min_u.min(pixel.min_u),
+                        min_v: current.min_v.min(pixel.min_v),
+                        max_u: current.max_u.max(pixel.max_u),
+                        max_v: current.max_v.max(pixel.max_v),
+                    },
+                });
+            }
+        }
+        (acc, dropped)
+    }
 }
 
 #[cfg(test)]
@@ -305,5 +363,36 @@ mod tests {
         assert_eq!(mask.background_px, (w * h - 7) as u64);
         assert_eq!(mask.counts().get(&0).copied(), Some(6));
         assert_eq!(mask.counts().get(&1).copied(), Some(1));
+    }
+
+    /// Устойчивые границы не дают одиночному пикселю-выбросу растянуть bbox.
+    #[test]
+    fn core_bounds_ignore_isolated_outliers() {
+        use crate::blender::raster::PixelBounds;
+        let (w, h) = (20usize, 20usize);
+        let mut values = vec![0.0f32; w * h];
+        // Плотный блок 4x4 объекта 0 в (2..6, 2..6).
+        for v in 2..6 {
+            for u in 2..6 {
+                values[v * w + u] = 1.0;
+            }
+        }
+        // Одиночный выброс того же объекта далеко справа.
+        values[15 * w + 17] = 1.0;
+
+        let mask = InstanceMask::from_values(w, h, "index_.V", &values);
+        let raw = mask.bounds_of(0).expect("границы есть");
+        assert_eq!((raw.min_u, raw.max_u), (2, 17), "сырые границы растянуты");
+
+        let (core, dropped) = mask.core_bounds_of(0, 1);
+        let core: PixelBounds = core.expect("ядро есть");
+        assert_eq!(
+            (core.min_u, core.min_v, core.max_u, core.max_v),
+            (2, 2, 5, 5),
+            "выброс не должен влиять на устойчивые границы"
+        );
+        assert_eq!(dropped, 1, "отброшен ровно один выброс");
+        // Счётчик пикселей при этом не меняется: видимость считается по всем.
+        assert_eq!(mask.counts().get(&0).copied(), Some(17));
     }
 }
