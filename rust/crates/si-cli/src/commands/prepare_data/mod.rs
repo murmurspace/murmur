@@ -91,6 +91,23 @@ pub struct PrepareDataArgs {
     #[arg(long, default_value_t = 0)]
     pub mathgen: usize,
 
+    /// Каталог 3D-сцен от `si gen-data`: QA-пары уйдут в корпус третьим
+    /// источником (`Source::Scene`).
+    ///
+    /// Требует, чтобы сцены были сверены с рендером: без `render_validation.json`
+    /// с принятыми сценами команда откажется — метки видимости считаются
+    /// аналитически, и без сверки никто не знает, соответствует ли картинка
+    /// ответам.
+    #[arg(long)]
+    pub scenes: Option<std::path::PathBuf>,
+
+    /// Брать QA из сцен, даже если сверки рендера не было.
+    ///
+    /// Явное признание риска: ответы могут противоречить картинке (окклюзии
+    /// считаются аналитически). Нужно только для отладки самого конвейера.
+    #[arg(long)]
+    pub scenes_allow_unvalidated: bool,
+
     /// Корневой seed генератора математики (детерминизм `--mathgen`).
     #[arg(long, default_value_t = DEFAULT_MATHGEN_SEED)]
     pub seed: u64,
@@ -112,11 +129,21 @@ pub fn run(args: PrepareDataArgs) -> Result<()> {
     }
 
     // 1. Документы корпуса (включая математику — до обучения токенизатора).
-    let docs = corpus::collect(&args.corpus, args.mathgen, args.seed)?;
+    let scene_input = args.scenes.as_ref().map(|dir| corpus::SceneInput {
+        dir: dir.clone(),
+        require_validated: !args.scenes_allow_unvalidated,
+    });
+    let docs = corpus::collect(
+        &args.corpus,
+        args.mathgen,
+        args.seed,
+        scene_input.as_ref(),
+    )?;
     info!(
         corpus = %args.corpus.display(),
         documents = docs.len(),
         mathgen = args.mathgen,
+        scenes = args.scenes.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
         "корпус собран"
     );
 
@@ -412,6 +439,8 @@ mod tests {
             min_tokens: 0,
             mathgen: 5,
             seed: DEFAULT_MATHGEN_SEED,
+            scenes: None,
+            scenes_allow_unvalidated: false,
         }
     }
 

@@ -162,13 +162,14 @@ pub struct ObjectCheck {
     pub actual_visible: bool,
     /// Границы пикселей объекта по маске (сырые, включая выбросы AA).
     pub actual_bounds: Option<PixelBounds>,
-    /// Устойчивые границы: без одиночных пикселей без соседей того же id.
+    /// Устойчивые границы: наибольшая связная компонента объекта, без спеклов.
     ///
     /// Именно они сравниваются с аналитикой: сглаживание EEVEE оставляет
     /// единичные пиксели с чужим/округлённым `pass_index`, и сырой bbox
     /// растягивается на полкадра (у объекта 0 — 221x104 при силуэте 23x43).
     pub actual_bounds_core: Option<PixelBounds>,
-    /// Сколько пикселей объекта отброшено как одиночные выбросы.
+    /// Сколько пикселей объекта лежит вне наибольшей связной компоненты
+    /// (спеклы сглаживания AOV). Видимость считается по всем пикселям.
     pub stray_px: u64,
     /// Границы силуэта по аналитике.
     pub bounds: Option<PixelBounds>,
@@ -388,6 +389,31 @@ pub fn find_seg_path(out_dir: &Path) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
+/// Краевой ли сэмпл: у соседа по сетке другой владелец в аналитике.
+///
+/// На краю силуэта пиксель — смесь объекта и фона после сглаживания, поэтому
+/// «кто здесь» не имеет единственного ответа. Сравнение владельцев там меряет
+/// AA-фильтр рендера, а не совпадение геометрии: у объекта в 173 пикселя
+/// периметр — половина этой площади, и «систематическое расхождение 15%» было
+/// бы свойством периметра, а не ошибкой датасета.
+fn is_edge_sample(raster: &crate::blender::raster::SceneRaster, sx: usize, sy: usize) -> bool {
+    let owner = raster.nearest_at(sy * raster.samples_x() + sx);
+    let mut differs = false;
+    let mut check = |nx: i64, ny: i64| {
+        if nx < 0 || ny < 0 || nx >= raster.samples_x() as i64 || ny >= raster.samples_y() as i64 {
+            return;
+        }
+        if raster.nearest_at(ny as usize * raster.samples_x() + nx as usize) != owner {
+            differs = true;
+        }
+    };
+    check(sx as i64 + 1, sy as i64);
+    check(sx as i64 - 1, sy as i64);
+    check(sx as i64, sy as i64 + 1);
+    check(sx as i64, sy as i64 - 1);
+    differs
+}
+
 /// Сверить одну сцену с её рендером.
 ///
 /// Отсутствие маски — не ошибка функции, а статус [`CheckStatus::NotRendered`]:
@@ -458,6 +484,7 @@ pub fn check_scene(
     let mut agree = 0u64;
     let mut compared = 0u64;
     let mut background_samples = 0u64;
+    let mut edge_samples = 0u64;
     for sy in 0..raster.samples_y() {
         for sx in 0..raster.samples_x() {
             let (u, v) = raster.sample_center(sx, sy);
@@ -478,6 +505,17 @@ pub fn check_scene(
                 background_samples += 1;
                 continue;
             }
+            // Край силуэта: у соседа по сетке другой владелец. Там пиксель —
+            // смесь двух объектов после сглаживания, и спрашивать «кто здесь»
+            // бессмысленно: сравниваются не геометрия, а алгоритм AA. Такие
+            // точки считаются отдельно (`edge_samples`), в согласие не входят.
+            if is_edge_sample(&raster, sx, sy) {
+                edge_samples += 1;
+                if let Some(id) = fact {
+                    *actual_px.entry(id).or_insert(0) += 1;
+                }
+                continue;
+            }
             compared += 1;
             if fact == predicted {
                 agree += 1;
@@ -487,6 +525,11 @@ pub fn check_scene(
             }
         }
     }
+    check.mask_counts.insert(
+        // `u32::MAX - 1` — число краевых сэмплов, исключённых из согласия.
+        u32::MAX - 1,
+        edge_samples,
+    );
     check.mask_counts.insert(
         // Не id объекта, а служебный счётчик фона: нужен, чтобы `compared`
         // читался вместе с контекстом. Ключ `u32::MAX` заведомо не занят.
@@ -524,7 +567,7 @@ pub fn check_scene(
             (pixels as f64 / silhouette as f64).min(1.0)
         };
         let actual_bounds = mask.bounds_of(id);
-        let (actual_bounds_core, stray) = mask.core_bounds_of(id, 1);
+        let (actual_bounds_core, stray) = mask.largest_component_bounds(id);
         let bounds = raster.silhouette_bounds(id);
         // Сравниваем устойчивые границы: одиночный выброс — это шум сглаживания,
         // а не «объект не там». Сырые остаются в отчёте рядом, чтобы подмена
@@ -803,13 +846,13 @@ mod tests {
         assert!(check.is_checked(), "маска была: {}", check.note);
         assert_eq!(check.mismatch_count(), 0, "расхождений нет: {}", check.note);
         assert!(!check.rejected, "сцена принята: {}", check.note);
-        // Метрика считается только по спорным точкам, поэтому остаточные
-        // 4–5% — это края силуэтов, где сетка растеризации аналитики и пиксели
-        // маски расходятся на один шаг. Раньше порог 0.999 держался за счёт
-        // 98.9% пустого фона, который совпадал автоматически.
+        // Маска построена из того же растра, поэтому внутри силуэтов и вне
+        // краёв владельцы обязаны совпадать точно. Порог 0.999 возможен именно
+        // потому, что края исключены из метрики: там пиксель — смесь, и
+        // сравнивать владельца бессмысленно.
         assert!(
-            check.pixel_agreement > 0.9,
-            "согласие среди спорных точек = {}",
+            check.pixel_agreement > 0.999,
+            "согласие среди внутренних спорных точек = {}",
             check.pixel_agreement
         );
         assert!(check.pairs.iter().all(|pair| pair.verified));

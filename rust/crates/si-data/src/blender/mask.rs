@@ -271,6 +271,88 @@ impl InstanceMask {
         }
         (acc, dropped)
     }
+
+    /// Границы **наибольшей связной компоненты** объекта (4-связность) и число
+    /// его пикселей вне неё.
+    ///
+    /// ## Почему именно так
+    ///
+    /// Рендер EEVEE оставляет по краям силуэта и вокруг него редкие одиночные
+    /// пиксели с чужим `pass_index` — сглаживание AOV. На живой сцене у объекта
+    /// 0 их 94 из 682, и они растягивали bbox до 221x104 при настоящем силуэте
+    /// 23x43. Порог «сколько соседей у пикселя» это лечит лишь частично: у
+    /// спеклов бывает 1–2 соседа, и границы остаются раздутыми до порога 3, а
+    /// порог 3 на мелком объекте выбросит сам объект.
+    ///
+    /// Объект — это **одна связная область**. Спеклы — отдельные мелкие
+    /// компоненты. Поэтому границы берутся по наибольшей компоненте, а сколько
+    /// пикселей осталось вне неё — возвращается отдельным числом, чтобы шум не
+    /// исчезал из отчёта, а был виден.
+    ///
+    /// Если у объекта несколько настоящих частей (составной примитив — единый
+    /// меш, но бывают силуэты из двух долей), берётся большая: она и определяет,
+    /// где объект. Расхождение всё равно всплывёт — по `outside` и по IoU.
+    pub fn largest_component_bounds(&self, id: u32) -> (Option<PixelBounds>, u64) {
+        let (w, h) = (self.width, self.height);
+        let mut seen = vec![false; w * h];
+        let mut best: Option<(u64, PixelBounds)> = None;
+        let mut total = 0u64;
+
+        for v in 0..h {
+            for u in 0..w {
+                let start = v * w + u;
+                if seen[start] || self.id_at(u, v) != Some(id) {
+                    continue;
+                }
+                // Обход в ширину по связной компоненте.
+                let mut stack = vec![start];
+                seen[start] = true;
+                let mut size = 0u64;
+                let mut bounds: Option<PixelBounds> = None;
+                while let Some(index) = stack.pop() {
+                    let (cu, cv) = (index % w, index / w);
+                    size += 1;
+                    let pixel = PixelBounds {
+                        min_u: cu as u32,
+                        min_v: cv as u32,
+                        max_u: cu as u32,
+                        max_v: cv as u32,
+                    };
+                    bounds = Some(match bounds {
+                        None => pixel,
+                        Some(current) => PixelBounds {
+                            min_u: current.min_u.min(pixel.min_u),
+                            min_v: current.min_v.min(pixel.min_v),
+                            max_u: current.max_u.max(pixel.max_u),
+                            max_v: current.max_v.max(pixel.max_v),
+                        },
+                    });
+                    for (du, dv) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+                        let nu = cu as i64 + du;
+                        let nv = cv as i64 + dv;
+                        if nu < 0 || nv < 0 || nu >= w as i64 || nv >= h as i64 {
+                            continue;
+                        }
+                        let neighbour = nv as usize * w + nu as usize;
+                        if seen[neighbour] || self.id_at(nu as usize, nv as usize) != Some(id) {
+                            continue;
+                        }
+                        seen[neighbour] = true;
+                        stack.push(neighbour);
+                    }
+                }
+                total += size;
+                if best.as_ref().is_none_or(|(best_size, _)| size > *best_size) {
+                    best = Some((size, bounds.expect("компонента непуста")));
+                }
+            }
+        }
+
+        match best {
+            Some((size, bounds)) => (Some(bounds), total.saturating_sub(size)),
+            None => (None, 0),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -394,5 +476,37 @@ mod tests {
         assert_eq!(dropped, 1, "отброшен ровно один выброс");
         // Счётчик пикселей при этом не меняется: видимость считается по всем.
         assert_eq!(mask.counts().get(&0).copied(), Some(17));
+    }
+
+    /// Границы берутся по наибольшей связной компоненте: спеклы рядом с
+    /// силуэтом их не растягивают, но их количество видно.
+    #[test]
+    fn largest_component_bounds_ignore_speckles() {
+        let (w, h) = (24usize, 24usize);
+        let mut values = vec![0.0f32; w * h];
+        // Силуэт объекта 0: блок 5x5 в (3..8, 3..8).
+        for v in 3..8 {
+            for u in 3..8 {
+                values[v * w + u] = 1.0;
+            }
+        }
+        // Спеклы: пара в (18, 2) и одиночка в (20, 20).
+        values[2 * w + 18] = 1.0;
+        values[2 * w + 19] = 1.0;
+        values[20 * w + 20] = 1.0;
+
+        let mask = InstanceMask::from_values(w, h, "index_.V", &values);
+        let (bounds, outside) = mask.largest_component_bounds(0);
+        let bounds = bounds.expect("компонента есть");
+        assert_eq!(
+            (bounds.min_u, bounds.min_v, bounds.max_u, bounds.max_v),
+            (3, 3, 7, 7),
+            "границы обязаны быть границами силуэта"
+        );
+        assert_eq!(outside, 3, "три спекла вне компоненты");
+        assert_eq!(mask.counts().get(&0).copied(), Some(28), "всего 28 пикселей");
+        // Сырые границы при этом растянуты — тест фиксирует, зачем нужен метод.
+        let raw = mask.bounds_of(0).expect("сырые");
+        assert_eq!((raw.min_u, raw.max_u), (3, 20));
     }
 }

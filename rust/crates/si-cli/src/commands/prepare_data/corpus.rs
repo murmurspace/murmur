@@ -48,6 +48,8 @@ pub enum Source {
     Jsonl,
     /// Задачи `si_data::mathgen`.
     MathGen,
+    /// QA по отрендеренным 3D-сценам (`si gen-data` → `scenes/*/qa.jsonl`).
+    Scene,
 }
 
 impl Source {
@@ -57,6 +59,7 @@ impl Source {
             Self::Text => "txt",
             Self::Jsonl => "jsonl",
             Self::MathGen => "mathgen",
+            Self::Scene => "scene",
         }
     }
 }
@@ -74,7 +77,12 @@ pub struct Doc {
 ///
 /// `mathgen` — сколько задач добавить (0 — не добавлять), `seed` — корневой
 /// seed генератора (детерминизм задач, SPEC §8.5).
-pub fn collect(corpus: &Path, mathgen: usize, seed: u64) -> Result<Vec<Doc>> {
+pub fn collect(
+    corpus: &Path,
+    mathgen: usize,
+    seed: u64,
+    scenes: Option<&SceneInput>,
+) -> Result<Vec<Doc>> {
     let mut docs = collect_path(corpus)?;
     if mathgen > 0 {
         let generated = mathgen_docs(mathgen, seed)?;
@@ -82,6 +90,16 @@ pub fn collect(corpus: &Path, mathgen: usize, seed: u64) -> Result<Vec<Doc>> {
             tasks = generated.len(),
             seed,
             "математические задачи добавлены в корпус"
+        );
+        docs.extend(generated);
+    }
+    if let Some(input) = scenes {
+        let generated = scene_docs(input)?;
+        tracing::info!(
+            scenes = generated.len(),
+            dir = %input.dir.display(),
+            require_validated = input.require_validated,
+            "QA по 3D-сценам добавлены в корпус"
         );
         docs.extend(generated);
     }
@@ -355,6 +373,162 @@ pub fn mathgen_docs(count: usize, seed: u64) -> Result<Vec<Doc>> {
     Ok(tasks.iter().map(task_doc).collect())
 }
 
+/// Откуда брать QA по 3D-сценам.
+#[derive(Debug, Clone)]
+pub struct SceneInput {
+    /// Каталог датасета, созданный `si gen-data`.
+    pub dir: std::path::PathBuf,
+    /// Требовать `render_validation.json` с принятыми сценами.
+    ///
+    /// По умолчанию **требуется**: метки видимости считаются аналитически, и
+    /// пока рендер с ними не сверен, никто не знает, соответствует ли картинка
+    /// ответам. Флаг `--scenes-allow-unvalidated` снимает требование явно, чтобы
+    /// «не проверяли» было решением, а не молчанием.
+    pub require_validated: bool,
+}
+
+/// Отчёт сверки сцены в `render_validation.json` — только нужные поля.
+#[derive(Debug, serde::Deserialize)]
+struct SceneCheckEntry {
+    scene_id: u64,
+    rejected: bool,
+    status: String,
+}
+
+/// Отчёт сверки целиком — только нужные поля.
+#[derive(Debug, serde::Deserialize)]
+struct ValidationReportFile {
+    scenes: Vec<SceneCheckEntry>,
+}
+
+/// Документы из QA по сценам: `scenes/scene_*/qa.jsonl`.
+///
+/// Формат документа тот же, что у математики (`Question:` / `Answer:`), потому
+/// что модель должна видеть одну разметку независимо от источника: две разные
+/// разметки в одном корпусе учат её угадывать формат вместо ответа.
+///
+/// # Errors
+///
+/// Если `require_validated`, а отчёта сверки нет, он не разобрался или в нём
+/// есть отбракованные сцены — возвращается ошибка с числом сцен. Молча
+/// выбросить половину датасета или молча взять непроверенные метки одинаково
+/// плохо: первое теряет данные, второе учит модель врать.
+pub fn scene_docs(input: &SceneInput) -> Result<Vec<Doc>> {
+    let scenes_root = input.dir.join("scenes");
+    if !scenes_root.is_dir() {
+        bail!(
+            "каталог сцен не найден: {} (ожидается результат `si gen-data --out`)",
+            scenes_root.display()
+        );
+    }
+
+    // Гейт сверки: без принятого отчёта метки брать нельзя.
+    let mut allowed: Option<std::collections::BTreeSet<u64>> = None;
+    if input.require_validated {
+        let path = input.dir.join("render_validation.json");
+        let text = std::fs::read_to_string(&path).with_context(|| {
+            format!(
+                "нет отчёта сверки {}: метки не проверены по рендеру.                  Запустите `si gen-data --validate ...` или снимите требование                  явно (`--scenes-allow-unvalidated`)",
+                path.display()
+            )
+        })?;
+        let report: ValidationReportFile =
+            serde_json::from_str(&text).with_context(|| format!("разбор {}", path.display()))?;
+        let rejected = report.scenes.iter().filter(|s| s.rejected).count();
+        if rejected > 0 {
+            bail!(
+                "в {} отбраковано сцен: {rejected}. Метки этих сцен противоречат рендеру —                  их нельзя класть в корпус; уберите сцены (`si gen-data --validate-only                  --apply-validation`) или пересоберите датасет",
+                path.display()
+            );
+        }
+        let ok: std::collections::BTreeSet<u64> = report
+            .scenes
+            .iter()
+            .filter(|s| !s.rejected && s.status == "verified")
+            .map(|s| s.scene_id)
+            .collect();
+        if ok.is_empty() {
+            bail!(
+                "в {} нет ни одной проверенной сцены (status = verified)",
+                path.display()
+            );
+        }
+        allowed = Some(ok);
+    }
+
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&scenes_root)
+        .with_context(|| format!("не читается {}", scenes_root.display()))?
+        .flatten()
+        .map(|entry| entry.path().join("qa.jsonl"))
+        .filter(|path| path.is_file())
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        bail!("в {} нет ни одного qa.jsonl", scenes_root.display());
+    }
+
+    let mut docs = Vec::new();
+    let mut skipped = 0usize;
+    for path in files {
+        // id сцены — из имени каталога `scene_<u64>`.
+        let scene_id = path
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("scene_"))
+            .and_then(|rest| rest.parse::<u64>().ok());
+        if let (Some(allowed), Some(id)) = (allowed.as_ref(), scene_id)
+            && !allowed.contains(&id)
+        {
+            skipped += 1;
+            continue;
+        }
+
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("не читается {}", path.display()))?;
+        for (line_no, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let item: serde_json::Value = serde_json::from_str(line).with_context(|| {
+                format!("разбор {}:{} (ожидается одна QA-пара на строку)", path.display(), line_no + 1)
+            })?;
+            let question = item.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let answer = item.get("answer").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if question.is_empty() || answer.is_empty() {
+                continue;
+            }
+            docs.push(Doc {
+                text: qa_to_text(question, answer),
+                source: Source::Scene,
+            });
+        }
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            "сцены пропущены: их нет среди проверенных (status = verified)"
+        );
+    }
+    if docs.is_empty() {
+        bail!(
+            "из сцен не получилось ни одного QA-документа ({})",
+            scenes_root.display()
+        );
+    }
+    Ok(docs)
+}
+
+/// Текст документа для QA-пары сцены.
+///
+/// Разметка совпадает с [`task_to_text`]: `Question:` / `Answer:`. Пошагового
+/// решения у сцен нет — ответ либо точен, либо нет, поэтому `Solution:` не
+/// выдумывается.
+pub fn qa_to_text(question: &str, answer: &str) -> String {
+    format!("Question: {}\nAnswer: {}", question.trim(), answer.trim())
+}
+
 /// Документ из математической задачи.
 fn task_doc(task: &MathTask) -> Doc {
     Doc {
@@ -516,5 +690,58 @@ mod tests {
     #[test]
     fn zero_mathgen_adds_nothing() {
         assert!(mathgen_docs(0, 1).expect("пустая генерация").is_empty());
+    }
+
+    /// Сцены дают `Question:` / `Answer:` — ту же разметку, что математика, и
+    /// ровно один документ на пару.
+    #[test]
+    fn qa_to_text_uses_the_shared_markup() {
+        let text = qa_to_text("  Сколько объектов видно?  ", " 7 objects ");
+        assert_eq!(text, "Question: Сколько объектов видно?\nAnswer: 7 objects");
+        assert!(text.starts_with("Question: "));
+        assert!(text.contains("\nAnswer: "));
+        // Пошагового решения у сцен нет — `Solution:` не выдумывается.
+        assert!(!text.contains("Solution:"));
+    }
+
+    /// Без отчёта сверки метки брать нельзя: ответы про окклюзии считаются
+    /// аналитически, и непроверенный датасет учил бы модель врать.
+    #[test]
+    fn scene_docs_refuse_unvalidated_dataset() {
+        let dir = std::env::temp_dir().join(format!(
+            "si-scene-docs-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scene_dir = dir.join("scenes/scene_00000042");
+        std::fs::create_dir_all(&scene_dir).unwrap();
+        std::fs::write(
+            scene_dir.join("qa.jsonl"),
+            "{\"question\":\"q\",\"answer\":\"a\"}\n",
+        )
+        .unwrap();
+
+        let strict = SceneInput {
+            dir: dir.clone(),
+            require_validated: true,
+        };
+        let err = scene_docs(&strict).expect_err("без отчёта сверки — отказ");
+        assert!(
+            format!("{err}").contains("render_validation.json"),
+            "{err}"
+        );
+
+        // Явное снятие требования работает и даёт документ.
+        let loose = SceneInput {
+            require_validated: false,
+            ..strict
+        };
+        let docs = scene_docs(&loose).expect("без требования метки читаются");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].source, Source::Scene);
+        assert_eq!(docs[0].text, "Question: q\nAnswer: a");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
