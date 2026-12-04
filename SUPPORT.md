@@ -1,11 +1,12 @@
 # Support
 
 **Version:** v1.0 · **Date:** 2026-12-04
+**Russian mirror:** [SUPPORT.ru.md](SUPPORT.ru.md)
 
 ## Where to ask
 
 | Topic | Channel |
-|---|---|
+| --- | --- |
 | Bug reports | [Issue template: bug](https://github.com/murmurspace/murmur/issues/new?template=bug.md) |
 | Feature ideas | [Issue template: feature](https://github.com/murmurspace/murmur/issues/new?template=feature.md) |
 | Training/eval results, reproducibility | [Issue template: experiment](https://github.com/murmurspace/murmur/issues/new?template=experiment.md) |

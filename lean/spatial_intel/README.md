@@ -1,30 +1,49 @@
-# spatial_intel — Lean 4 формализация математики SPATIAL INTELLIGENCE
+# spatial_intel — Lean 4 sources for the kernel identities
 
-План: `../LEAN_PLAN.md` (v1.2, после ревью планнера GLM 5.3).
+**Version:** v1.2 · **Date:** 2026-12-04 · **Status:** layout of what is in the tree
+**Russian mirror:** [README.ru.md](README.ru.md)
+**Plan:** [../../LEAN_PLAN.md](../../LEAN_PLAN.md) · **Theorem list:** [STATUS.md](STATUS.md)
 
-## Быстрый старт
+The identities are about the GDN-2 kernel, the loop specification, the DCA
+init case, cross-entropy, and recompute. They are not a certificate of
+reasoning quality.
+
+## Build
 
 ```bash
-elan default stable                 # leanprover/lean4:v4.36.0
-lake update                         # mathlib запинен на v4.36.0 в lakefile.toml
-lake exe cache get                  # prebuilt .olean Mathlib (~минуты)
-lake build                          # сборка
-python3 scripts/gdn2_sanity.py      # NumPy-проверка recurrent ≡ chunked (до доказательств!)
+cd lean/spatial_intel
+lake exe cache get
+lake build
 ```
 
-## Структура
+Pins: `lean-toolchain` (`leanprover/lean4:v4.36.0`), mathlib v4.36.0 in
+`lakefile.toml`. This documentation pass did not run the build.
 
-- `SpatialIntel/DeltaRule.lean` — Layer 0: замороженные определения (Step, erase, gdn2Step, recurrent, readOut)
-- `SpatialIntel/Warmup.lean` — Layer 0.5: нильпотентность, векторные леммы erase, ℚ-примеры
-- `SpatialIntel/StateBounds.lean` — Layer 1: T1.1–T1.3 (query-wise границы state)
-- `SpatialIntel/Chunk.lean` — Layer 2a: chunked WY-форма
-- `SpatialIntel/ChunkEquiv.lean` — Layer 2b: T2.MAIN chunked_eq_recurrent
-- `SpatialIntel/Loop.lean` — Layer 3: loop_bound, loop_causal
-- `SpatialIntel/DCA.lean` — Layer 4: dca_init_identity
-- `SpatialIntel/MainTheorem.lean` — агрегатор + axiom audit
+NumPy checks, present and not re-run here:
 
-## Дисциплина
+```bash
+python3 scripts/gdn2_sanity.py
+python3 scripts/chunk_outs_sanity.py
+python3 scripts/ce_sanity.py
+python3 scripts/solve_tril_sanity.py
+```
 
-- Уравнения 1:1 из `fla/ops/gdn2/` и `NVlabs/GatedDeltaNet-2` (chunk_gdn2.py).
-- Каждое уравнение — ℚ-пример (C=2, d=2) + NumPy-harness до доказательства.
-- Никаких `sorry` в main-теоремах к концу; `#print axioms` — только propext/Classical.choice/Quot.sound.
+## Layout
+
+Layer files named by the original plan:
+
+- `SpatialIntel/DeltaRule.lean` — `Step`, erase, `gdn2Step`, recurrent scan, `readOut`
+- `SpatialIntel/Warmup.lean` — nilpotency, `erase_expand` (constant `1 + ‖k‖‖u‖`), symmetric non-expansion, the square-root counterexample
+- `SpatialIntel/StateBounds.lean` — `state_bound`
+- `SpatialIntel/Chunk.lean` — chunked WY definitions
+- `SpatialIntel/ChunkEquiv.lean` — `chunked_eq_recurrent`, `wy_chunk_outs`
+- `SpatialIntel/Loop.lean` — `loop_bound`, `loop_causal`
+- `SpatialIntel/DCA.lean` — `dca_init_identity`
+- `SpatialIntel/MainTheorem.lean` — aggregator and `#print axioms`
+
+Also in the tree: `Basic.lean`, `ChunkAppend.lean`, `ChunkOuts.lean`,
+`SolveTril.lean`, `CE.lean`, `Recompute.lean`, `FpBounds.lean`,
+`SmoothClamp.lean`.
+
+A search of these files finds no `sorry` and no `admit`. That is a text
+search, not a rebuild.

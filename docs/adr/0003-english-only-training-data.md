@@ -1,6 +1,7 @@
 # ADR-0003: training corpora are English-only
 
 **Status:** accepted · **Date:** 2026-12-04 · **Deciders:** project owner
+**Russian mirror:** [0003-english-only-training-data.ru.md](0003-english-only-training-data.ru.md)
 
 ## Context
 

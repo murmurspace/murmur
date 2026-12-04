@@ -1,93 +1,106 @@
-# Датасеты проекта: где лежат, откуда брать, как качать
+# Dataset registry
 
-Центральный реестр данных. Детали по каждому прогону — в `corpus*/README*.md` рядом.
+**Version:** v1.1 · **Date:** 2026-12-04 · **Status:** intended sources, not a listing of git blobs
+**Russian mirror:** [datasets.ru.md](datasets.ru.md)
 
-## Где что хранится
+`data/` is gitignored except `data/README.md`. Nothing in the tables below is
+a file this commit contains, unless the row says the code exists. Paths are
+the layout the prep scripts expect.
 
-| путь | что |
-|---|---|
-| `data/corpus/` | база текстового корпуса (fresh1): `openwebmath.jsonl`, `openwebmath_2.jsonl`, `fineweb_edu.jsonl` + `README.md` |
-| `data/corpus-fresh2/` | корпус fresh2: копия базы + `fineweb_edu_en_2.jsonl` (новые доки fineweb-edu) + `web3d_docs.jsonl` + `README-fresh2.md` |
-| `data/scenes-pilot/` | провалидированные 3D-сцены (гейт `render_validation.json`, rejected=0) |
-| `runs/<run>/data/` | подготовленные данные прогона: `tokens.bin` + `tokenizer.json` + `meta.json` (sha256 в meta) |
-| `/tmp/finemath/`, `/tmp/hf_datasets/` | **временный кэш** сырых parquet-шардов HF; скачивание остановлено по решению, не продолжать без команды |
+## Where files are expected
 
-Формат корпуса: jsonl, один документ на строку, `{"text": "…", "source": "…"}` —
-`si prepare-data` читает поле `text`, остальное игнорирует.
+| Path | Role |
+| --- | --- |
+| `data/corpus/` | Text corpus for fresh1. Named by this registry: `openwebmath.jsonl`, `openwebmath_2.jsonl`, `fineweb_edu.jsonl`. Not in git. |
+| `data/corpus-fresh2/` | fresh2 corpus. Named: a copy of the base plus `fineweb_edu_en_2.jsonl` and `web3d_docs.jsonl`. Not in git. |
+| `data/scenes-pilot/` | This registry previously called it a validated 3D set (`render_validation.json`, rejected=0). The directory is not in git, so that validation result is not checkable here. |
+| `runs/<run>/data/` | `tokens.bin`, `tokenizer.json`, `meta.json` from `si prepare-data`. Not in git. |
+| `/tmp/finemath/`, `/tmp/hf_datasets/` | A local cache note from the person who wrote the registry. Not part of the repository. |
 
-## Маппинг прогонов
+Corpus lines are JSON objects with a `text` field. `si prepare-data` reads
+`text` (`si-cli/src/commands/prepare_data/`).
 
-| прогон | корпус | mathgen |
-|---|---|---|
-| `runs/fresh1` | `data/corpus` | 350 000 задач, seed 2031 |
-| `runs/fresh2` | `data/corpus-fresh2` | 100 000 задач, seed 4242 |
-| следующий (fresh3) | `data/corpus-fresh3` (собирать из реестра ниже) | TBD |
+## Runs the scripts point at
 
-## Источники (HuggingFace) и статус доступа
+| Run | Corpus argument | mathgen default in the script |
+| --- | --- | --- |
+| `runs/fresh1` | `data/corpus` (`fresh1.sh`) | 350000 tasks, seed 2031 |
+| `runs/fresh2` | `data/corpus-fresh2` (`fresh2.sh`) | 100000 tasks, seed 4242 |
+| fresh3 | `data/corpus-fresh3` was the next plan | not a script in `rust/scripts/` with that name |
 
-| датасет | репо | лицензия | доступ | статус |
-|---|---|---|---|---|
-| OpenWebMath | `open-web-math/open-web-math` | ODC-BY | публичный | в корпусе (2 среза) |
-| FineWeb-Edu (sample-10BT) | `HuggingFaceFW/fineweb-edu` | ODC-BY | публичный | в корпусе + доп. срез `fineweb_edu_en_2` |
-| FineMath-4+ | `HuggingFaceTB/finemath` (config `finemath-4plus`) | ODC-BY | публичный | 64 шарда `finemath-4plus/train-XXXXX-of-00064.parquet`; 4 шарда лежат в `/tmp/finemath` |
-| NuminaMath-CoT | `project-numina/NuminaMath-CoT` | Apache-2.0 | **gated** — нужен токен | 5 шардов `data/train-XXXXX-of-00005.parquet`, ~1.2 ГБ |
-| OpenMathInstruct-2 | `nvidia/OpenMathInstruct-2` | CC-BY-4.0 | **gated** — нужен токен | 32 шарда `data/train-XXXXX-of-00032.parquet`, ~12.6 ГБ (брать срез) |
-| FineWeb2-HQ rus_Cyrl | `epfml/FineWeb2-HQ` | ODC-BY+CC terms | публичный | **не используем**: решено английский-only, без кириллицы |
-| stackv2_edu / peS2o | см. локальный конфиг data-mix (вне репо) | permissive/open | публичные | пока не качали |
+## Hugging Face sources named by the registry
 
-Web-3D текст (в `web3d_docs.jsonl`): MDN WebGL (CC-BY-SA), three.js docs (MIT),
-Blender Manual (CC-BY-SA), OpenCV calib3d (Apache-2.0).
+Access and license are the registry's record of those datasets. They were not
+re-fetched for this doc edit.
 
-## Как качать (токен)
+| Dataset | Repo | License | Access | Registry status |
+| --- | --- | --- | --- | --- |
+| OpenWebMath | `open-web-math/open-web-math` | ODC-BY | public | named as already sliced into the corpus (two cuts). Files not in git. |
+| FineWeb-Edu (sample-10BT) | `HuggingFaceFW/fineweb-edu` | ODC-BY | public | named as in the corpus, plus `fineweb_edu_en_2`. Files not in git. |
+| FineMath-4+ | `HuggingFaceTB/finemath` config `finemath-4plus` | ODC-BY | public | 64 train shards. The registry said 4 shards sat in `/tmp/finemath`. That path is outside git. |
+| NuminaMath-CoT | `project-numina/NuminaMath-CoT` | Apache-2.0 | gated | 5 shards. Not in git. |
+| OpenMathInstruct-2 | `nvidia/OpenMathInstruct-2` | CC-BY-4.0 | gated | 32 shards. Not in git. |
+| FineWeb2-HQ rus_Cyrl | `epfml/FineWeb2-HQ` | ODC-BY plus CC terms | public | **not used**. ADR-0003: training text is English-only. |
+| stackv2_edu / peS2o | outside this repo | permissive / open | public | registry: not downloaded |
 
-Экспортируйте токен в окружение — значение нигде в репо не хранится
-(см. `.env.example` и `SECURITY.md`; в CI — через secret store): `export HF_TOKEN=...`
+Web-3D text named for `web3d_docs.jsonl`: MDN WebGL (CC-BY-SA), three.js docs
+(MIT), Blender Manual (CC-BY-SA), OpenCV calib3d (Apache-2.0). The jsonl is
+not in git.
+
+## Download
+
+Put the token in the environment. The value is not stored in the repo
+(`.env.example`, `SECURITY.md`).
 
 ```bash
+export HF_TOKEN=...
 curl -sL -H "Authorization: Bearer $HF_TOKEN" \
   -o shard.parquet \
   "https://huggingface.co/datasets/<org>/<repo>/resolve/main/<path>.parquet"
 ```
 
-Публичные датасеты качаются и без токена. Небольшие срезы удобно брать через
-rows API: `https://datasets-server.huggingface.co/rows?dataset=<org>%2F<repo>&config=<cfg>&split=train&offset=N&length=100`.
+Public datasets do not need the token. The registry's note about `uv` and
+pyarrow is a local-machine note, not a project dependency.
 
-Parquet → jsonl: `uv run --with pyarrow python3 extract.py …` (в системе нет pip/pyarrow,
-`uv` есть). Поля CoT-датасетов: Numina — `problem`/`solution`; OpenMathInstruct-2 —
-`problem`/`generated_solution`/`expected_answer`. Собирать в текст вида
-`Условие: …\nРешение:\n…\nОтвет: …` (как наш mathgen).
+CoT fields the registry names: Numina `problem` / `solution`;
+OpenMathInstruct-2 `problem` / `generated_solution` / `expected_answer`.
 
-## Decontamination (жёстко)
+## Decontamination
 
-**GSM8K, MATH, AIME, MATH-500, GSM1k, OlympiadBench** и производные — не скачивать
-и не класть на диск рядом с корпусом (оценкаなる неинформативной).
+Do not download or place next to the training corpus: **GSM8K, MATH, AIME,
+MATH-500, GSM1k, OlympiadBench**, and derivatives. ADR-0004.
 
-NC-лицензии — только research, в обучающий корпус не класть:
-`common-pile/stackv2_edu` (CC-BY-NC-SA в части), MathPile (CC-BY-NC-SA), Scratchapixel (CC-ND).
+NC licenses stay out of the training corpus: the registry names
+`common-pile/stackv2_edu` (CC-BY-NC-SA in part), MathPile (CC-BY-NC-SA),
+Scratchapixel (CC-ND).
 
-## Вижен-датасеты (роадмап v4, этапы Vision / Text+Vision / RL) — проверено 2026-12-04
+## Vision datasets (plan, not a download log)
 
-| датасет | репо | лицензия | доступ | статус для нас |
-|---|---|---|---|---|
-| CLEVR / CLEVR-Math | `HuggingFaceM4/clevr`, `laion/clevr-webdataset`, `dali-does/clevr-math` | CC-BY-4.0 | публичный | **train** (vision-этап + glue): 100K img, ~853K QA + scene graphs |
-| COCO Captions | HF mirrors | CC-BY-4.0 (контент) | публичный | train (caption alignment) |
-| Visual Genome | HF mirrors | custom academic | публичный | train subset 30–60K (отношения/позиции) по SPEC §7.3 |
-| Geometry3K | `hiyouga/geometry3k` (MIT), `xyliu6/geometry3k` (Apache-2.0) | MIT / Apache-2.0 | публичный | **train** glue (2101 train, image+problem+answer); test — eval |
-| GeoQA | `yiqingliang/geoqav-problems-dataset` (Apache-2.0), `stzhao/MVR-GeoQA` | Apache-2.0 | публичный / gated manual | train glue (~2K, image+problem+solution) |
-| MechVQA | `XiaofengAlg/MechVQA` | Apache-2.0 | публичный | train glue (~10K) + test eval (13 515 QA / 3 371 img всего) |
-| **наши Blender-сцены** | `data/scenes-pilot/` (валидировано) + gen-data до 150K | наш код | локально | train vision/glue/RL, ground truth (координаты, камера, depth, masks) |
-| MathVista | `AI4Math/MathVista` | CC-BY-SA-4.0 | публичный | **eval only** (testmini 1000 / test 5141) |
-| MMScan | `rbler/MMScan-llava-form` (CC-BY-4.0), `3dllm/MMScan-beta` | mixed | публичный | eval |
-| UniGeo / Geo170K | `Luckyjhg/Geo170K` | не указана | публичный | research/eval only (нет лицензии) |
-| IconQA | `lmms-lab-encoder/ICON-QA`, `tasksource/iconqa-text` | нет / CC-BY-NC-SA | публичный | research/eval only (NC) |
-| MathSpatial-Bench, SPAR-Bench, SpatialScore, ViewSpatial, GSU, SPACE | см. выше | NC/ND/нет данных | — | **eval only** |
+SPEC §7.3 and the v4 plan name these. `si train` does not read images. Eval
+will load local JSONL if you have it (`si-eval` `load_benchmark`) and will
+error if you do not.
 
-## RL-датасеты (роадмап v4, этап RLVR/GRPO)
+| Dataset | Repo named in the registry | License named | Intended use |
+| --- | --- | --- | --- |
+| CLEVR / CLEVR-Math | `HuggingFaceM4/clevr`, `laion/clevr-webdataset`, `dali-does/clevr-math` | CC-BY-4.0 | train when a vision stage exists |
+| COCO Captions | HF mirrors | CC-BY-4.0 for the content | caption alignment, later |
+| Visual Genome | HF mirrors | custom academic | subset 30–60K, later |
+| Geometry3K | `hiyouga/geometry3k` (MIT), `xyliu6/geometry3k` (Apache-2.0) | MIT / Apache-2.0 | later |
+| GeoQA | `yiqingliang/geoqav-problems-dataset`, `stzhao/MVR-GeoQA` | Apache-2.0 | later |
+| MechVQA | `XiaofengAlg/MechVQA` | Apache-2.0 | later; SPEC cites 13 515 QA / 3 371 images |
+| Blender scenes | `si gen-data` writes them locally | project code | code exists; scenes are not in git |
+| MathVista | `AI4Math/MathVista` | CC-BY-SA-4.0 | eval only (registry: testmini 1000 / test 5141) |
+| MMScan | `rbler/MMScan-llava-form`, `3dllm/MMScan-beta` | mixed | eval |
+| UniGeo / Geo170K | `Luckyjhg/Geo170K` | not stated | research/eval only |
+| IconQA | `lmms-lab-encoder/ICON-QA`, `tasksource/iconqa-text` | none / CC-BY-NC-SA | research/eval only (NC) |
+| MathSpatial-Bench, SPAR-Bench, SpatialScore, ViewSpatial, GSU, SPACE | see SPEC §7 | NC/ND or unknown | eval only |
 
-| источник | лицензия | использование |
-|---|---|---|
-| mathgen + spatialgen (наш генератор) | наш код | основной RL env: бесконечные верифицируемые задачи, награда = `verify` |
-| NuminaMath-CoT train minus `aime`/`amc` source | Apache-2.0 (gated, токен) | RL prompts, награда = math-verify/SymPy против `answer` |
-| OpenMathInstruct-2 train_5M | CC-BY-4.0 (gated, токен) | RL prompts, награда против `expected_answer` |
-| Blender-QA (наши сцены) | наш код | text+vision RL, награда = match с ground truth сцены |
-| eval-бенчи (чёрный список + SPaRC test, MathVista, GSU, SPACE…) | — | только оценка, никогда в RL-train |
+## RL sources (plan)
+
+| Source | License | Intended use |
+| --- | --- | --- |
+| mathgen + scene generator | project code | verifiable rewards. mathgen's checker is in `si-data`. GRPO has no CLI. |
+| NuminaMath-CoT train, dropping `aime` / `amc` | Apache-2.0, gated | prompts. SymPy is not wired in. |
+| OpenMathInstruct-2 | CC-BY-4.0, gated | prompts |
+| Blender QA | project code | not consumed by `si train` |
+| Eval benches | — | not for RL training |

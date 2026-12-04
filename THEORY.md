@@ -1,64 +1,173 @@
-# THEORY NOTES — теоретическая основа SPATIAL INTELLIGENCE (v1.1, декабрь 2026)
+# THEORY NOTES — research digest for SPATIAL INTELLIGENCE (v1.2, 2026-12-04)
 
-Сводка исследований субагентов: rust-ml-survey, lean-formal, papers-impl, research-gdn2-kernels, research-loop-recipes, research-dca-code, research-spatial-data, research-lean-ml.
+**Version:** v1.2 · **Date:** 2026-12-04 · **Status:** research digest, corrected where it contradicted the code
+**Russian mirror:** [THEORY.ru.md](THEORY.ru.md)
+**Code map:** [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md)
 
----
+v1.1 collected subagent surveys (rust-ml-survey, lean-formal, papers-impl,
+research-gdn2-kernels, research-loop-recipes, research-dca-code,
+research-spatial-data, research-lean-ml). Those notes are kept. Where they
+recommend a dependency the repository does not use, the paragraph says so.
+The implementation status file wins on "what the code does".
 
-## 1. Rust-стек (основная платформа)
+## 1. Rust stack
 
-**Рекомендуемый стек:**
-- **Обучение + кастомные ядра:** Burn 0.20 + CubeCL (CUDA/Wgpu бэкенды). Кастомные слои — через `backend_extension` / CubeCL `#[cube]`; backward для кастомных ядер — **вручную** (есть туториал Fusion + ручной backward).
-- **Инференс / генерация / rollout:** candle или mistral.rs v0.9.1 (загрузка SigLIP-2 чекпоинтов, safetensors, quant).
-- **Данные:** HF `tokenizers`, `safetensors`, `arrow`/`parquet`, `polars`, **liboxen** (версионирование датасетов), **Lance** (columnar ML-формат), **rerun** (визуализация 3D/depth сцен).
-- **Оркестрация:** tokio + reqwest. **Blender glue:** pyo3.
-- **Ручная работа (нет в Rust):** GRPO-цикл, distributed training (за пределами одной GPU), fused CUDA-ядра для наших слоёв.
-- **Есть референс-порт:** `swfsql/burn-deltanet` (DeltaNet/GDN-2 на Burn, CubeCL-ветка) — отправная точка; production delta-rule ядер на Rust/CubeCL пока нет.
+**What the code uses** (`rust/Cargo.toml`, `rust/Cargo.lock`):
 
-## 2. Что будем реализовывать в коде (из первоисточников)
+- **Training, model, and generation:** Burn **0.22.1**. Backend chosen at
+  runtime. Default feature for CI is flex (CPU). CUDA is `--features cuda` on
+  `si-cli`.
+- **GPU kernels:** CubeCL **0.11.4** (workspace requirement `0.11`), crate
+  `si-kernels`. Four `#[cube(launch)]` functions. Not the default training
+  graph (`si-model` features `fused` and `fused-kernels` default to off).
+- **Data:** `tokenizers` 0.23, `serde` / `serde_json`, `sha2`, `exr` for Blender
+  masks. No `polars`, `arrow`, Lance, Oxen, or Rerun dependency.
+- **Orchestration:** `tokio` in the workspace. Blender is `std::process::Command`
+  plus a generated Python script (`BlenderRunner`). No `pyo3`.
+- **Inference:** the same Burn model. `si generate` calls
+  `SpatialIntel::forward_logits_decode` unless `--no-cache` forces a full
+  forward. candle and mistral.rs are not dependencies.
 
-### GDN-2 (arXiv:2605.22791, NeurIPS 2026; код NVlabs/GatedDeltaNet-2 + fla-org/fla)
-Рекурренция: `S_t = (I − k_t(b_t⊙k_t)ᵀ)·Diag(exp(g_t))·S_{t−1} + k_t(w_t⊙v_t)ᵀ`
-- channel-wise erase gate `b` (key axis), write gate `w` (value axis), decay `g = −exp(A_log)·softplus(f_proj(x)+dt_bias)` в fp32.
-- L2-norm q,k в ядре; short conv k=4 (SiLU) на q,k,v; chunk=64, sub-chunk=16.
-- **Train (chunked WY):** KKT `A=β·K·Kᵀ⊙exp2(g_i−g_j)` → triangular solve `T=(I+tril(−A,−1))⁻¹` блоками 16×16 (recursive doubling) → `W=T·K, U=T·V` → inter-chunk scan `S += (U − W·Sᵀ)ᵀK` → output `O = Q·Sᵀ + (QKᵀ⊙M)(U−W·Sᵀ)`.
-- **Decode (fused recurrent):** `h *= exp(g); v' = w⊙v − (b⊙k)ᵀh; h += k·v'ᵀ; o = hᵀq` — fp32, per-token.
-- **Стабильность:** beta_guard (проекция erase-gate на non-expansive set, r2 = n·ν − a² ≥ 0), симметричный erase + decay-regulated residual write (Stable GDN-2, arXiv:2611.34051).
-- Референсы ядер: `fla/ops/gated_delta_rule/`, `fla/ops/gdn2/`, `fla/ops/common/` (chunk_delta_h, chunk_scaled_dot_kkt, solve_tril), `NVlabs/GatedDeltaNet-2/lit_gpt/gdn2_ops/chunk_gdn2.py`.
+**Earlier recommendation, not what was built.** v1.1 said Burn 0.20, candle or
+mistral.rs 0.9.1 for rollout, Lance/Oxen/Rerun/polars, pyo3, and "GRPO does
+not exist in Rust yet". **(inferred)** that list was a survey before the port
+settled on one Burn stack. GRPO now exists as a library (`si-train/src/grpo.rs`)
+and still has no CLI. Distributed training is still absent. A reference port
+`swfsql/burn-deltanet` was cited as a starting point; this tree does not vendor
+it. The equations live in `si-core` and `lean/spatial_intel`.
 
-### DCA (arXiv:2502.06785; кода Google нет, есть lucidrains/deep-cross-attention)
-- GRN-v3: `w̄_t = 1·ReLU(w_tᵀG_t)`, `g_t = (G_t ⊙ (b_t + w̄_t))·1`; init b=1, w=0 → тождественна ResNet на старте (ретрофит-совместимость).
-- Три GRN над стеком выходов слоёв → Q/K/V depth-wise causal cross-attention; k-DCA (first/last k слоёв, k=2).
-- На нашу модель (d=512, L=24, T=2K): overhead ~0.5% FLOPs, ~0.3–0.6% параметров, память стека ~10.5 МБ при k=2.
+Custom backward for the training step is the segment recompute in
+`si-model/src/model.rs`, not a Fusion tutorial copied in. Chunked
+cross-entropy (`si-train` feature `ce_chunked`) is off by default; the Lean
+file is `SpatialIntel/CE.lean`.
 
-### Recurrent Loop (arXiv:2610.00673 OrbitLM + 2609.36636 + 2611.35712 + 2611.29704)
-- Оптимум **R=4** итерации; прирост после 3–4 почти нулевой. Для расписания 1/2/4/6: **не включать R=1** (гейты схлопываются) — лучше {2,3,4} или фиксированные значения.
-- **LR warmup 1000 шагов обязателен** + KL/entropy reg exit-gate β=0.15 — иначе collapse exit-gate (LM loss этого не покажет; мониторить exit-дистрибуцию).
-- Pre-norm + learnable RMSNorm после каждого шага; bf16 compute + fp32 градиенты; activation checkpointing (не TBPTB); full BPTT.
-- Timestep conditioning: Loop/Branch gating (скалярные) или AdaLN; time grid перескалируется на инференсе. History-state injection (lag-1 difference) улучшает extrapolation.
-- Экстраполяция по глубине на инференсе работает для reasoning (не для memorization). KV-cache sharing между итерациями ~−50% памяти. Self-speculative decoding до 1.65×.
-- Код: `github.com/ai-forever/OrbitLM`.
+## 2. Equations the code is built around
 
-### Мультимодальность
-- SigLIP-2 замороженный ViT + 2-слойный MLP projector (GELU) — достаточно.
-- Qwen3.5 гибрид 3:1: `full_attention_interval=4`, GDN-1-стиль слой с `torch_chunk_gated_delta_rule` / `torch_recurrent_gated_delta_rule`.
+These are the formulas the Lean files and `si-core` use. Paper code paths are
+the sources the plan named (`fla/ops/gated_delta_rule/`, `fla/ops/gdn2/`,
+`NVlabs/GatedDeltaNet-2`). This digest does not re-audit those upstream trees.
 
-## 3. Синтетический датасет и eval
+### GDN-2
 
-- **Генерация:** BlenderProc (EEVEE Next ~0.76 с/кадр, один pass → RGB+depth+normals+instance seg+6D pose → HDF5/BOP/COCO), batch `blender -b -P`, docker-очереди чанками по 1000, seed-параметризация. 10K–50K сцен ≈ 1 GPU-неделя; 100K+ — ферма. Kubric — для video. Лицензия BlenderProc GPL-3.0 (учесть).
-- **Хранение/отладка:** Lance / Oxen (верzionирование), rerun (.rrd) для просмотра сцен с depth/seg.
-- **Бенчмарки:** VSR (65 отношений), CLEVR+CoGenT, CLEVRER, CLEVR-ER, VSI-Bench, OmniSpatial, MMSI-Bench, MindCube, SpatialEval hub + свой synthetic eval с program-based GT.
-- **Eval harness:** lmms-eval / lm-evaluation-harness, кастомные task-папки, accuracy per category.
+Recurrence, as in `DeltaRule` / the decode kernel comment:
 
-## 4. Lean 4 — формальная модель архитектуры
+`S' = (I − k uᵀ) (e^g · S) + k wvᵀ`, then `o = S'ᵀ q`, with `u = b ⊙ k` and
+`wv = w ⊙ v`.
 
-- Установлено локально: **Lean v4.36.0** через elan (`~/.elan/bin`), lake в комплекте.
-- Mathlib покрывает матрицы/нормы/билинейные формы; scan (`List.scanl` + ассоциативность) — база для теоремы chunk ≡ recurrent. ML-специфики (delta rule, SSM) в Mathlib нет — определяем сами.
-- Прецеденты 2026: **TorchLean** (arXiv:2602.22631, lean-dojo/TorchLean — своя модель как слой поверх их IR), lean-stat-learning-theory.
-- AI-пруверы: Leanstral (Mistral), DeepSeek-Prover-V2, Goedel-Prover-V2; hammers: Sledgehammer+Z3, LeanHammer; MCP: lean-lsp-mcp, lean-beam-mcp, leansearch.net.
-- **План формализации:** (1) scan-лемма → теорема **chunk ≡ recurrent** для (gated) delta rule — пока никем не доказана, наш шанс; (2) bounded state `‖S_t‖ ≤ C` при non-expansive erase; (3) спецификация нашего слоя (causality, bound на state); (4) опц. регистрация в TorchLean. Не в Lean: FLOPs, float32-устойчивость (→ Z3/sympy).
+- Channel-wise erase `b` (key axis), write gate `w` (value axis).
+- Decay is clamped softly into `[decay_min, decay_max]` with `decay_max ≤ 0`
+  (`si-model` `soft_clamp`, f64 reference `si-core` `math/decay.rs`). A hard
+  clamp is rejected because it kills the decay gradient (ADR-0005).
+- Presets: L2-norm of q and k, conv kernel 4, chunk 64. `sub_chunk = 16` is
+  the config field; the default solve is blocked 16×16 substitution
+  (`SolveMode::Blocked` in `chunkwise.rs`), not a separate CUDA sub-chunk kernel.
+- **Train:** chunked WY in `chunkwise::forward`, initial state `None` on each
+  call. Triangular factor via nilpotent sum or blocked substitution. Env
+  `SI_GDN2_SOLVE` selects `series`, `series64`, `row`/`substitution`, or the
+  default blocked mode.
+- **Decode:** `recurrent::step`, f32 state, one token, state returned to the
+  caller (`Gdn2Layer::forward_decode`).
+- **Stability in the proof:** T1.2 is only the symmetric erase. T1.3 assumes
+  `ρ < 1` with the constant below. Rust `beta_guard` exists for the symmetric
+  projection. Lean T1.4 (the Stable GDN-2 `r² = n·ν − a² ≥ 0` condition) is
+  still optional and not a theorem in the tree.
+- **T1.1 constant:** `‖x − (x·u) k‖ ≤ (1 + ‖k‖ ‖u‖) ‖x‖`
+  (`Warmup.erase_expand`). The form `√(1+‖k‖²‖u‖²)` is false
+  (`erase_sqrt_constant_counterexample`). v1.1 of the Lean plan wrote the
+  square-root form. The proof replaced it. Do not cite the square root as the
+  theorem.
 
-## 5. Бюджеты (перепроверено)
+### DCA
 
-- Локально 4060 Ti 8GB: 10–60M параметров влезают с checkpointing; 30M×20M токенов ≈ 2–3 дня.
-- vast.ai $3.51: RTX 3090 по $0.09/ч (~35–39 ч) или RTX 4090 по $0.27/ч (~12–13 ч) — влезает один прогон прототипа.
-- Бесплатно: Kaggle 2×T4 ~30 GPU-часов/нед (лучший вариант), Colab free T4 с непубличной квотой.
+The implemented identity is the init case proved in `DCA.dca_init_identity`:
+with the init weights, the combine step returns the last layer of the stack.
+The GRN-v3 formula in v1.1 (`b = 1`, `w = 0` at init, retrofit-compatible with
+a residual stack) is the story that theorem is about. FLOP overhead figures
+for `d = 512, L = 24, T = 2K` in v1.1 were estimates for a model this repo
+does not build (research preset is 9 layers, context 2048). They are not
+measurements.
+
+### Recurrent loop
+
+Paper notes kept as **external** claims, not as results of this repo: an
+optimum near `R = 4`, little gain after 3–4, warmup of 1000 steps, entropy
+regularisation, pre-norm, bf16 compute with fp32 state, activation
+checkpointing rather than truncated BPTT, history injection, depth
+extrapolation, KV sharing "about −50% memory", self-speculative decoding.
+Source named in v1.1: `github.com/ai-forever/OrbitLM`.
+
+**What this repo actually does** with those ideas:
+
+- Warmup minimum 1000 when the loop is enabled (ADR-0006, config validation).
+- `exit_entropy_beta = 0.15` on the presets; the trainer adds `β · H(exit)`
+  only when `exit_entropy_weight()` is positive (loop enabled and beta > 0).
+- Learnable RMSNorm after each iteration (`LoopCore::post_norm`).
+- AdaLN conditioning and lag-1 history on the research preset.
+- Recompute policies `None`, `LoopOnly`, `EveryIteration` (`si-core` `Recompute`).
+  `night_config.rs` selects `EveryIteration`.
+- KV sharing across iterations is **not** implemented. The field
+  `share_kv_cache` is unused. `state.rs` says a shared cache would mix keys
+  from iteration `r−1` into iteration `r` and change the logits. Memory for
+  the core is `O(1)` in context length because the state is per
+  `(iteration, block)`, not because a cache is shared.
+- The loop **does** re-run GDN layers every iteration, and it **does not**
+  continue the SSM from the previous iteration. See SPEC §3.3.
+
+### Multimodality
+
+v1.1: frozen SigLIP-2 ViT plus a 2-layer GELU MLP is enough, and Qwen3.5's
+3:1 hybrid is the pattern to copy.
+
+The research preset follows that shape (`vision/mod.rs`, interval 4) and then
+the text-run config turns vision off. No published SigLIP-2 checkpoint is
+loaded. Details: SPEC §3.6.
+
+## 3. Synthetic data and eval
+
+v1.1 named BlenderProc (GPL-3.0), EEVEE Next timings, Kubric, Lance, Oxen,
+Rerun, and an external harness (lmms-eval / lm-evaluation-harness), plus
+benchmarks VSR, CLEVR+CoGenT, CLEVRER, CLEVR-ER, VSI-Bench, OmniSpatial,
+MMSI-Bench, MindCube, SpatialEval.
+
+**In the tree:** a Rust scene sampler, a generated `blender -b -P` script, an
+EXR reader, and a validator (`si-data/src/blender/`). The eval crate is local
+(`si-eval`), with a registry of seven SPEC §12 benchmarks, not lmms-eval.
+BlenderProc, Kubric, Lance, Oxen, and Rerun are not dependencies. Scale
+targets (10K–150K scenes) and benchmark files are not in git.
+
+## 4. Lean 4
+
+Toolchain pin in the repo: Lean v4.36.0 (`lean/spatial_intel/lean-toolchain`)
+and mathlib v4.36.0 (`lakefile.toml`). This pass did not run `lake build`.
+
+v1.1 said the chunk ≡ recurrent theorem was still unproved and was the
+project's opening. That sentence is historical. The sources now state
+`chunked_eq_recurrent` and `chunked_outs_eq_recurrent` with no `sorry` in the
+Lean tree (search for `sorry` and `admit` is empty). Axiom audit commands are
+the `#print axioms` lines in `MainTheorem.lean`; they were not re-executed
+here.
+
+Also in Lean, beyond the original four layers: block triangular solve
+(`SolveTril.lean`), cross-entropy identities (`CE.lean`), recompute
+(`Recompute.lean`), smooth clamp (`SmoothClamp.lean`), and norm bounds
+(`FpBounds.lean`). STATUS.md lists two statements that are still not packaged
+as single theorems (hard clamp; the f32 consequence of
+`chunk_size · |decay_min| ≤ 80`).
+
+Not in Lean, still: GRPO, FLOPs, a full IEEE-754 semantics. The numeric
+tolerance lives in `si-kernels/src/plan.rs` `KERNELS` and in the verify-math
+CLI default (`1e-10` on the f64 chunk gate; per-kernel tolerances are larger,
+2e-3 or 5e-3).
+
+TorchLean registration (arXiv:2602.22631) was optional. It is not done.
+
+## 5. Budgets
+
+v1.1's hardware sketch (4060 Ti 8 GB, 10–60M with checkpointing, vast.ai and
+Kaggle prices) stays a planning note. Prices and "about 2–3 days" are not
+re-measured in this pass. SPEC §13.3 keeps the same table and labels it as
+planning.
+
+Script defaults that mention a measured tok/s (`fresh1.sh` 1842,
+`night_config.rs` 2382, comments in `chunkwise.rs`) are comments about past
+local benches. `runs/` does not contain those benches.

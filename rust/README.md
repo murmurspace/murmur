@@ -1,135 +1,179 @@
-# SPATIAL INTELLIGENCE — Rust-стек
+# Murmur — Rust workspace
 
-Реализация исследовательской архитектуры из [`../SPEC.md`](../SPEC.md) на Rust.
-Это **вторая цель проекта**: не только получить работающую модель, но и собрать
-весь пайплайн (архитектура, обучение, данные, генерация синтетики, валидация,
-бенчмарк, RL) на Rust.
+**Version:** v1.2 · **Date:** 2026-12-04 · **Status:** matches the crates
+**Russian mirror:** [README.ru.md](README.ru.md)
+**Spec:** [../SPEC.md](../SPEC.md) · **Status matrix:** [../docs/IMPLEMENTATION_STATUS.md](../docs/IMPLEMENTATION_STATUS.md)
 
-> **Статус: работает.** Стек собирается, тесты зелёные, на нём проведены
-> четыре прогона обучения (текст + математика) и полный набор проверок ядер.
->
-> | Проверка | Результат |
-> |---|---|
-> | `cargo test --workspace` | 299 passed, 0 failed, 1 ignored |
-> | `cargo build --release --features cuda` | 2м21с |
-> | `si verify-math` | OK=12, FAIL=0, SKIP=2 (нет `#[cube]`-ядер: `chunk_wu`, `chunk_out`) |
-> | `lake build` (`../lean/spatial_intel`) | 18282 jobs, exit 0, `sorry`/`admit` нет |
->
-> Версии: **Burn 0.22.1, CubeCL 0.11.4** (не 0.20 — README отставал от кода).
-> Уравнения ядер доказаны в Lean 4 и сверены численно; `verify-math` —
-> исполняемая сверка реализации с f64-эталоном `si-core`.
->
-> Чего в стеке ещё НЕТ: визуального энкодера (`vision: null`), пошагового
-> инференса с KV-кэшем (`ModelState`/`forward_decode` — мёртвый код, поэтому
-> `si generate` делает полный forward на токен ≈165 мс/токен), замкнутой
-> валидации QA против реального рендера 3D-сцен, CLI-команды для GRPO.
+The second project goal is a Rust pipeline: model, training, data, synthetic
+scenes, validation, benchmarks, and an RL library. Python is the script that
+Blender runs, generated from Rust (`si-data/src/blender/mod.rs`).
 
----
+Versions in `Cargo.toml` / `Cargo.lock`: **Burn 0.22.1**, **CubeCL 0.11.4**.
+Not Burn 0.20. The workspace Rust channel is 1.100 (`rust-toolchain.toml`).
 
-## 1. Карта крейтов
+## What a default test run contains
+
+`#[test]` attributes were counted by scanning `rust/**/*.rs` (no `target/`),
+after stripping comments. Detail and the cuda / `ce_chunked` exclusions:
+[../docs/IMPLEMENTATION_STATUS.md](../docs/IMPLEMENTATION_STATUS.md).
+
+Default `cargo test --workspace` compiles **367** tests, **1** ignored
+(`template_uniqueness_report`). A green run would report **366 passed, 0
+failed, 1 ignored**. This file used to say 299. The root README used to say
+365. Neither matches the current sources. `cargo test` was not executed for
+this edit.
+
+`si verify-math` builds 14 summary rows (`verify_math.rs`, `verify_kernels.rs`).
+Passing CPU build: OK=8, SKIP=6. Passing CUDA build with a device: OK=12,
+SKIP=2, because `chunk_wu` and `chunk_out` have no `#[cube]` body. Not re-run
+here. `lake build` was not re-run; the Lean tree has no `sorry` / `admit` text.
+
+## Crate map
 
 ```text
 rust/
 ├── crates/
-│   ├── si-core     эталон математики (f64, без ML-зависимостей)   ← сертифицировано
-│   ├── si-model    Burn: GDN-2 (chunked + recurrent), Loop, DCA, SigLIP-2
-│   ├── si-kernels  CubeCL-ядра + SIMT-эталоны их раскладки
-│   ├── si-data     манифесты Blender-сцен, генератор задач, датасеты, сплиты
-│   ├── si-train    цикл обучения, checkpoint/resume, GRPO
-│   ├── si-eval     бенчмарки и метрики
-│   └── si-cli      бинарь: train / eval / gen-data / generate / prepare-data /
-│                   bench / export / verify-math / verify-gpu / verify-kernels
-└── Cargo.toml      workspace, зависимости запинены
+│   ├── si-core     f64 reference (no Burn)
+│   ├── si-model    Burn: GDN-2 chunked + recurrent, loop, DCA, vision tower
+│   ├── si-kernels  SIMT references + #[cube] kernels (feature cuda)
+│   ├── si-data     Blender manifests, mathgen, dataset policy, splits
+│   ├── si-train    SFT step, checkpoints, GRPO library
+│   ├── si-eval     harness and metrics
+│   └── si-cli      binary `si`
+└── Cargo.toml
 ```
 
-Правило зависимостей: `si-core` не знает ни о Burn, ни о данных. `si-model`
-не знает о датасетах и оптимизаторах. `si-train` не содержит математики модели.
-Такое разделение позволяет сверять слои по отдельности.
+`si-core` does not depend on Burn or on datasets. `si-model` does not depend
+on the optimizer. `si-train` calls the model; it does not reimplement the
+GDN step. `si-data` is the only generator of scene ground truth. `si gen-data`
+calls it. Two generators would let answers drift from the picture.
 
-Единственный источник истины по данным — `si-data`. CLI (`si gen-data`) только
-оркестрирует: сэмплирование сцен, ground truth, отношения, QA и Python-скрипт
-рендера берутся из `si-data`. Дублирования генератора в CLI нет намеренно:
-два источника истины для ground truth означают, что ответы модели перестанут
-соответствовать картинке, и это не будет заметно.
+`si` subcommands (`si-cli/src/main.rs`): `prepare-data`, `train`, `bench`,
+`eval`, `gen-data`, `verify-math`, `generate`, `export`. `verify-kernels` and
+`verify-gpu` are modules used by `verify-math`, not separate commands.
+`verify-gpu` exists only in a `cuda` build.
 
-## 2. Что именно сертифицировано
+## What the proofs line up with
 
-| Утверждение | Lean | Rust-реализация |
-|---|---|---|
-| Chunked WY ≡ рекуррентный шаг, **любой** размер чанка | `ChunkEquiv.chunked_eq_recurrent` (T2.MAIN) | `si_core::math::chunk_equiv`, `si_model::nn::gdn2::{chunkwise, recurrent}` |
-| State ограничен при `ρ = e^g(1+‖k‖‖u‖) < 1` | `StateBounds.state_bound` (T1.3) | `si_core::math::ContractionCertificate` |
-| Growth-граница loop-а `κ^R‖h₀‖ + C(1−κ^R)/(1−κ)` | `Loop.loop_bound` (T3.1) | `si_core::math::loop_bound` |
-| Причинность итераций loop-а | `Loop.loop_causal`, `loopIter_causal` (T3.2) | `si_core::math::loop_iter` |
-| DCA = identity при init | `DCA.dca_init_identity` (T4.1) | `dca_init_weights` + нулевой `out_proj` в `nn::dca` |
-| Erase не растягивает при `u = βk`, `β‖k‖² ≤ 2` | `Warmup.erase_nonexpansive_symm` (T1.2) | `si_core::math::beta_guard` |
-| Граница роста erase `1 + ‖k‖‖u‖` (а не `√(1+‖k‖²‖u‖²)`) | `Warmup.erase_expand` (T1.1) | `si_core::math::erase_expand_bound` |
+| Statement | Lean | Rust |
+| --- | --- | --- |
+| Chunked WY ≡ recurrent step, any chunk length, state and outputs | `ChunkEquiv.chunked_eq_recurrent`, `chunked_outs_eq_recurrent`, `wy_chunk_outs` | `si_core::math` chunk/recurrent; `si_model::nn::gdn2::{chunkwise, recurrent}` |
+| State bound when `ρ = e^g (1 + ‖k‖ ‖u‖) < 1` | `StateBounds.state_bound` | `si_core::math::ContractionCertificate` |
+| Erase growth `1 + ‖k‖ ‖u‖`, not the square root | `Warmup.erase_expand` | `si_core::math::erase_expand_bound` |
+| Symmetric erase does not expand, `u = βk`, `β‖k‖² ≤ 2` | `Warmup.erase_nonexpansive_symm` | `si_core::math::beta_guard` |
+| Loop growth bound and causality | `Loop.loop_bound`, `loop_causal` | `si_core::math` loop helpers |
+| DCA returns the last layer at init | `DCA.dca_init_identity` | `dca_init_weights`, `nn::dca` |
+| Surrogate backward / recompute | `Recompute.lean` | `SpatialIntel::forward_backward_recompute` |
 
-Полный список и статус — [`../lean/spatial_intel/STATUS.md`](../lean/spatial_intel/STATUS.md).
+`plan.rs` still describes `chunk_out` as proved only for `C = 1, 2` with the
+general case numeric. `ChunkEquiv.wy_chunk_outs` is stated for a general
+chunk. The registry string is stale. This docs change does not edit Rust.
 
-## 3. Архитектура модели (кратко)
+## Model
 
 ```text
-текст ──▶ Embedding ─┬─▶ pre-блоки ─▶ recurrent core ×R ─▶ post-блоки ─▶ RMSNorm ─▶ lm_head
-изображение ─▶ SigLIP-2 (frozen) ─▶ pixel-shuffle ─▶ MLP ─┘
+tokens ──▶ Embedding ─┬─▶ pre blocks ─▶ core blocks × R ─▶ post blocks ─▶ RMSNorm ─▶ tied lm_head
+image  ──▶ SigLIP-shaped ViT (detach) ─▶ pixel-shuffle ─▶ MLP ─┘   (only if config.vision is Some and an image tensor is passed)
 ```
 
-* **GDN-2** (`nn::gdn2`) — основное линейное внимание. Два пути, тождественные
-  по теореме: chunked WY (трейn) и рекуррентный decode (инференс).
-* **Recurrent Loop** (`nn::loop_core`) — средние блоки исполняются `R` раз;
-  `R ∈ {2,3,4}` при обучении, иное `R` допустимо на инференсе (экстраполяция
-  глубины). Loop Conditioning — AdaLN; History State — lag-1 difference.
-* **DCA** (`nn::dca`) — depth-wise attention по истории слоёв; при init
-  выходной проектор нулевой, поэтому вставка не ломает baseline.
-* **Full attention** (`nn::attention`) — каждый `full_attention_interval`-й слой
-  (гибрид 3:1, как Qwen3.5-0.8B), GQA + RoPE.
-* **Vision** (`vision`) — замороженный ViT SigLIP-2, `detach` на выходе,
-  2×2 pixel-shuffle (1024 → 256 токенов), 2-слойный MLP-проектор.
+- **GDN-2** (`nn::gdn2`). Training calls `forward_train` → `chunkwise::forward`
+  with `state: None`. Decode calls `forward_decode` and returns a new
+  `Gdn2State`.
+- **Loop** (`nn::loop_core`). The middle blocks run `R` times. Each iteration
+  **re-runs** GDN (and attention) on the current hidden sequence and **starts
+  the GDN scan at zero**. The SSM is not continued from iteration `r−1` into
+  `r`. The hidden vector, lag-1 history (`iteration_tail` / `history_mix`),
+  and the DCA history (`history.push` inside the loop) do carry.
+  Decode stores `states[r][j]` and writes GDN state **across tokens of that
+  iteration** (`forward_decode`). The comment on that function says a single
+  shared state would make iteration `r` a continuation of `r−1` for the same
+  token, which the full forward does not do.
+- **`share_kv_cache`** is on the config and unused (`state.rs`).
+- **DCA** (`nn::dca`). Research preset enables it. Prototype does not.
+- **Full attention** every `full_attention_interval` layer (4 on both presets),
+  GQA + RoPE.
+- **Vision** (`vision`). Research preset constructs a tower. `night_config.rs`
+  then sets `vision: None` because `si train` reads `tokens.bin` only. No
+  function loads `google/siglip2-base-patch16-512`. The "≈58M trainable"
+  comment on `ModelConfig::research` **includes** the trainable adapter.
+  Text runs are that preset minus vision. `estimate_params` was not executed
+  for these docs. The unit test only checks that full `research()` is inside
+  30–60M trainable.
 
-Пресеты: `ModelConfig::prototype()` (10–20M) и `ModelConfig::research()`
-(30–60M) — `si_core::config`. Аналитическая оценка параметров:
-`si_model::model::estimate_params`.
+Presets: `ModelConfig::prototype`, `ModelConfig::research` (`si-core/src/config.rs`).
 
-## 4. Инварианты, которые нельзя нарушать
+## Decode
 
-1. **State GDN-2 — f32**, даже при bf16-вычислениях (THEORY §2).
-2. **`g` ограничен мягко** (гладкий `soft_clamp` в `[decay_min, decay_max]`,
-   `si_model::nn::gdn2::soft_clamp`; f64-эталон — `si_core::math::decay::soft_clamp`),
-   `decay_max ≤ 0`: `decay > 1` на шаг превращает state в источник расходимости, и
-   T1.3 перестаёт работать. Жёсткий `clamp` запрещён: он обнуляет градиент по
-   `a_log`/`f_proj`/`dt_bias` и убивает decay-ветку. Плюс инвариант
-   `chunk_size · |decay_min| ≤ 80` (`Gdn2Config::validate`, `DECAY_SIGMA_LIMIT`).
-3. **chunked и recurrent пути обязаны совпадать** — это теорема, а не
-   приближение. Расхождение = баг.
-4. **LR warmup ≥ 1000 шагов** для loop-моделей: иначе collapse exit-гейта,
-   который не виден в LM-loss (THEORY §2).
-5. **Никакой утечки test → train**: сплиты по сценам/семействам/seed
+`si generate` is incremental unless `--no-cache`:
+
+- `generate_incremental` → `SpatialIntel::forward_logits_decode` and
+  `ModelState` (`si-cli/src/commands/generate.rs`, `si-model/src/model.rs`,
+  `si-model/src/state.rs`).
+- `generate_full_forward` is the full sequence every token.
+- `si-model/tests/decode_equivalence.rs` compares them on a small config
+  (tolerance stated in the test: 1e-4). Not re-run here.
+
+GDN state does not grow with context length. Attention KV does. There is no
+"165 ms/token" constant in the source. The command prints ms/token when it runs.
+
+## Invariants
+
+1. GDN state stays f32 (`chunkwise::forward`, `Gdn2State::zeros`).
+2. `g` is soft-clamped into `[decay_min, decay_max]` with `decay_max ≤ 0`.
+   Hard clamp is forbidden (ADR-0005). `Gdn2Config::validate` also requires
+   `chunk_size · |decay_min| ≤ 80` (`DECAY_SIGMA_LIMIT`).
+3. Chunked and recurrent forms are supposed to match. A gap past tolerance is
+   a bug (ADR-0002), not an approximation. The Lean statement is exact
+   arithmetic; the gate is numeric.
+4. Loop models need warmup ≥ 1000 (`LoopConfig` / train validation, ADR-0006).
+5. Split assignment must not leak test into train
    (`si_data::manifest::assign_split`, `si_data::datasets::check_no_leakage`).
-6. **Длина рассуждения не вознаграждается** в RL — только правильность,
-   единицы и соблюдение ограничений (SPEC §10).
+6. GRPO rewards are for correctness, units, and constraints (`si-train/src/grpo.rs`).
+   There is no `si grpo` command.
 
-## 5. Как это будет собираться (следующий этап)
+## Kernels
 
-Порядок намеренно узкий: сначала математика, потом всё остальное.
+`si_kernels::plan::KERNELS`:
+
+| Name | SIMT | `#[cube]` |
+| --- | --- | --- |
+| `recurrent_step` | yes | yes (`cuda/mod.rs`) |
+| `chunk_kkt` | yes | yes |
+| `solve_tril` | yes | yes |
+| `chunk_state_scan` | `simt::chunk_state_step` | `chunk_state_step` |
+| `chunk_wu` | yes | no |
+| `chunk_out` | yes | no |
+
+Default training does not call these. It uses Burn tensors in `si-model`.
+Optional features `fused` and `fused-kernels` are off. Chunked CE
+(`ce_chunked` on `si-train`) is off. Default triangular solve is
+`SolveMode::Blocked` unless `SI_GDN2_SOLVE` says otherwise (`chunkwise.rs`).
+
+## Checks
 
 ```bash
 cd rust
-cargo test  -p si-core          # chunked ≡ recurrent на f64, сплиты, decay-гарды
-cargo test  -p si-kernels       # SIMT-эталоны ≡ si_core
-cargo test  -p si-model         # Burn-пути ≡ si_core (малые тензоры, feature debug-reference)
-cargo run   -p si-cli -- verify-math   # исполняемая спецификация T2.MAIN
+cargo test --workspace
+cargo run -p si-cli -- verify-math
 ```
 
-Дальше — по этапам SPEC §10: этап 0 (архитектура) → 1 (текст/математика) →
-2 (визуальное выравнивание) → 3 (пространственное обучение) → 4 (SFT) → 5 (RL).
+CUDA build adds the four `#[cube]` rows inside `verify-math`. It does not add
+a `verify-gpu` subcommand.
 
-## 6. Известные риски (честно)
+## Known gaps
 
-| Риск | Где | Что делаем |
-|---|---|---|
-| API Burn 0.22.1 / CubeCL 0.11.4 дрейфует | все крейты | версии запинены в `Cargo.toml`; после обновления прогоняются `verify-math` и `cargo test --workspace` |
-| Абсолютные `e^{±σ}` переполняются при сильном decay | `si_core::math::chunk`, `si_model::nn::gdn2::chunkwise` | smooth-clamp `g` (D1) + инвариант `chunk_size·\|decay_min\| ≤ 80` (`DECAY_SIGMA_LIMIT`), state f32, сверка с f64-эталоном. **`SubChunkScale` в силиконе НЕ подключён** — существует только как определение в `si_core::math::chunk` и как тестовая конфигурация |
-| Полная нильпотентная сумма `T` — `O(C)` матмулов **и усиление ошибки при TF32** | `chunkwise::solve_unit_lower` | умолчание — **блочная подстановка** 16×16 (`SolveMode::Blocked`): диагональные блоки решаются подстановкой одним проходом (15 шагов вместо 63), вне диагонали — матмулы `T_ij = −D_i Σ N_il T_lj`. Коэффициенты порядка единиц, усиления нет. Замер (`si bench --recompute every-iteration`, seq 512 / mb 4, RTX 4060 Ti): 1842 ток/с, `rel(T)` 6e-8, `\|T\|` = 1.000, пик 1298 MiB из 8188. Построчная подстановка — 908 ток/с, ряд f64 — 246 ток/с, прежний ряд f32 — 2152 ток/с но `\|T\| ≈ 10.3` и `NaN` в лоссе |
-| Веса SigLIP-2 не загружены (архитектура зафиксирована, веса — позже) | `vision` | загрузка чекпоинта — отдельный шаг с проверкой карты имён |
-| Чекпоинты требуют `SpatialIntel<B>: Record` | `si-train::{checkpoint, trainer}` | требование вынесено в `where`-условия; если `#[derive(Module)]` в Burn 0.20 не даёт `Record` автоматически — добавить `#[derive(Record)]` на `SpatialIntel` |
-| Оптимизатор: `burn::nn::optim::{AdamW, AdamWConfig}` и `GradientsParams::from_grads` | `si-train::trainer` | сверить путь/сигнатуры при первой сборке (математика шага от этого не зависит) |
-| Blender/SymPy — внешние инструменты | `si-data` | только оркестрация из Rust; Python как glue (SPEC §1) |
+| Gap | Where it shows |
+| --- | --- |
+| Burn / CubeCL API drift | pins in `Cargo.toml`; re-run `verify-math` after a bump |
+| `SubChunkScale` | defined in `si-core` `math/chunk.rs`, not used by `chunkwise::forward` |
+| `e^{±σ}` overflow if decay is not clamped | `DECAY_SIGMA_LIMIT`, soft clamp |
+| SigLIP-2 published weights | not loaded |
+| `si train` images | no input path in `commands/train.rs` |
+| GRPO CLI and SymPy process | library and trait only |
+| Ablations A–I, benchmark scores | harness only |
+| Run logs and the ppl figures in older docs | not in `runs/` |
+| Comments that quote tok/s (1842, 908, 246, 2152) | comments in `chunkwise.rs`, not files under `runs/` |
+
+`rust/docs/*.md` are working notes (API extracts, perf write-ups). They are
+not this status page. Several quote local bench numbers that are not committed
+as artifacts.

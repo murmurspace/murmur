@@ -1,95 +1,103 @@
 # Reproducibility
 
-**Version:** v1.0 · **Date:** 2026-12-04 · **Status:** final
+**Version:** v1.1 · **Date:** 2026-12-04 · **Status:** what is in git, and what is only a record
 **Russian mirror:** [reproducibility.ru.md](reproducibility.ru.md)
 
-This document describes how to reproduce the training runs and checks of this
-repository: toolchains, lock files, seeds, data checksums, expected metrics.
-
-## Toolchains and locks (all committed)
+## What you can rebuild from this repository
 
 | Component | Pin | File |
-|---|---|---|
-| Rust | 1.100 (via rustup) | `rust/rust-toolchain.toml` |
-| Rust dependencies | exact | `rust/Cargo.lock` (committed) |
-| Lean | v4.36.0 + mathlib v4.36.0 | `lean/spatial_intel/lean-toolchain`, `lake-manifest.json` |
-
-Builds:
+| --- | --- | --- |
+| Rust | channel 1.100 | `rust/rust-toolchain.toml` |
+| Rust dependencies | lockfile | `rust/Cargo.lock` |
+| Burn / CubeCL | 0.22.1 / 0.11.4 | `rust/Cargo.toml`, `rust/Cargo.lock` |
+| Lean | v4.36.0, mathlib v4.36.0 | `lean/spatial_intel/lean-toolchain`, `lakefile.toml`, `lake-manifest.json` |
 
 ```bash
-# CPU (CI, dev machines) — flex backend is the default feature
 cd rust && cargo build --release
-
-# GPU (CUDA)
 cd rust && CUDA_PATH=/opt/cuda cargo build --release -p si-cli --no-default-features --features cuda
-
-# Lean proofs
 cd lean/spatial_intel && lake exe cache get && lake build
 ```
 
-## Checks (regression gates)
-
 ```bash
 cd rust
-cargo test --workspace                              # 365 passed, 0 failed, 1 ignored (2026-12-04)
-cargo run --release -p si-cli -- verify-math        # CPU build: OK=8 FAIL=0 SKIP=6; CUDA build: OK=12 FAIL=0 SKIP=2
+cargo test --workspace
+cargo run --release -p si-cli -- verify-math
 ```
 
-`verify-math` is the executable gate for the Lean theorem T2.MAIN
-(chunked ≡ recurrent): it compares the implementation against the f64 reference
-in `si-core` on random configurations. `FAIL > 0` exits non-zero.
+`cargo test` was not executed while these docs were edited. A static count of
+`#[test]` says the default workspace build compiles 367 tests, one of them
+ignored. The method is in
+[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md). Older text in this file
+said "365 passed".
 
-## Training runs
+`verify-math` compares the f64 reference to the chunked and recurrent forms
+and to the kernel registry. The summary has 14 rows. A passing CPU run prints
+OK=8, SKIP=6. A passing CUDA run with a device prints OK=12, SKIP=2. That
+arithmetic is in `si-cli/src/commands/verify_math.rs` and `verify_kernels.rs`.
+It was not re-run here. `FAIL > 0` is a non-zero exit (`gate_result`).
 
-`runs/` is gitignored (checkpoints are GBs). Each run directory contains
-`config.json`, `data/meta.json` (sha256 of `tokens.bin`/`tokenizer.json`),
-`summary.json`, `history.json`, `train.log`, `ckpt/`.
+## What you cannot rebuild from git alone
 
-| Run | Script | Model | Data | Steps | Tokens seen | Wall time | best val ppl | skipped | nonfinite grads |
-|---|---|---|---|---|---|---|---|---|---|
-| `fresh1` | `rust/scripts/fresh1.sh` (+ `supervise-fresh1.sh`) | 58M research preset | `data/corpus`: 369 105 docs / 96 406 563 tok (jsonl 68.6% + mathgen 31.4%, seed 2031) | 32 378 | 66 054 404 | 470.7 min | **12.64** | 0 | 0 |
-| `fresh2` | `rust/scripts/fresh2.sh` (+ `supervise-fresh2.sh`) | same, `--init-from runs/fresh1/ckpt`, lr 1e-4 | `data/corpus-fresh2`: 132 569 docs / 77 945 957 tok (jsonl 88.9% + mathgen 11.1%, seed 4242) | 8 085 | 16 530 465 | 123.9 min | 36.48 (own val split) | 0 | 0 |
+`runs/` is gitignored. The only tracked file is [../runs/README.md](../runs/README.md).
+`data/` is gitignored except [../data/README.md](../data/README.md).
 
-Notes:
+The table below is a **record that earlier docs stated**. The numbers are not
+in the scripts, not in a committed JSON file, and not in `runs/`. Do not treat
+them as verified by this tree. They are kept so the record is not silently
+deleted. sha256 strings in the same record cannot be checked either.
 
-- `fresh2` val ppl is **not comparable** to `fresh1`: it is measured on fresh2's
-  own validation split (different data), not on fresh1's.
-- Data integrity: `runs/fresh1/data/meta.json` → `tokens.bin`
-  sha256 `571d3c24cee74cb08179f417ac726c41b1af5dab9c9c6ef35bcd0432ec53740a`;
-  `runs/fresh2/data/meta.json` → `69ce738bbc6f7e80d9584939385bf38c17e66b3c06ddb211b4667c7b3b3ee399`.
-- peak memory both runs: 1 361 051 648 B (burn pool probe).
+| Run | Script that exists | Recorded model note | Recorded data note | Recorded steps | Recorded tokens | Recorded wall time | Recorded best val ppl | Recorded skipped | Recorded non-finite grads |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `fresh1` | `rust/scripts/fresh1.sh` | text research preset | `data/corpus`, 369 105 docs / 96 406 563 tok, seed 2031 | 32 378 | 66 054 404 | 470.7 min | 12.64 | 0 | 0 |
+| `fresh2` | `rust/scripts/fresh2.sh` | init from fresh1, lr 1e-4 | `data/corpus-fresh2`, 132 569 docs / 77 945 957 tok, seed 4242 | 8 085 | 16 530 465 | 123.9 min | 36.48 on its own split | 0 | 0 |
 
-### Key config fields (`runs/<run>/config.json`)
+Recorded sha256 of `tokens.bin`, also unverifiable here:
 
-- model: vocab 16384 (BPE), d_model 512, 9 layers, full attention every 4th
-  layer, 8 heads / 2 KV heads; GDN-2: chunk 64 / sub-chunk 16, decay clamp
-  [-0.5, 0], state f32, beta_guard on; DCA enabled (first/last 2 layers);
-  recurrent loop over layers 4–8, R=4 at train (randomized ∈ {2,3,4}),
-  AdaLN conditioning, lag-1 history state; `vision: null`.
-- train: seq 512, micro-batch 4, AdamW lr 3e-4 (fresh1) / 1e-4 (fresh2), cosine
-  with min-lr ratio 0.1, **warmup 1000 steps** (hard minimum for loop models,
-  see ADR-0006), grad clip 1.0, recompute `every_iteration`, ckpt every 1000,
-  keep 5; seeds 2031 (fresh1) / 4242 (fresh2).
+- fresh1: `571d3c24cee74cb08179f417ac726c41b1af5dab9c9c6ef35bcd0432ec53740a`
+- fresh2: `69ce738bbc6f7e80d9584939385bf38c17e66b3c06ddb211b4667c7b3b3ee399`
 
-### Run scripts and env overrides
+Recorded note that fresh2's validation split is not fresh1's: that sentence
+was part of the same record. There is no `summary.json` to confirm it.
 
-Scripts in `rust/scripts/` accept env overrides, e.g.:
+Recorded peak memory "1 361 051 648 B" is the same kind of figure.
 
-```bash
-HOURS=10 TOKENS_PER_SEC=2300 MATHGEN=100000 MATHGEN_SEED=4242 SEQ_LEN=512 MICRO_BATCH=4 \
-  bash rust/scripts/fresh2.sh --dry-run     # validates config without training
-```
+### What the scripts actually set
 
-`--dry-run` runs `si train --config … --dry-run` and prints the resolved config;
-it still requires the data directory to exist (build corpora first with
-`si prepare-data`, see `docs/datasets.md`).
+`fresh1.sh` / `fresh2.sh` generate JSON by running `si-cli`'s `night_config`
+example and then patching budget fields with `jq`. `night_config.rs`:
 
-## Determinism and seeds
+- starts from `ModelConfig::research()` and sets **`vision = None`**
+- seq 512, micro-batch 4, warmup 1000, AdamW, cosine, `recompute: EveryIteration`
+- `bf16: false`, `rl: None`
 
-- **Deterministic given the seed:** mathgen/spatialgen data generation
-  (`MATHGEN_SEED` / config `seed`), weight init, data order, LR schedule.
-- **Not bit-deterministic:** CUDA kernel atomics and reduction order on GPU
-  (TF32/fp32 accumulation differences); therefore `verify-math` uses tolerances
-  and run metrics are compared with tolerance, not bit-exact.
-- Every run config carries `seed`, and `data/meta.json` carries sha256 of the
-  token stream — a run is reproducible from (config, seed, data hash).
+`fresh1.sh` then sets lr `0.0003`, seed from `MATHGEN_SEED` (default 2031),
+`ckpt_every` 1000, `ckpt_keep` 5, `eval_every` 500. Default
+`TOKENS_PER_SEC` in that script is 1842, and `MATHGEN` is 350000. Those
+defaults are not the recorded "66 054 404 tokens" row. The token row depends
+on a wall-clock budget (`HOURS`, default 8) times the tok/s default. This
+pass did not execute the script.
+
+The comment on `ModelConfig::research` says about 58M trainable **with** the
+visual adapter. These scripts turn the adapter off. Calling the run "58M" is
+the older docs' phrase, not `estimate_params` of the JSON the script writes.
+`estimate_params` was not executed here.
+
+`fresh1.sh` does not pass `--init-from`. `fresh2.sh` does: `TRAIN_ARGS` includes
+`--init-from` pointing at `runs/fresh1/ckpt` (see the script), and the jq patch
+sets `.train.lr = 0.0001`. The checkpoint directory itself is not in git, so
+the flag is real and the weights it would load are not.
+
+## Determinism
+
+From the code, not from a bit-match experiment:
+
+- mathgen and the scene sampler take a seed (`si-data`).
+- `TrainConfig.seed` is on the run config (`night_config.rs` writes one).
+- `verify-math` takes `--seed` (default `0xC0FFEE` in `VerifyMathArgs`) and a
+  tolerance (default `1e-10` for the f64 chunk gate).
+- GPU reduction order is not claimed to be bit-stable. The kernel tolerances
+  in `si-kernels/src/plan.rs` are the contract (2e-3 or 5e-3).
+
+A finished run would be described by its config, its seed, and a hash of
+`tokens.bin`. `si prepare-data` writes `meta.json` with sha256
+(`si-cli/src/commands/prepare_data/meta.rs`). No such file is committed.
