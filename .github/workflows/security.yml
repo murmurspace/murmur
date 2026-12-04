@@ -23,13 +23,15 @@ jobs:
         with:
           fetch-depth: 0 # full history scan
       # gitleaks-action@v2 now requires a paid license secret; install the
-      # OSS binary directly instead (same engine, no license gate).
+      # pinned OSS release binary directly instead (same engine, no license).
       - name: install gitleaks
         run: |
-          curl -sSfL https://raw.githubusercontent.com/gitleaks/gitleaks/master/scripts/install.sh | sh -s -- -b "$RUNNER_TEMP/gitleaks-bin"
-          "$RUNNER_TEMP/gitleaks-bin/gitleaks" version
+          VER=8.24.3
+          curl -sSfL -o /tmp/gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${VER}/gitleaks_${VER}_linux_x64.tar.gz"
+          tar -xzf /tmp/gitleaks.tgz -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" version
       - name: gitleaks detect (full history)
-        run: '"$RUNNER_TEMP/gitleaks-bin/gitleaks" detect --source . --redact --log-opts=--all --report-format sarif --report-path gitleaks.sarif'
+        run: '"$RUNNER_TEMP/gitleaks" detect --source . --redact --log-opts=--all --report-format sarif --report-path gitleaks.sarif'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

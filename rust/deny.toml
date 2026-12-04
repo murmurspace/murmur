@@ -5,6 +5,7 @@
 all-features = false
 
 [licenses]
+version = 2  # v2: unlicensed and non-allowlisted licenses are denied by default
 confidence-threshold = 0.8
 allow = [
   "Apache-2.0",
@@ -20,7 +21,6 @@ allow = [
   "0BSD",
   "MPL-2.0", # weak/copyleft-ok for build-time tooling only; review new additions
 ]
-unlicensed = "deny"
 
 [bans]
 # `deny` would need a whitelist of every duplicated transitive crate in the
