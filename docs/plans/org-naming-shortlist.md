@@ -2,7 +2,7 @@
 
 **Дата:** 2026-12-04. **Статус:** v1, final — все статусы проверены live-запросами в день составления.
 **Цель:** выбрать имя GitHub organization, которое: (1) содержит `murmur` (GitHub case-insensitive); (2) свободно в namespace GitHub (ни org, ни user); (3) дружит с доменом `murmur.tech` — короткое, читаемое, без дефиса в идеале; (4) свободно в Hugging Face orgs (веса/датасеты).
-**Репо:** `orkrs/spatial-intelligence` (приватный staging), ветка `master`.
+**Репо:** `murmurspace/murmur` (приватный staging), ветка `master`.
 
 ---
 

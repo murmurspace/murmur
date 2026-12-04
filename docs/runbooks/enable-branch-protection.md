@@ -23,7 +23,7 @@ gh api /repos/<owner>/<repo>/branches/master/protection \
 printf '{"security_and_analysis":{"secret_scanning":{"status":"enabled"},"secret_scanning_push_protection":{"status":"enabled"}}}' \
   | gh api -X PATCH /repos/<owner>/<repo> --input -
 
-# 5. repo hygiene settings (already applied on orkrs/spatial-intelligence)
+# 5. repo hygiene settings (already applied on murmurspace/murmur)
 gh api -X PATCH /repos/<owner>/<repo> \
   -F delete_branch_on_merge=true -F allow_squash_merge=true \
   -F allow_merge_commit=false -F allow_rebase_merge=true

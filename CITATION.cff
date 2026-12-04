@@ -4,8 +4,8 @@ title: "Murmur: certified chunked≡recurrent GDN-2 and recurrent loops in a 58M
 type: software
 authors:
   - name: "SPATIAL INTELLIGENCE project contributors"
-repository-code: "https://github.com/orkrs/spatial-intelligence"
-url: "https://github.com/orkrs/spatial-intelligence"
+repository-code: "https://github.com/murmurspace/murmur"
+url: "https://github.com/murmurspace/murmur"
 license: Apache-2.0
 version: 0.1.0
 date-released: 2026-12-04

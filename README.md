@@ -15,8 +15,8 @@ bounds, loop causality, DCA identity — 0 `sorry`), and the Rust/CubeCL
 implementation is checked against an f64 reference by an executable gate
 (`si verify-math`).
 
-[![CI](https://github.com/orkrs/spatial-intelligence/actions/workflows/rust.yml/badge.svg)](https://github.com/orkrs/spatial-intelligence/actions/workflows/rust.yml)
-[![Lean](https://github.com/orkrs/spatial-intelligence/actions/workflows/lean.yml/badge.svg)](https://github.com/orkrs/spatial-intelligence/actions/workflows/lean.yml)
+[![CI](https://github.com/murmurspace/murmur/actions/workflows/rust.yml/badge.svg)](https://github.com/murmurspace/murmur/actions/workflows/rust.yml)
+[![Lean](https://github.com/murmurspace/murmur/actions/workflows/lean.yml/badge.svg)](https://github.com/murmurspace/murmur/actions/workflows/lean.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 ## Status
@@ -38,7 +38,7 @@ not production models. Details: [docs/reproducibility.md](docs/reproducibility.m
 ## Quick start
 
 ```bash
-git clone https://github.com/orkrs/spatial-intelligence.git
+git clone https://github.com/murmurspace/murmur.git
 cd murmur/rust
 cargo build --release                 # CPU backend (flex) by default
 cargo test --workspace                # full test suite
@@ -106,7 +106,7 @@ If you use this work, please cite it — see [CITATION.cff](CITATION.cff):
   title  = {Murmur: certified chunked≡recurrent GDN-2 and recurrent loops in a 58M spatial-reasoning LM},
   author = {{SPATIAL INTELLIGENCE project contributors}},
   year   = {2026},
-  url    = {https://github.com/orkrs/spatial-intelligence}
+  url    = {https://github.com/murmurspace/murmur}
 }
 ```
 
