@@ -24,7 +24,7 @@ Murmur (SPATIAL INTELLIGENCE) — исследовательский стек н
 | Проверка | Результат (2026-12-04) |
 |---|---|
 | `cargo test --workspace` | 365 passed, 0 failed, 1 ignored |
-| `si verify-math` (исполняемая проверка chunked ≡ recurrent) | OK=12, FAIL=0, SKIP=2 |
+| `si verify-math` (исполняемая проверка chunked ≡ recurrent) | CPU-сборка: OK=8, FAIL=0, SKIP=6 · CUDA-сборка: OK=12, FAIL=0, SKIP=2 |
 | `lake build` (Lean 4, `lean/spatial_intel`) | 0 `sorry`; аксиомы ⊆ {propext, Classical.choice, Quot.sound} |
 | Прогон `fresh1` (58M, 66.0M токенов) | лучшая val ppl **12.64**, 0 пропусков, 0 non-finite шагов |
 | Прогон `fresh2` (+16.5M токенов, init от fresh1) | завершён штатно, см. [docs/reproducibility.md](docs/reproducibility.md) |
@@ -42,7 +42,7 @@ git clone https://github.com/murmur-ai/murmur.git
 cd murmur/rust
 cargo build --release                 # по умолчанию CPU-бэкенд (flex)
 cargo test --workspace                # полный набор тестов
-cargo run --release -p si-cli -- verify-math   # ожидается OK=12 FAIL=0 SKIP=2
+cargo run --release -p si-cli -- verify-math   # CPU: OK=8 FAIL=0 SKIP=6
 cargo run --release -p si-cli -- train --help  # CLI обучения
 ```
 

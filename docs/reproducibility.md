@@ -32,7 +32,7 @@ cd lean/spatial_intel && lake exe cache get && lake build
 ```bash
 cd rust
 cargo test --workspace                              # 365 passed, 0 failed, 1 ignored (2026-12-04)
-cargo run --release -p si-cli -- verify-math        # expect OK=12 FAIL=0 SKIP=2 (CPU build: #[cube] kernels SKIP)
+cargo run --release -p si-cli -- verify-math        # CPU build: OK=8 FAIL=0 SKIP=6; CUDA build: OK=12 FAIL=0 SKIP=2
 ```
 
 `verify-math` is the executable gate for the Lean theorem T2.MAIN

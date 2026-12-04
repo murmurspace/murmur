@@ -65,7 +65,7 @@ jobs:
         with:
           working-directory: rust
       # CPU (flex) build: SIMT references always checked, #[cube] kernels SKIP.
-      # Expect OK=12 FAIL=0 SKIP=2; FAIL>0 exits non-zero.
+      # CPU build measured 2026-12-04: OK=8 FAIL=0 SKIP=6 (cuda kernels SKIP); FAIL>0 exits non-zero.
       - run: cargo run --release -p si-cli -- verify-math
 
   build:

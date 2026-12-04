@@ -24,7 +24,7 @@ implementation is checked against an f64 reference by an executable gate
 | Check | Result (2026-12-04) |
 |---|---|
 | `cargo test --workspace` | 365 passed, 0 failed, 1 ignored |
-| `si verify-math` (executable check of chunked ≡ recurrent) | OK=12, FAIL=0, SKIP=2 |
+| `si verify-math` (executable check of chunked ≡ recurrent) | CPU build: OK=8, FAIL=0, SKIP=6 · CUDA build: OK=12, FAIL=0, SKIP=2 |
 | `lake build` (Lean 4, `lean/spatial_intel`) | 0 `sorry`; axioms ⊆ {propext, Classical.choice, Quot.sound} |
 | Training run `fresh1` (58M model, 66.0M tokens) | best val ppl **12.64**, 0 skipped steps, 0 non-finite grad steps |
 | Training run `fresh2` (+16.5M tokens, init from fresh1) | completed cleanly, see [docs/reproducibility.md](docs/reproducibility.md) |
@@ -42,7 +42,7 @@ git clone https://github.com/murmur-ai/murmur.git
 cd murmur/rust
 cargo build --release                 # CPU backend (flex) by default
 cargo test --workspace                # full test suite
-cargo run --release -p si-cli -- verify-math   # expect OK=12 FAIL=0 SKIP=2
+cargo run --release -p si-cli -- verify-math   # CPU build: OK=8 FAIL=0 SKIP=6
 cargo run --release -p si-cli -- train --help  # training CLI
 ```
 

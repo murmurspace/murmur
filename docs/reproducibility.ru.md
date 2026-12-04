@@ -25,7 +25,7 @@ cd lean/spatial_intel && lake exe cache get && lake build               # док
 ```bash
 cd rust
 cargo test --workspace                              # 365 passed, 0 failed, 1 ignored (2026-12-04)
-cargo run --release -p si-cli -- verify-math        # ожидается OK=12 FAIL=0 SKIP=2
+cargo run --release -p si-cli -- verify-math        # CPU: OK=8 FAIL=0 SKIP=6; CUDA: OK=12 FAIL=0 SKIP=2
 ```
 
 `verify-math` — исполняемый гейт теоремы T2.MAIN из Lean (chunked ≡ recurrent):
