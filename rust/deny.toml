@@ -26,7 +26,6 @@ unlicensed = "deny"
 # `deny` would need a whitelist of every duplicated transitive crate in the
 # Burn/CubeCL tree; start strict-but-actionable: warn and review in PRs.
 multiple-versions = "warn"
-skipped = []
 
 [sources]
 unknown-registry = "deny"

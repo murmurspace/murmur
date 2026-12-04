@@ -18,19 +18,24 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      security-events: write # for SARIF upload
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # full history scan
-      - name: gitleaks detect
-        uses: gitleaks/gitleaks-action@v2
-        with:
-          args: detect --source=. --redact --log-opts=--all --report-format sarif --report-path gitleaks.sarif
-      - uses: github/codeql-action/upload-sarif@v3
+      # gitleaks-action@v2 now requires a paid license secret; install the
+      # OSS binary directly instead (same engine, no license gate).
+      - name: install gitleaks
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/gitleaks/gitleaks/master/scripts/install.sh | sh -s -- -b "$RUNNER_TEMP/gitleaks-bin"
+          "$RUNNER_TEMP/gitleaks-bin/gitleaks" version
+      - name: gitleaks detect (full history)
+        run: '"$RUNNER_TEMP/gitleaks-bin/gitleaks" detect --source . --redact --log-opts=--all --report-format sarif --report-path gitleaks.sarif'
+      - uses: actions/upload-artifact@v4
         if: always()
         with:
-          sarif_file: gitleaks.sarif
+          name: gitleaks-report
+          path: gitleaks.sarif
+          retention-days: 14
 
   cargo-audit:
     name: cargo audit

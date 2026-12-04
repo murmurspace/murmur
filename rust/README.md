@@ -28,7 +28,7 @@
 
 ## 1. Карта крейтов
 
-```
+```text
 rust/
 ├── crates/
 │   ├── si-core     эталон математики (f64, без ML-зависимостей)   ← сертифицировано
@@ -68,7 +68,7 @@ rust/
 
 ## 3. Архитектура модели (кратко)
 
-```
+```text
 текст ──▶ Embedding ─┬─▶ pre-блоки ─▶ recurrent core ×R ─▶ post-блоки ─▶ RMSNorm ─▶ lm_head
 изображение ─▶ SigLIP-2 (frozen) ─▶ pixel-shuffle ─▶ MLP ─┘
 ```

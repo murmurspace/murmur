@@ -1,0 +1,24 @@
+# cargo-audit config — see docs/plans/cto-checklist-v1.md P0-9.
+# Ignored: optional feature-gated transitive deps of burn (dataset/compression),
+# not present in our build graph; paste is a compile-time proc-macro with no
+# upstream fix; chrono unmaintained upstream. Revisit on burn upgrade.
+[advisories]
+ignore = [
+  "RUSTSEC-2024-0436",
+  "RUSTSEC-2026-0367",
+  "RUSTSEC-2026-0368",
+  "RUSTSEC-2026-0369",
+  "RUSTSEC-2026-0395",
+  "RUSTSEC-2026-0397",
+  "RUSTSEC-2026-0399",
+  "RUSTSEC-2026-0400",
+  "RUSTSEC-2026-0401",
+  "RUSTSEC-2026-0402",
+  "RUSTSEC-2026-0403",
+  "RUSTSEC-2026-0404",
+  "RUSTSEC-2026-0406",
+  "RUSTSEC-2026-0429",
+  "RUSTSEC-2026-0543",
+  "RUSTSEC-2026-0545",
+  "RUSTSEC-2026-0548",
+]
