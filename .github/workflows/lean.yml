@@ -10,6 +10,7 @@ on:
     paths:
       - "lean/**"
       - ".github/workflows/lean.yml"
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -27,10 +28,17 @@ jobs:
         working-directory: lean/spatial_intel
     steps:
       - uses: actions/checkout@v7
-      - uses: leanprover/lean-action@v1
+      # lean-action looks for lean-toolchain at repo root; install elan
+      # directly and let it pick the pinned toolchain (lean-toolchain, v4.36.0)
+      # from the project directory instead.
+      - name: install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          elan --version
       - name: mathlib cache
         run: lake exe cache get
-      - name: build
+      - name: build (pinned toolchain from lean-toolchain)
         run: lake build
       - name: no sorry/admit in proofs
         run: |
@@ -47,5 +55,3 @@ jobs:
             exit 1
           fi
           echo "axiom audit clean (expected subset: propext, Classical.choice, Quot.sound)"
-
-# registered check
