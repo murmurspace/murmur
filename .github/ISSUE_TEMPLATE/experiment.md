@@ -10,8 +10,8 @@ labels: experiment
 - Config: `runs/<name>/config.json` (or attach) — model preset, lr, warmup, seq, batch
 - Data: corpus id + seed + sha256 from `meta.json` (see docs/datasets.md)
 - Hardware / backend: e.g. RTX 4060 Ti 8GB, cuda build
-- Commit hash: 
-- Seed(s): 
+- Commit hash:
+- Seed(s):
 
 ## Metrics
 

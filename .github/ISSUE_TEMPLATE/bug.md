@@ -25,7 +25,7 @@ labels: bug
 
 ## Environment
 
-- OS / GPU: 
-- Rust toolchain (`rustc -V`): 
-- Commit: 
-- Build features: `flex` (default) / `cuda` / other: 
+- OS / GPU:
+- Rust toolchain (`rustc -V`):
+- Commit:
+- Build features: `flex` (default) / `cuda` / other:

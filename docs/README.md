@@ -1,7 +1,7 @@
 # Documentation index
 
 **Version:** v1.0 · **Date:** 2026-12-04
-**Policy:** [docs-style-guide.md](docs-style-guide.md) — en primary, ru mirror as `<name>.ru.md`.
+**Policy:** [docs-style-guide.md](plans/docs-style-guide.md) — en primary, ru mirror as `<name>.ru.md`.
 
 ## Core
 

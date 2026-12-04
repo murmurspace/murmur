@@ -7,7 +7,7 @@ Murmur (SPATIAL INTELLIGENCE) — исследовательский стек н
 мультимодальной языковой модели, понимающей **пространство, математику и
 геометрию**. Рабочая гипотеза (явно помечена в спеке): *архитектурные механизмы,
 а не масштаб параметров, улучшают пространственное рассуждение малой модели*
-([docs/spec.md](docs/spec.md), `[HYPOTHESIS]`).
+([SPEC.md](SPEC.md), `[HYPOTHESIS]`).
 
 Линейно-внимательное ядро (GDN-2) **формально доказано в Lean 4** (чанковая WY-форма
 обучения тождественна рекуррентной форме декодирования при любом размере чанка,
@@ -68,7 +68,7 @@ cd lean/spatial_intel && lake exe cache get && lake build   # 0 sorry
 
 ## Структура репозитория
 
-```
+```text
 murmur/
 ├── README.md            этот файл (en) · README.ru.md (ru-зеркало)
 ├── LICENSE              Apache-2.0 (весь код, вкл. lean/)
@@ -81,7 +81,7 @@ murmur/
 
 ## Документация
 
-- [docs/spec.md](docs/spec.md) — исследовательская спецификация (факты и гипотезы помечены)
+- [SPEC.md](SPEC.md) — исследовательская спецификация (факты и гипотезы помечены)
 - [docs/reproducibility.md](docs/reproducibility.md) — прогоны, siды, конфиги, метрики
 - [docs/datasets.md](docs/datasets.md) — реестр датасетов: источники, лицензии, decontamination
 - [lean/spatial_intel/STATUS.md](lean/spatial_intel/STATUS.md) — карта сертификации теорема ↔ код

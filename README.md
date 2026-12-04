@@ -7,7 +7,7 @@ Murmur (SPATIAL INTELLIGENCE) is a Rust-first research stack for a small
 multimodal language model that understands **space, mathematics and geometry**.
 The working hypothesis, stated explicitly in the spec: *architectural mechanisms
 — not parameter count — improve spatial reasoning in small models*
-([docs/spec.md](docs/spec.md), `[HYPOTHESIS]`).
+([SPEC.md](SPEC.md), `[HYPOTHESIS]`).
 
 The linear-attention core (GDN-2) is **formally verified in Lean 4**
 (chunked WY training form ≡ recurrent decode form for any chunk size, state
@@ -68,7 +68,7 @@ cd lean/spatial_intel && lake exe cache get && lake build   # 0 sorry
 
 ## Repository layout
 
-```
+```text
 murmur/
 ├── README.md            this file (en) · README.ru.md (ru mirror)
 ├── LICENSE              Apache-2.0 (all code, incl. lean/)
@@ -90,7 +90,7 @@ murmur/
 
 ## Documentation
 
-- [docs/spec.md](docs/spec.md) — research specification (facts vs hypotheses marked)
+- [SPEC.md](SPEC.md) — research specification (facts vs hypotheses marked)
 - [docs/reproducibility.md](docs/reproducibility.md) — runs, seeds, configs, metrics
 - [docs/datasets.md](docs/datasets.md) — dataset registry: sources, licenses, decontamination
 - [lean/spatial_intel/STATUS.md](lean/spatial_intel/STATUS.md) — theorem ↔ code certification map

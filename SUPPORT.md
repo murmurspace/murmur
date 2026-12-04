@@ -6,10 +6,10 @@
 
 | Topic | Channel |
 |---|---|
-| Bug reports | [Issue template: bug](../../issues/new?template=bug.md) |
-| Feature ideas | [Issue template: feature](../../issues/new?template=feature.md) |
-| Training/eval results, reproducibility | [Issue template: experiment](../../issues/new?template=experiment.md) |
-| General questions | [Issue template: question](../../issues/new?template=question.md) or Discussions |
+| Bug reports | [Issue template: bug](https://github.com/murmurspace/murmur/issues/new?template=bug.md) |
+| Feature ideas | [Issue template: feature](https://github.com/murmurspace/murmur/issues/new?template=feature.md) |
+| Training/eval results, reproducibility | [Issue template: experiment](https://github.com/murmurspace/murmur/issues/new?template=experiment.md) |
+| General questions | [Issue template: question](https://github.com/murmurspace/murmur/issues/new?template=question.md) or Discussions |
 | Security / vulnerabilities | **Private** — see [SECURITY.md](SECURITY.md), never a public issue |
 
 ## Before opening an issue

@@ -32,6 +32,13 @@ jobs:
           globs: |
             **/*.md
             !rust/target/**
+            # legacy internal docs (ru, pre-restructure) — lint-clean after P1 translation
+            !rust/docs/**
+            !docs/plans/**
+            !docs/nan-*.md
+            !SPEC.md
+            !THEORY.md
+            !LEAN_PLAN.md
 
   links:
     name: lychee (dead links)
