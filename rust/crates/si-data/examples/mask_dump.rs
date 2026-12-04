@@ -36,11 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .next()
         .map(PathBuf::from)
         .ok_or("укажите путь к EXR с instance-маской")?;
-    let cols: usize = args
-        .next()
-        .map(|v| v.parse())
-        .transpose()?
-        .unwrap_or(80);
+    let cols: usize = args.next().map(|v| v.parse()).transpose()?.unwrap_or(80);
 
     let mask = InstanceMask::read(&path)?;
     let rows = (cols * mask.height / mask.width).max(1);
@@ -103,10 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut counts = mask.counts();
-    let ids: Vec<String> = counts
-        .iter()
-        .map(|(id, px)| format!("{id}:{px}"))
-        .collect();
+    let ids: Vec<String> = counts.iter().map(|(id, px)| format!("{id}:{px}")).collect();
     counts.clear();
     println!("{}", "=".repeat(cols));
     println!("id → пикселей: {}", ids.join(" "));

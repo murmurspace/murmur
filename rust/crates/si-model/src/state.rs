@@ -53,7 +53,7 @@
 //!
 //! `ssm` держится в f32 независимо от типа устройства: это требование из
 //! THEORY §2. В Burn 0.22 дефолтный dtype берётся из `DeviceSettings`
-//! ([CORE] §2.2), поэтому f32 задаётся **явно** — `(&device, DType::F32)`
+//! (`CORE` §2.2), поэтому f32 задаётся **явно** — `(&device, DType::F32)`
 //! (решение D7 плана миграции). Так state остаётся f32 и на bf16-устройстве:
 //! на границе с активациями (`recurrent::step`) выполняется `cast`, а сам state
 //! пишется обратно в f32.
@@ -147,7 +147,11 @@ impl KvCache {
     /// не ошибку.
     pub fn push(&mut self, k: Tensor<4>, v: Tensor<4>) {
         let dk = k.dims();
-        assert_eq!(dk[2], 1, "KvCache::push ожидает одну позицию, получено {}", dk[2]);
+        assert_eq!(
+            dk[2], 1,
+            "KvCache::push ожидает одну позицию, получено {}",
+            dk[2]
+        );
         assert_eq!(dk, v.dims(), "KvCache::push: формы k и v различаются");
         let (k_all, v_all) = match (self.k.take(), self.v.take()) {
             (Some(prev_k), Some(prev_v)) => {

@@ -133,12 +133,7 @@ pub fn run(args: PrepareDataArgs) -> Result<()> {
         dir: dir.clone(),
         require_validated: !args.scenes_allow_unvalidated,
     });
-    let docs = corpus::collect(
-        &args.corpus,
-        args.mathgen,
-        args.seed,
-        scene_input.as_ref(),
-    )?;
+    let docs = corpus::collect(&args.corpus, args.mathgen, args.seed, scene_input.as_ref())?;
     info!(
         corpus = %args.corpus.display(),
         documents = docs.len(),

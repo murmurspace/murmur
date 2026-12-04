@@ -60,7 +60,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use si_core::rng::derive_seed;
@@ -425,7 +425,8 @@ pub fn run(args: GenDataArgs) -> Result<()> {
 
     info!(
         scenes = specs.len(),
-        skipped, qa = qa_total,
+        skipped,
+        qa = qa_total,
         train = counts.train,
         val = counts.val,
         test = counts.test,
@@ -457,8 +458,13 @@ pub fn run(args: GenDataArgs) -> Result<()> {
     let mut validation = None;
     if args.validate {
         let scene_root = args.out.join("scenes");
-        let report =
-            validate_scenes(&specs, &gts, &render_root, &scene_root, &validation_cfg(&args))?;
+        let report = validate_scenes(
+            &specs,
+            &gts,
+            &render_root,
+            &scene_root,
+            &validation_cfg(&args),
+        )?;
         let report_path = args.out.join(VALIDATION_REPORT_NAME);
         write_json(&report_path, &report)?;
         info!(
@@ -806,7 +812,10 @@ fn apply_rewrites(
         if !apply_actual(gt, check)? {
             continue;
         }
-        let dir = args.out.join("scenes").join(format!("scene_{:08}", check.scene_id));
+        let dir = args
+            .out
+            .join("scenes")
+            .join(format!("scene_{:08}", check.scene_id));
         write_json(&dir.join("ground_truth.json"), gt)?;
 
         let qa = generate_qa(gt, &qa_cfg)
@@ -883,8 +892,8 @@ fn render_all(specs: &[SceneSpec], args: &GenDataArgs, render_root: PathBuf) -> 
 
 /// Запись вопросов в JSONL (по одному `QAItem` на строку).
 fn write_qa_jsonl(path: &Path, qa: &[si_data::manifest::QAItem]) -> Result<()> {
-    let file = std::fs::File::create(path)
-        .with_context(|| format!("не создаётся {}", path.display()))?;
+    let file =
+        std::fs::File::create(path).with_context(|| format!("не создаётся {}", path.display()))?;
     let mut writer = std::io::BufWriter::new(file);
     for item in qa {
         let line = serde_json::to_string(item).context("сериализация QAItem")?;
@@ -991,9 +1000,13 @@ mod tests {
         // Берём первую сцену, которую сэмплер смог привести к инварианту кадра.
         for _ in 0..64 {
             if let Ok(scene) = sampler.sample_scene() {
-                let dir = root.join("scenes").join(format!("scene_{:08}", scene.scene_id));
+                let dir = root
+                    .join("scenes")
+                    .join(format!("scene_{:08}", scene.scene_id));
                 std::fs::create_dir_all(&dir).unwrap();
-                let gt = scene.ground_truth(&scene.expected_outputs(&dir)).expect("gt");
+                let gt = scene
+                    .ground_truth(&scene.expected_outputs(&dir))
+                    .expect("gt");
                 specs.push(scene);
                 gts.push(gt);
                 break;
@@ -1008,7 +1021,7 @@ mod tests {
             &root.join("scenes"),
             &ValidationConfig::default(),
         )
-            .expect("сверка без рендера не должна падать");
+        .expect("сверка без рендера не должна падать");
         assert_eq!(report.checked_scenes, 0, "маски нет — проверять нечего");
         assert_eq!(report.unchecked_scenes, 1);
         assert!(
@@ -1050,8 +1063,7 @@ mod tests {
             validate_only: false,
             apply_validation: false,
             rewrite_visible: false,
-            min_pixel_agreement:
-                si_data::blender::validate::DEFAULT_MIN_PIXEL_AGREEMENT,
+            min_pixel_agreement: si_data::blender::validate::DEFAULT_MIN_PIXEL_AGREEMENT,
             min_bounds_iou: si_data::blender::validate::DEFAULT_MIN_BOUNDS_IOU,
             render_root: None,
         }

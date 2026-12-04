@@ -87,7 +87,7 @@ pub fn forward_sequence(
     let [b, h, s, dk] = q.dims();
     let dv = wv.dims()[3];
     let device = q.device();
-    // D7: state GDN-2 всегда f32 (`DeviceSettings` не должен влиять, [CORE] §2.2).
+    // D7: state GDN-2 всегда f32 (`DeviceSettings` не должен влиять, `CORE` §2.2).
     let mut st = state.unwrap_or_else(|| Tensor::zeros([b, h, dk, dv], (&device, DType::F32)));
     let mut outs = Vec::with_capacity(s);
 
@@ -125,7 +125,9 @@ mod tests {
         let (b, h, s, dk, dv) = (1, 2, 6, 3, 3);
         let rnd = |n: usize| -> Tensor<1> {
             // детерминированный «случайный» вектор
-            let data: Vec<f32> = (0..n).map(|i| ((i * 37 % 11) as f32 - 5.0) / 11.0).collect();
+            let data: Vec<f32> = (0..n)
+                .map(|i| ((i * 37 % 11) as f32 - 5.0) / 11.0)
+                .collect();
             Tensor::from_data(TensorData::new(data, [n]), &device)
         };
         let make4 = |n: usize| rnd(b * h * s * n).reshape([b, h, s, n]);
@@ -145,14 +147,8 @@ mod tests {
                 None,
                 chunk,
             );
-            let (r, _) = forward_sequence(
-                q.clone(),
-                k.clone(),
-                u.clone(),
-                wv.clone(),
-                g.clone(),
-                None,
-            );
+            let (r, _) =
+                forward_sequence(q.clone(), k.clone(), u.clone(), wv.clone(), g.clone(), None);
             let diff = (a - r).abs().max().into_scalar::<f32>();
             assert!(diff < 1e-4, "chunk = {chunk}: max diff = {diff}");
         }

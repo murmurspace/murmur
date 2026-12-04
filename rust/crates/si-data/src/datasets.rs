@@ -9,7 +9,7 @@
 //!
 //! Соглашение о достоверности: если лицензия **не подтверждена** в SPEC,
 //! это явно написано в поле [`DatasetDescriptor::notes`] с пометкой
-//! `[ПРОВЕРИТЬ]`; такой датасет нельзя помечать как готовый к коммерческому
+//! ``ПРОВЕРИТЬ``; такой датасет нельзя помечать как готовый к коммерческому
 //! релизу без сверки первоисточника.
 
 use serde::{Deserialize, Serialize};
@@ -165,10 +165,7 @@ impl License {
 
     /// Требует ли лицензия распространять производные на тех же условиях.
     pub fn is_share_alike(&self) -> bool {
-        matches!(
-            self,
-            License::CcBySa4 | License::CcByNcSa4
-        )
+        matches!(self, License::CcBySa4 | License::CcByNcSa4)
     }
 
     /// Годится ли лицензия для открытого релиза датасета/модели.
@@ -246,7 +243,7 @@ pub struct DatasetDescriptor {
     pub modalities: Vec<Modality>,
     /// Ограничения и предостережения.
     pub restrictions: Vec<String>,
-    /// Свободные заметки (в том числе `[ПРОВЕРИТЬ]`).
+    /// Свободные заметки (в том числе ``ПРОВЕРИТЬ``).
     #[serde(default)]
     pub notes: String,
 }
@@ -270,7 +267,7 @@ impl DatasetDescriptor {
 /// Полный каталог датасетов из SPEC §7.
 ///
 /// Все числа взяты из SPEC; там, где SPEC лицензию не фиксирует, стоит
-/// [`License::Unverified`] с явной пометкой `[ПРОВЕРИТЬ]`.
+/// [`License::Unverified`] с явной пометкой ``ПРОВЕРИТЬ``.
 pub fn catalogue() -> Vec<DatasetDescriptor> {
     vec![
         DatasetDescriptor {
@@ -290,7 +287,7 @@ pub fn catalogue() -> Vec<DatasetDescriptor> {
                 "~5 млрд документов, >3 трлн слов — берём подвыборку по бюджету токенов".into(),
                 "нужна дедупликация и фильтрация по языку до обучения".into(),
             ],
-            notes: "[ПРОВЕРИТЬ] точная версия лицензии и правила атрибуции на странице датасета"
+            notes: "`ПРОВЕРИТЬ` точная версия лицензии и правила атрибуции на странице датасета"
                 .into(),
         },
         DatasetDescriptor {
@@ -308,7 +305,7 @@ pub fn catalogue() -> Vec<DatasetDescriptor> {
             restrictions: vec![
                 "~1.3 трлн токенов: в бюджет 20–200M токенов входит только узкая выборка".into(),
             ],
-            notes: "[ПРОВЕРИТЬ] атрибуция ODC-BY при публикации подвыборки".into(),
+            notes: "`ПРОВЕРИТЬ` атрибуция ODC-BY при публикации подвыборки".into(),
         },
         DatasetDescriptor {
             id: "openwebmath".into(),
@@ -348,7 +345,7 @@ pub fn catalogue() -> Vec<DatasetDescriptor> {
             restrictions: vec![
                 "лицензия изображений неоднородна: для коммерческого релиза нужен аудит".into(),
             ],
-            notes: "[ПРОВЕРИТЬ] перечень файлов с несовместимыми условиями".into(),
+            notes: "`ПРОВЕРИТЬ` перечень файлов с несовместимыми условиями".into(),
         },
         DatasetDescriptor {
             id: "visual_genome".into(),
@@ -409,7 +406,7 @@ pub fn catalogue() -> Vec<DatasetDescriptor> {
             restrictions: vec![
                 "используется только как бенчмарк: обучение на нём запрещено методикой".into(),
             ],
-            notes: "[ПРОВЕРИТЬ] лицензию перед публикацией таблиц с примерами".into(),
+            notes: "`ПРОВЕРИТЬ` лицензию перед публикацией таблиц с примерами".into(),
         },
         DatasetDescriptor {
             id: "mathspatial".into(),
@@ -422,7 +419,8 @@ pub fn catalogue() -> Vec<DatasetDescriptor> {
                 ..DatasetSize::default()
             },
             purpose: "MathSpatial-Corpus 8 000 задач (тренировка) + MathSpatial-Bench 2 000 \
-                      (оценка), 26K диаграмм".into(),
+                      (оценка), 26K диаграмм"
+                .into(),
             stages: vec![
                 TrainStage::SpatialTraining,
                 TrainStage::Sft,
@@ -455,7 +453,7 @@ pub fn catalogue() -> Vec<DatasetDescriptor> {
             restrictions: vec![
                 "малый объём: годится как eval и как источник стиля формулировок".into(),
             ],
-            notes: "[ПРОВЕРИТЬ] лицензию и правила цитирования.".into(),
+            notes: "`ПРОВЕРИТЬ` лицензию и правила цитирования.".into(),
         },
         DatasetDescriptor {
             id: "mechvqa".into(),
@@ -475,7 +473,8 @@ pub fn catalogue() -> Vec<DatasetDescriptor> {
             modalities: vec![Modality::Diagram, Modality::Image, Modality::Text],
             restrictions: vec![
                 "малый объём изображений: перенос с синтетики проверяется, а не «добирается» \
-                 этим набором".into(),
+                 этим набором"
+                    .into(),
             ],
             notes: "github.com/xiaofengShi/MechVQA.".into(),
         },
@@ -497,7 +496,7 @@ pub fn catalogue() -> Vec<DatasetDescriptor> {
             restrictions: vec![
                 "диаграммы нарисованы людьми: стиль отличается от нашей синтетики".into(),
             ],
-            notes: "[ПРОВЕРИТЬ] лицензию перед публикацией примеров.".into(),
+            notes: "`ПРОВЕРИТЬ` лицензию перед публикацией примеров.".into(),
         },
         DatasetDescriptor {
             id: "mathvista".into(),
@@ -729,20 +728,24 @@ impl PolicyChecks {
 
     /// Сводка по каталогу: сколько датасетов пригодно для каждого режима.
     pub fn summary(datasets: &[DatasetDescriptor]) -> Vec<(ReleaseKind, usize)> {
-        [ReleaseKind::ResearchOnly, ReleaseKind::OpenRelease, ReleaseKind::Commercial]
-            .into_iter()
-            .map(|release| {
-                let allowed = datasets
-                    .iter()
-                    .filter(|d| match release {
-                        ReleaseKind::ResearchOnly => true,
-                        ReleaseKind::OpenRelease => d.release_safe(),
-                        ReleaseKind::Commercial => d.license.allows_commercial(),
-                    })
-                    .count();
-                (release, allowed)
-            })
-            .collect()
+        [
+            ReleaseKind::ResearchOnly,
+            ReleaseKind::OpenRelease,
+            ReleaseKind::Commercial,
+        ]
+        .into_iter()
+        .map(|release| {
+            let allowed = datasets
+                .iter()
+                .filter(|d| match release {
+                    ReleaseKind::ResearchOnly => true,
+                    ReleaseKind::OpenRelease => d.release_safe(),
+                    ReleaseKind::Commercial => d.license.allows_commercial(),
+                })
+                .count();
+            (release, allowed)
+        })
+        .collect()
     }
 }
 

@@ -1125,10 +1125,7 @@ mod tests {
         let (seq, vocab, dim) = (2usize, 4usize, 2usize);
         // Строка 0 — нули (CE = ln 4), строка 1 — `inf` (маска 0).
         let hidden = Tensor::<3>::from_data(
-            TensorData::new(
-                vec![0.0f32, 0.0, f32::INFINITY, 0.0],
-                [1, seq, dim],
-            ),
+            TensorData::new(vec![0.0f32, 0.0, f32::INFINITY, 0.0], [1, seq, dim]),
             &device,
         )
         .require_grad();

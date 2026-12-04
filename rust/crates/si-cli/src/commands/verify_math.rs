@@ -37,10 +37,10 @@
 //! (см. оговорку в шапке `math/chunk.rs`): при `|Σg| ≳ 80` f64 переполняется, и
 //! расхождение будет артефактом представления, а не ошибкой преобразования.
 //! Поэтому на шаг берётся `g ∈ [−0.05, 0]`, а чанк — не длиннее `max_chunk`.
-//! Проверка «быстрого пути» с под-чанковой нормировкой (`SubChunkScale`) — 
+//! Проверка «быстрого пути» с под-чанковой нормировкой (`SubChunkScale`) —
 //! задача сверки `si-model` vs `si-core`, а не этой команды.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use si_core::math::{
     ContractionCertificate, Matrix, Step, beta_guard, chunk_equiv, chunk_outs_equiv, chunk_steps,
     chunked_run, dca_combine, dca_init_weights, recurrent,
@@ -216,10 +216,7 @@ pub fn run(args: VerifyMathArgs) -> Result<()> {
 /// хотя бы одна `FAIL`. `SKIP` — «не проверено», а не провал, но и не успех:
 /// он печатается в сводке с причиной и `WARN`.
 fn gate_result(rows: &[CheckRow]) -> Result<()> {
-    let failed: Vec<&CheckRow> = rows
-        .iter()
-        .filter(|r| r.verdict == Verdict::Fail)
-        .collect();
+    let failed: Vec<&CheckRow> = rows.iter().filter(|r| r.verdict == Verdict::Fail).collect();
     if failed.is_empty() {
         return Ok(());
     }
@@ -351,7 +348,10 @@ fn print_summary(rows: &[CheckRow]) {
 
     let ok = rows.iter().filter(|r| r.verdict == Verdict::Ok).count();
     let fail = rows.iter().filter(|r| r.verdict == Verdict::Fail).count();
-    let skip = rows.iter().filter(|r| matches!(r.verdict, Verdict::Skip(_))).count();
+    let skip = rows
+        .iter()
+        .filter(|r| matches!(r.verdict, Verdict::Skip(_)))
+        .count();
     println!(
         "\nитого: OK={ok}, FAIL={fail}, SKIP={skip} (из {})",
         rows.len()
@@ -612,7 +612,10 @@ mod tests {
         // Поддельная запись: отклонение больше допуска.
         let fail = CheckRow::checked("b [simt]".to_string(), "Lean.b", 1e-3, 2e-3);
         let err = gate_result(&[ok, skip, fail]).expect_err("FAIL обязан дать Err");
-        assert!(format!("{err}").contains("b [simt]"), "в ошибке нет имени: {err}");
+        assert!(
+            format!("{err}").contains("b [simt]"),
+            "в ошибке нет имени: {err}"
+        );
     }
 
     /// Причина `FAIL` живёт в `note` (печатается под таблицей), а не в имени:

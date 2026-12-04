@@ -110,12 +110,7 @@ fn default_log_level(_command: &Command) -> &'static str {
 /// Белый список, а не чёрный: новый сторонний крейт не должен внезапно залить
 /// вывод, а забыть добавить его в чёрный список слишком легко.
 const OUR_CRATES: &[&str] = &[
-    "si_core",
-    "si_model",
-    "si_train",
-    "si_data",
-    "si_eval",
-    "si_cli",
+    "si_core", "si_model", "si_train", "si_data", "si_eval", "si_cli",
 ];
 
 /// Спецификация фильтра: `warn` для всего + запрошенный уровень для наших крейтов.
@@ -138,15 +133,15 @@ fn filter_spec(level: &str) -> String {
 ///
 /// Приоритет: `SI_LOG`/`RUST_LOG` → `--log` → `info`. Переменная окружения
 /// задаётся как есть (полный контроль, включая дампы ядер), а `--log`
-/// расширяется глушением [`NOISY_CRATES`].
+/// расширяется глушением `NOISY_CRATES`.
 ///
 /// Логи пишутся в **stderr**: stdout принадлежит результату команды. Иначе
 /// `si generate` в пайпе отдавал бы ответ модели вперемешку с IR-дампами.
 /// Ошибка повторной инициализации игнорируется (бинарь может вызывать `main`
 /// в тестах).
 fn init_tracing(level: &str) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(filter_spec(level)));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter_spec(level)));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)

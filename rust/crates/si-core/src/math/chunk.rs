@@ -360,9 +360,9 @@ pub fn chunk_equiv(chunks: &[Vec<Step>], s0: &Matrix, tol: f64) -> Result<()> {
     let chunked = chunked_run(chunks, s0)?;
     let steps = chunk_steps(chunks);
     let rec = crate::math::step::recurrent(&steps, s0)?;
-    let last = rec
-        .last()
-        .ok_or(CoreError::Config("recurrent scan returned no states".into()))?;
+    let last = rec.last().ok_or(CoreError::Config(
+        "recurrent scan returned no states".into(),
+    ))?;
 
     let mut max_err = 0.0f64;
     for (a, b) in chunked.as_slice().iter().zip(last.as_slice()) {

@@ -45,7 +45,6 @@ burn = { version = "0.22.1", default-features = false, features = ["std"] }
 # Не пинить точнее "0.11": burn-cubecl требует ^0.11.1, наш workspace ^0.11 —
 # резолвер оставляет одну версию (0.11.4) вместо двух копий cubecl-core.
 cubecl = { version = "0.11", default-features = false }
-safetensors = "0.8"
 tokenizers = "0.23"
 
 # --- данные / оркестрация ---------------------------------------------------

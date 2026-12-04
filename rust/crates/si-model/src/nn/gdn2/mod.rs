@@ -612,13 +612,15 @@ mod tests {
         assert_eq!(f_vals.len(), h * s);
         let f = Tensor::<3>::from_data(TensorData::new(f_vals.to_vec(), [1, h, s]), &device);
         let a_log = Tensor::<1>::from_data(TensorData::new(vec![-30.0f32, 30.0], [h]), &device);
-        let dt_bias =
-            Tensor::<1>::from_data(TensorData::new(vec![-1e3f32, 1e3], [h]), &device);
+        let dt_bias = Tensor::<1>::from_data(TensorData::new(vec![-1e3f32, 1e3], [h]), &device);
 
         let gvals = values(log_decay(f, a_log, dt_bias, &cfg));
         let (lo, hi) = (cfg.decay_min as f32, cfg.decay_max as f32);
         for v in &gvals {
-            assert!(v.is_finite(), "g = {v} не конечно при экстремальных логитах");
+            assert!(
+                v.is_finite(),
+                "g = {v} не конечно при экстремальных логитах"
+            );
             assert!(
                 *v >= lo && *v <= hi,
                 "g = {v} вышло из [{lo}, {hi}] при экстремальных логитах"
@@ -738,7 +740,10 @@ mod tests {
                 "soft_clamp({x}) = {g} вне ({lo}, {hi})"
             );
             if i > 0 {
-                assert!(*g > gs[i - 1], "soft_clamp не строго возрастает при x = {x}");
+                assert!(
+                    *g > gs[i - 1],
+                    "soft_clamp не строго возрастает при x = {x}"
+                );
             }
         }
 
@@ -749,7 +754,10 @@ mod tests {
         let (a, b) = (line(&[x0 - h])[0], line(&[x0 + h])[0]);
         let deriv = (b - a) / (2.0 * h);
         println!("D1: d soft_clamp/dx при x = {x0} ≈ {deriv:.4e} (жёсткий clamp: 0)");
-        assert!(deriv > 1e-3, "производная decay-параметризации почти нулевая: {deriv:e}");
+        assert!(
+            deriv > 1e-3,
+            "производная decay-параметризации почти нулевая: {deriv:e}"
+        );
 
         // На «полке» (у самой нижней границы) значение прижато к lo.
         let deep = line(&[-1e6])[0];

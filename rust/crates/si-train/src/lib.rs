@@ -36,7 +36,7 @@
 //!
 //! Файловых рекордеров в 0.22 нет: веса пишутся burnpack-ом
 //! (`ModuleRecord::into_bytes`), состояние AdamW — `ModuleOptimizer::into_bytes`
-//! (моменты `m`/`v` теперь сериализуемы, [TRAIN] §5.5), мета — JSON. Формат — версия 2
+//! (моменты `m`/`v` теперь сериализуемы, `TRAIN` §5.5), мета — JSON. Формат — версия 2
 //! ([`CHECKPOINT_FORMAT_VERSION`]), расширения `.model.bpk` / `.opt.bpk`;
 //! чекпоинты v1 (`.mpk`, без моментов) несовместимы. Атомарность (`write_atomic`)
 //! остаётся за [`checkpoint`].
@@ -53,7 +53,7 @@
 //! ## Ограничение оптимизатора
 //!
 //! `ModuleOptimizer` хранит состояние по `ParamId` и раскрывает ранг тензора
-//! через `dispatch_rank!`, который поддерживает ранг ≤ 8 ([TRAIN] §3.1). Наши
+//! через `dispatch_rank!`, который поддерживает ранг ≤ 8 (`TRAIN` §3.1). Наши
 //! веса — ранг ≤ 4, запас есть; если появится параметр ранга > 8, шаг
 //! оптимизатора паникует.
 //!
@@ -84,22 +84,20 @@ pub mod skip_trend;
 pub mod trainer;
 
 pub use checkpoint::{
-    BEST_MARKER_FILE, CHECKPOINT_FORMAT_VERSION, BestCheckpoint, Checkpoint, CheckpointManager,
+    BEST_MARKER_FILE, BestCheckpoint, CHECKPOINT_FORMAT_VERSION, Checkpoint, CheckpointManager,
     CheckpointMeta, CheckpointReadGuard, OptimizerState, PruneReport, cfg_hash,
 };
 pub use data_loader::{
-    Batch, BatchPosition, BatchProvider, BatchSpec, Batcher, Document, ImageTensor, PackingMode,
-    PackedSample, free_pad_token, pack_documents, read_flat_tokens,
+    Batch, BatchPosition, BatchProvider, BatchSpec, Batcher, Document, ImageTensor, PackedSample,
+    PackingMode, free_pad_token, pack_documents, read_flat_tokens,
 };
 pub use error::{MIN_LOOP_WARMUP, Result, TrainError};
-pub use history::{
-    AppendOutcome, HISTORY_FILE_NAME, HISTORY_MEMORY_TAIL, HistoryLog,
-};
 pub use grpo::{
     Completion, GrpoReport, GrpoTrainer, NumericReward, Reference, RewardBreakdown, RlTask,
-    SamplingConfig, Sampler, SymbolicReward, SymbolicVerifier, VerifiableReward, advantages,
+    Sampler, SamplingConfig, SymbolicReward, SymbolicVerifier, VerifiableReward, advantages,
     clipped_objective, generate, kl_k3,
 };
+pub use history::{AppendOutcome, HISTORY_FILE_NAME, HISTORY_MEMORY_TAIL, HistoryLog};
 #[cfg(any(test, feature = "ce_chunked"))]
 pub use loss_ce::{
     CE_CHUNK_TOKENS, ChunkedCe, ChunkedCeStats, chunked_cross_entropy,

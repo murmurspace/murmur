@@ -26,7 +26,7 @@
 //! | `Chunk.chunkA` / `chunkN` / `chunkT` / `chunkTM` | [`math::chunk_a`] / [`math::strict_lower`] / [`math::nilpotent_inverse`] |
 //! | `Chunk.chunkWU` / `chunkW` / `chunkU` | [`math::chunk_wu`] |
 //! | `Chunk.chunkTransition` | [`math::chunk_transition`] |
-//! | `Chunk.chunkOut` / `chunkOuts` | [`math::chunk_out`] / [`math::chunk_outs`] |
+//! | `Chunk.chunkOut` / `chunkOuts` | [`math::chunk_out_at`] / [`math::chunk_outs`] |
 //! | `MainTheorem.chunkedRun` / `chunkSteps` | [`math::chunked_run`] / [`math::chunk_steps`] |
 //! | `Warmup.erase_expand` / `erase_nonexpansive_symm` | [`math::erase_expand_bound`] / [`math::beta_guard`] |
 //! | `StateBounds.state_bound` (T1.3, `ρ`, `B`) | [`math::ContractionCertificate`] |

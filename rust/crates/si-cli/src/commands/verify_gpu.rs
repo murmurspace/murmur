@@ -62,8 +62,10 @@ impl Gpu {
     /// `Cargo.toml`), поэтому там паника всё же оборвёт процесс — сообщение
     /// драйвера при этом видно, тихого отказа нет.
     pub fn open() -> Result<Self> {
-        let client = std::panic::catch_unwind(|| cubecl::Device::default().client())
-            .map_err(|_| anyhow::anyhow!("рантайм CubeCL не поднялся (паника при создании клиента)"))?;
+        let client =
+            std::panic::catch_unwind(|| cubecl::Device::default().client()).map_err(|_| {
+                anyhow::anyhow!("рантайм CubeCL не поднялся (паника при создании клиента)")
+            })?;
         Ok(Self { client })
     }
 

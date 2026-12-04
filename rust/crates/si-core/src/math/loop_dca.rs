@@ -146,7 +146,13 @@ pub fn dca_init_weights(n: usize, last: usize) -> Vec<f64> {
 /// `d × d` (row-major), `b` — bias длины `d`, `grn_g` — вектор нормализации
 /// длины `d`. При `b = 1`, `grn_w = 0`: `g_t = 1`, то есть `dca_combine` с
 /// init-весами даёт identity (T4.1).
-pub fn grn_v3_weights(x: &[f64], grn_w: &[f64], b: &[f64], g: &[f64], eps: f64) -> Result<Vec<f64>> {
+pub fn grn_v3_weights(
+    x: &[f64],
+    grn_w: &[f64],
+    b: &[f64],
+    g: &[f64],
+    eps: f64,
+) -> Result<Vec<f64>> {
     let d = x.len();
     if grn_w.len() != d * d || b.len() != d || g.len() != d {
         return Err(CoreError::Config(format!(

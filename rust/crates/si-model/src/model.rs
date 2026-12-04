@@ -143,7 +143,8 @@ impl SpatialIntel {
         n_iter: Option<usize>,
         cfg: &ModelConfig,
     ) -> Tensor<3> {
-        self.forward_logits_with_exit(tokens, images, n_iter, cfg, false).0
+        self.forward_logits_with_exit(tokens, images, n_iter, cfg, false)
+            .0
     }
 
     /// Логиты **и** (опционально) логиты exit-гейта `[B, S_text_total, R]`.
@@ -203,7 +204,8 @@ impl SpatialIntel {
         let mut h = self.embed.forward(tokens);
 
         // визуальные токены — префикс текста
-        if let (Some(img), Some(adapter), Some(vcfg)) = (images, &self.vision, cfg.vision.as_ref()) {
+        if let (Some(img), Some(adapter), Some(vcfg)) = (images, &self.vision, cfg.vision.as_ref())
+        {
             let vis = adapter.forward(img, vcfg, cfg.d_model);
             h = if vcfg.prefix {
                 Tensor::cat(vec![vis, h], 1)
@@ -412,9 +414,7 @@ pub fn estimate_params(cfg: &ModelConfig) -> ParamSummary {
     let _ = (h, dk);
 
     // attention-слой (GQA): q (d×d), k/v (d×(nkv·hd)), o (d×d)
-    let attn = d * d
-        + 2 * d * (cfg.n_kv_heads as u64 * cfg.head_dim as u64)
-        + d * d;
+    let attn = d * d + 2 * d * (cfg.n_kv_heads as u64 * cfg.head_dim as u64) + d * d;
 
     let mlp = match cfg.mlp.kind {
         si_core::config::MlpKind::SwiGlu => 3 * d * cfg.mlp.hidden as u64,
@@ -450,23 +450,18 @@ pub fn estimate_params(cfg: &ModelConfig) -> ParamSummary {
     // Weight tying: выходная матрица — тот же параметр, что эмбеддинг, поэтому
     // отдельной головы в бюджете нет (иначе vocab×d считается дважды).
     let head = 0;
-    let vision = cfg
-        .vision
-        .as_ref()
-        .map_or(0, |v| {
-            let d_enc = v.enc_hidden as u64;
-            let patch = 3 * d_enc * (v.patch_size as u64).pow(2) + d_enc;
-            let pos = v.n_visual_tokens() as u64 * d_enc;
-            // слой ViT: qkv (3d²), proj (d²), mlp (8d²), 2·2d
-            let per_vit = 12 * d_enc * d_enc + 4 * d_enc;
-            let adapter = d_enc
-                * (v.pixel_shuffle as u64).pow(2)
-                * v.projector_hidden as u64
-                + v.projector_hidden as u64 * d
-                + v.projector_hidden as u64
-                + d;
-            patch + pos + per_vit * v.enc_layers as u64 + adapter
-        });
+    let vision = cfg.vision.as_ref().map_or(0, |v| {
+        let d_enc = v.enc_hidden as u64;
+        let patch = 3 * d_enc * (v.patch_size as u64).pow(2) + d_enc;
+        let pos = v.n_visual_tokens() as u64 * d_enc;
+        // слой ViT: qkv (3d²), proj (d²), mlp (8d²), 2·2d
+        let per_vit = 12 * d_enc * d_enc + 4 * d_enc;
+        let adapter = d_enc * (v.pixel_shuffle as u64).pow(2) * v.projector_hidden as u64
+            + v.projector_hidden as u64 * d
+            + v.projector_hidden as u64
+            + d;
+        patch + pos + per_vit * v.enc_layers as u64 + adapter
+    });
 
     let total = embedding + blocks + head + vision + loop_extra;
     ParamSummary {
@@ -740,9 +735,7 @@ impl StageCtx {
 
     /// Маска сегмента (обязательна для блоков).
     fn need_mask(&self) -> Tensor<4, Bool> {
-        self.mask
-            .clone()
-            .expect("сегмент блока без причиной маски")
+        self.mask.clone().expect("сегмент блока без причиной маски")
     }
 
     /// AdaLN-модуляция блока, если она есть.
@@ -863,7 +856,10 @@ fn merge_grads(acc: &mut GradientsParams, mut fresh: GradientsParams, model: &Sp
         }
     }
 
-    model.visit(&mut Adder { fresh: &mut fresh, acc });
+    model.visit(&mut Adder {
+        fresh: &mut fresh,
+        acc,
+    });
 }
 
 /// Прибавить градиент в накопитель слота производителя.
@@ -1196,9 +1192,8 @@ impl SpatialIntel {
             let value = read_scalar(&ce);
             let total = match exit_loss {
                 Some(exit_loss) => {
-                    let exits = exits.expect(
-                        "want_exit = true: модель обязана вернуть логиты exit-гейта",
-                    );
+                    let exits =
+                        exits.expect("want_exit = true: модель обязана вернуть логиты exit-гейта");
                     let term = exit_loss(exits);
                     let exit_value = read_scalar(&term);
                     return (
@@ -1426,10 +1421,7 @@ impl SpatialIntel {
     fn run_stage(&self, kind: StageKind, cfg: &ModelConfig, ctx: &mut StageCtx) -> StageOut {
         match kind {
             StageKind::Input => {
-                let tokens = ctx
-                    .tokens
-                    .take()
-                    .expect("сегмент входа без токенов");
+                let tokens = ctx.tokens.take().expect("сегмент входа без токенов");
                 let mut h = self.embed.forward(tokens);
                 if let (Some(img), Some(adapter), Some(vcfg)) =
                     (ctx.images.take(), &self.vision, cfg.vision.as_ref())
@@ -1456,7 +1448,9 @@ impl SpatialIntel {
                 let out = self.post[i].forward(x, cfg, ctx.need_mask(), &[], None);
                 StageOut::hidden(out)
             }
-            StageKind::Mod(iter) => StageOut::Mod(Box::new(self.core.modulation(iter, ctx.batch, cfg))),
+            StageKind::Mod(iter) => {
+                StageOut::Mod(Box::new(self.core.modulation(iter, ctx.batch, cfg)))
+            }
             StageKind::Additive(_) => {
                 let x = need(&mut ctx.hidden, "hidden (additive)");
                 let add = need(&mut ctx.additive, "additive-модуляция");
@@ -1465,8 +1459,13 @@ impl SpatialIntel {
             StageKind::Core { block, .. } => {
                 let x = need(&mut ctx.hidden, "hidden (core)");
                 let modulation = ctx.modulation();
-                let out =
-                    self.core.blocks[block].forward(x, cfg, ctx.need_mask(), &ctx.history, modulation);
+                let out = self.core.blocks[block].forward(
+                    x,
+                    cfg,
+                    ctx.need_mask(),
+                    &ctx.history,
+                    modulation,
+                );
                 StageOut::hidden(out)
             }
             StageKind::Iteration(_) => {
@@ -1572,7 +1571,10 @@ impl SpatialIntel {
                 unreachable!("pre-блок возвращает скрытое состояние")
             };
             let (x, pushed) = (out.x, out.pushed);
-            debug_assert!(pushed.is_empty(), "у pre-блока нет отдельных слотов истории");
+            debug_assert!(
+                pushed.is_empty(),
+                "у pre-блока нет отдельных слотов истории"
+            );
             // В обычном forward-е `history.push(h)` идёт сразу после блока, то
             // есть запись истории — это сам выход блока (слот `0`).
             push_history_entry(&mut history, &mut history_owner, &x, (idx, 0));
@@ -1605,7 +1607,8 @@ impl SpatialIntel {
                         value: add.clone(),
                     },
                 ];
-                let (idx, out) = self.emit(&mut stages, StageKind::Additive(iter), inputs, cfg, &base);
+                let (idx, out) =
+                    self.emit(&mut stages, StageKind::Additive(iter), inputs, cfg, &base);
                 x = out.into_hidden();
                 x_from = Some((idx, 0));
             }
@@ -1628,7 +1631,10 @@ impl SpatialIntel {
                             unreachable!("core-блок возвращает скрытое состояние")
                         };
                         let (out_x, pushed) = (out.x, out.pushed);
-                        debug_assert!(pushed.is_empty(), "у core-блока нет отдельных слотов истории");
+                        debug_assert!(
+                            pushed.is_empty(),
+                            "у core-блока нет отдельных слотов истории"
+                        );
                         push_history_entry(&mut history, &mut history_owner, &out_x, (idx, 0));
                         x = out_x;
                         x_from = Some((idx, 0));
@@ -1642,7 +1648,8 @@ impl SpatialIntel {
                         from: Some((mod_stage, SLOT_LAMBDA)),
                         value: m.history_lambda.clone(),
                     });
-                    let (idx, out) = self.emit(&mut stages, StageKind::Tail(iter), inputs, cfg, &base);
+                    let (idx, out) =
+                        self.emit(&mut stages, StageKind::Tail(iter), inputs, cfg, &base);
                     x = out.into_hidden();
                     x_from = Some((idx, 0));
                 }
@@ -1673,10 +1680,7 @@ impl SpatialIntel {
             }
 
             prev2 = prev.take();
-            prev = Some((
-                x_from.expect("хвост итерации — это сегмент"),
-                x.clone(),
-            ));
+            prev = Some((x_from.expect("хвост итерации — это сегмент"), x.clone()));
             cur = x;
             cur_from = x_from;
 
@@ -1878,7 +1882,8 @@ mod tests {
     #[test]
     fn recompute_forward_matches_plain_bitwise() {
         let cfg = recompute_test_cfg();
-        cfg.validate().expect("тестовая конфигурация обязана быть валидной");
+        cfg.validate()
+            .expect("тестовая конфигурация обязана быть валидной");
         let device = Device::flex().autodiff();
         let model = SpatialIntel::init(&cfg, &device);
         let tokens = Tensor::<2, Int>::from_ints([[1i32, 2, 3, 4, 5, 6, 7, 8]], &device);
@@ -1925,12 +1930,7 @@ mod tests {
     /// Терм энтропии проверяется в `si-train` (там живёт его математика); здесь
     /// важно ровно одно: **граф** exit-гейта проходит через рекомпьют так же,
     /// как через обычный forward — с теми же значениями и градиентами.
-    fn exit_weights(
-        batch: usize,
-        seq: usize,
-        iters: usize,
-        device: &Device,
-    ) -> Tensor<3> {
+    fn exit_weights(batch: usize, seq: usize, iters: usize, device: &Device) -> Tensor<3> {
         let mut data = vec![0.0f32; batch * seq * iters];
         // Разные веса по итерациям: если бы `∂/∂h_r` маршрутизировался не туда
         // (например, всем итерациям достался градиент последней), это было бы
@@ -1949,16 +1949,19 @@ mod tests {
     #[test]
     fn exit_gate_does_not_change_logits() {
         let cfg = recompute_test_cfg();
-        cfg.validate().expect("тестовая конфигурация обязана быть валидной");
+        cfg.validate()
+            .expect("тестовая конфигурация обязана быть валидной");
         let device = Device::flex();
         let model = SpatialIntel::init(&cfg, &device);
         let tokens = Tensor::<2, Int>::from_ints([[1i32, 2, 3, 4, 5, 6, 7, 8]], &device);
 
         let (plain, no_exit) =
             model.forward_logits_with_exit(tokens.clone(), None, None, &cfg, false);
-        assert!(no_exit.is_none(), "при want_exit = false логиты гейта не считаются");
-        let (with_exit, exits) =
-            model.forward_logits_with_exit(tokens, None, None, &cfg, true);
+        assert!(
+            no_exit.is_none(),
+            "при want_exit = false логиты гейта не считаются"
+        );
+        let (with_exit, exits) = model.forward_logits_with_exit(tokens, None, None, &cfg, true);
         let exits = exits.expect("при want_exit = true логиты гейта обязаны быть");
         assert_eq!(
             exits.dims(),
@@ -2000,7 +2003,8 @@ mod tests {
         // Шумовая база f32 при двух потребителях `h_r` (см. докстринг выше).
         const REL_TOL: f64 = 1e-5;
         let cfg = recompute_test_cfg();
-        cfg.validate().expect("тестовая конфигурация обязана быть валидной");
+        cfg.validate()
+            .expect("тестовая конфигурация обязана быть валидной");
         let device = Device::flex().autodiff();
         let mut model = SpatialIntel::init(&cfg, &device);
         // `exit_gate` по умолчанию инициализирован нулями (`Initializer::Zeros`):
@@ -2091,7 +2095,8 @@ mod tests {
     #[test]
     fn recompute_gradients_match_plain() {
         let cfg = recompute_test_cfg();
-        cfg.validate().expect("тестовая конфигурация обязана быть валидной");
+        cfg.validate()
+            .expect("тестовая конфигурация обязана быть валидной");
         let device = Device::flex().autodiff();
         let model = SpatialIntel::init(&cfg, &device);
         let tokens = Tensor::<2, Int>::from_ints([[1i32, 2, 3, 4, 5, 6, 7, 8]], &device);
@@ -2161,13 +2166,16 @@ mod tests {
             freeze_encoder: true,
             prefix: true,
         });
-        cfg.validate().expect("тестовая конфигурация обязана быть валидной");
+        cfg.validate()
+            .expect("тестовая конфигурация обязана быть валидной");
         let device = Device::flex().autodiff();
         let model = SpatialIntel::init(&cfg, &device);
         let tokens = Tensor::<2, Int>::from_ints([[1i32, 2, 3, 4, 5, 6, 7, 8]], &device);
         let images = Tensor::<4>::from_data(
             TensorData::new(
-                (0..3 * 32 * 32).map(|i| (i % 7) as f32 / 7.0).collect::<Vec<f32>>(),
+                (0..3 * 32 * 32)
+                    .map(|i| (i % 7) as f32 / 7.0)
+                    .collect::<Vec<f32>>(),
                 [1, 3, 32, 32],
             ),
             &device,
@@ -2256,10 +2264,14 @@ mod tests {
         );
         let finite = logits.clone().is_finite().all().into_scalar::<bool>();
         assert!(finite, "логиты содержат NaN/Inf");
-        assert_eq!(ParamSummary {
-            ..estimate_params(&cfg)
-        }
-        .head, 0, "weight tying: отдельной головы нет");
+        assert_eq!(
+            ParamSummary {
+                ..estimate_params(&cfg)
+            }
+            .head,
+            0,
+            "weight tying: отдельной головы нет"
+        );
     }
 
     #[test]

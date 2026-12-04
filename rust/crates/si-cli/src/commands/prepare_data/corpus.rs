@@ -492,10 +492,22 @@ pub fn scene_docs(input: &SceneInput) -> Result<Vec<Doc>> {
                 continue;
             }
             let item: serde_json::Value = serde_json::from_str(line).with_context(|| {
-                format!("разбор {}:{} (ожидается одна QA-пара на строку)", path.display(), line_no + 1)
+                format!(
+                    "разбор {}:{} (ожидается одна QA-пара на строку)",
+                    path.display(),
+                    line_no + 1
+                )
             })?;
-            let question = item.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let answer = item.get("answer").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let question = item
+                .get("question")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let answer = item
+                .get("answer")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             if question.is_empty() || answer.is_empty() {
                 continue;
             }
@@ -617,7 +629,6 @@ mod tests {
         assert!(answer_carries_units("A = 5 cm2", "cm^2"));
     }
 
-
     #[test]
     fn txt_splits_on_blank_lines() {
         let text = "первый\nдокумент\n\nвторой\n\n\n  \nтретий\r\n\r\n";
@@ -727,10 +738,7 @@ mod tests {
             require_validated: true,
         };
         let err = scene_docs(&strict).expect_err("без отчёта сверки — отказ");
-        assert!(
-            format!("{err}").contains("render_validation.json"),
-            "{err}"
-        );
+        assert!(format!("{err}").contains("render_validation.json"), "{err}");
 
         // Явное снятие требования работает и даёт документ.
         let loose = SceneInput {

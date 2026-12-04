@@ -31,7 +31,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         println!("\n{}\n{}", title, "=".repeat(title.len()));
         for t in &tasks {
-            println!("\n[{} | {} | сложность {}]", t.id, category_str(t.category), t.difficulty);
+            println!(
+                "\n[{} | {} | сложность {}]",
+                t.id,
+                category_str(t.category),
+                t.difficulty
+            );
             println!("Условие: {}", t.prompt);
             if !t.solution_steps.is_empty() {
                 print!("Решение:");

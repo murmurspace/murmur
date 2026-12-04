@@ -153,7 +153,7 @@ pub struct CorpusMix {
 impl CorpusMix {
     /// Смесь по умолчанию для бюджета `target_tokens`.
     ///
-    /// Числа — [ГИПОТЕЗА]: пропорции выбраны так, чтобы (а) русский текст был
+    /// Числа — `ГИПОТЕЗА`: пропорции выбраны так, чтобы (а) русский текст был
     /// представлен явно, но не доминировал, (б) математика занимала четверть
     /// бюджета (SPEC §6 — математическая база нужна пространственному
     /// рассуждению), (в) остальное — общий веб/образовательный текст.
@@ -257,9 +257,7 @@ impl CorpusMix {
             .sum();
         let total: f64 = self.sources.iter().map(|s| s.weight).sum();
         if ru <= 0.0 {
-            warnings.push(
-                "нет русского источника: двуязычная цель SPEC §1 не покрыта".into(),
-            );
+            warnings.push("нет русского источника: двуязычная цель SPEC §1 не покрыта".into());
         } else if ru / total < 0.05 {
             warnings.push(format!(
                 "доля русского текста {:.1}% — меньше 5%, язык будет слабо представлен",
@@ -543,7 +541,9 @@ impl Tokenizer for HfTokenizer {
     }
 
     fn eos_token_id(&self) -> Option<u32> {
-        self.inner.token_to_id("</s>").or_else(|| self.inner.token_to_id("<|endoftext|>"))
+        self.inner
+            .token_to_id("</s>")
+            .or_else(|| self.inner.token_to_id("<|endoftext|>"))
     }
 }
 
@@ -601,8 +601,7 @@ impl Tokenizer for Utf8ByteTokenizer {
             let byte = (*id - BYTE_TOKEN_OFFSET) as u8;
             bytes.push(byte);
         }
-        String::from_utf8(bytes)
-            .map_err(|e| DataError::Tokenizer(format!("не UTF-8: {e}")))
+        String::from_utf8(bytes).map_err(|e| DataError::Tokenizer(format!("не UTF-8: {e}")))
     }
 
     fn eos_token_id(&self) -> Option<u32> {

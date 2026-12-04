@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use burn::tensor::{Int, Tensor, TensorData};
 use si_core::config::ModelConfig;
 use si_model::{ModelState, SpatialIntel};
@@ -133,14 +133,7 @@ pub fn run(args: GenerateArgs) -> Result<()> {
         for sample in 0..args.samples.max(1) {
             let started = std::time::Instant::now();
             let out = generate(
-                &model,
-                &cfg.model,
-                &device,
-                &encoded,
-                &args,
-                n_iter,
-                eos,
-                &mut rng,
+                &model, &cfg.model, &device, &encoded, &args, n_iter, eos, &mut rng,
             )?;
             let text = si_eval::harness::Tokenizer::decode(&tokenizer, &out.tokens);
             let elapsed = started.elapsed();
@@ -248,8 +241,8 @@ fn generate_incremental(
     for token in prompt {
         last_logits = Some(decode_step(model, cfg, device, &mut state, *token, iters)?);
     }
-    let mut logits = last_logits
-        .ok_or_else(|| anyhow!("пустой промпт: логитов для первого токена нет"))?;
+    let mut logits =
+        last_logits.ok_or_else(|| anyhow!("пустой промпт: логитов для первого токена нет"))?;
 
     for step in 0..args.max_new_tokens {
         if state.pos >= cfg.max_seq_len {
@@ -284,7 +277,10 @@ fn decode_step(
     let logits = model.forward_logits_decode(input, state, Some(iters), cfg);
     let [b, s, v] = logits.dims();
     if (b, s, v) != (1, 1, cfg.vocab_size) {
-        bail!("логиты декода [{b}, {s}, {v}] не совпадают с [1, 1, {}]", cfg.vocab_size);
+        bail!(
+            "логиты декода [{b}, {s}, {v}] не совпадают с [1, 1, {}]",
+            cfg.vocab_size
+        );
     }
     host_f32(logits.reshape([v]))
 }
@@ -352,7 +348,9 @@ fn load_model(
                 .map_err(|e| anyhow!("{e}"))?
                 .ok_or_else(|| anyhow!("в {} нет завершённых чекпоинтов", dir.display()))?;
             let name = CheckpointMeta::name_for_step(latest.step);
-            let (model, meta) = manager.load(&name, device, None).map_err(|e| anyhow!("{e}"))?;
+            let (model, meta) = manager
+                .load(&name, device, None)
+                .map_err(|e| anyhow!("{e}"))?;
             let expected = cfg_hash(cfg).map_err(|e| anyhow!("{e}"))?;
             if meta.cfg_hash != expected {
                 warn!(
@@ -365,16 +363,19 @@ fn load_model(
             Ok(model)
         }
         None => {
-            warn!(
-                "--ckpt не задан: генерация на случайных весах (только smoke-тест)"
-            );
+            warn!("--ckpt не задан: генерация на случайных весах (только smoke-тест)");
             Ok(SpatialIntel::init(&cfg.model, device))
         }
     }
 }
 
 /// `[rows, cols]` целочисленный тензор (словарные индексы — `i32`).
-fn int_tensor_2d(values: Vec<i32>, rows: usize, cols: usize, device: &backend::Device) -> Tensor<2, Int> {
+fn int_tensor_2d(
+    values: Vec<i32>,
+    rows: usize,
+    cols: usize,
+    device: &backend::Device,
+) -> Tensor<2, Int> {
     Tensor::<2, Int>::from_data(TensorData::new(values, [rows, cols]), device)
 }
 

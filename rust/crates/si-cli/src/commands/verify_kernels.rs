@@ -33,7 +33,7 @@
 use anyhow::{Context, Result};
 use si_core::math::{self as core, Matrix, Step};
 use si_core::rng::{SplitMix64, derive_seed};
-use si_kernels::plan::{KernelSpec, KERNELS};
+use si_kernels::plan::{KERNELS, KernelSpec};
 use si_kernels::simt;
 
 use super::verify_math::CheckRow;
@@ -150,7 +150,10 @@ pub fn check_registry() -> Result<Vec<CheckRow>> {
                 let reason = observed
                     .cuda_skip
                     .unwrap_or_else(|| "нет CUDA-сверки".to_string());
-                eprintln!("WARN: {} [cuda]: сверка не выполнялась — {reason}", spec.name);
+                eprintln!(
+                    "WARN: {} [cuda]: сверка не выполнялась — {reason}",
+                    spec.name
+                );
                 CheckRow::skipped(
                     format!("{} [cuda]", spec.name),
                     spec.lean_ref,
@@ -258,7 +261,9 @@ fn case_steps(case: &Case, seed: u64) -> Vec<Vec<Step>> {
 /// Случайное состояние `[bh, dk, dv]` (плоское, f64).
 fn case_state(case: &Case, seed: u64) -> Vec<f64> {
     let mut rng = SplitMix64::new(seed ^ 0xA5A5);
-    (0..case.bh * case.dk * case.dv).map(|_| rng.normal()).collect()
+    (0..case.bh * case.dk * case.dv)
+        .map(|_| rng.normal())
+        .collect()
 }
 
 /// Случайный запрос `[bh, dk]` с `‖q‖ ≈ 1`.

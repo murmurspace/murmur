@@ -222,7 +222,11 @@ pub struct BenchItem {
 
 impl BenchItem {
     /// Текстовый элемент без изображения и вариантов.
-    pub fn text(id: impl Into<String>, question: impl Into<String>, gold: impl Into<String>) -> Self {
+    pub fn text(
+        id: impl Into<String>,
+        question: impl Into<String>,
+        gold: impl Into<String>,
+    ) -> Self {
         Self {
             id: id.into(),
             question: question.into(),
@@ -379,9 +383,7 @@ impl Benchmark for LoadedBenchmark {
                 AnswerFormat::MultipleChoice => {
                     choice_matches(&item.choices, &item.gold, &prediction.answer)
                 }
-                AnswerFormat::FreeText => {
-                    normalized_eq(&item.gold, &prediction.answer)
-                }
+                AnswerFormat::FreeText => normalized_eq(&item.gold, &prediction.answer),
             };
             out.push(ItemOutcome {
                 id: item.id.clone(),
@@ -434,15 +436,13 @@ struct RawItem {
 /// бы отчёт.
 pub fn load_benchmark(meta: &BenchmarkMeta, dir: &Path) -> Result<LoadedBenchmark> {
     let path = dir.join(format!("{}.jsonl", meta.name));
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        EvalError::DatasetUnavailable {
-            benchmark: meta.name.to_string(),
-            path: path.display().to_string(),
-            hint: format!(
-                "нет файла ({e}); подготовка данных — `si-data`, загрузка — вручную по лицензии ({})",
-                meta.license
-            ),
-        }
+    let text = std::fs::read_to_string(&path).map_err(|e| EvalError::DatasetUnavailable {
+        benchmark: meta.name.to_string(),
+        path: path.display().to_string(),
+        hint: format!(
+            "нет файла ({e}); подготовка данных — `si-data`, загрузка — вручную по лицензии ({})",
+            meta.license
+        ),
     })?;
 
     let mut items = Vec::new();
@@ -531,9 +531,7 @@ pub fn extract_number(answer: &str) -> Option<f64> {
     let mut i = 0usize;
     while i < bytes.len() {
         let start_ok = bytes[i].is_ascii_digit()
-            || (bytes[i] == b'-'
-                && i + 1 < bytes.len()
-                && bytes[i + 1].is_ascii_digit());
+            || (bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit());
         if !start_ok {
             i += 1;
             continue;
@@ -595,7 +593,11 @@ fn scan_last_number(answer: &str) -> Option<NumberLiteral> {
     let literal = normalized.get(start..end)?;
     let value = literal.parse::<f64>().ok()?;
     let decimals = literal.split('.').nth(1).map_or(0, str::len);
-    let percent = normalized.get(end..).unwrap_or("").trim_start().starts_with('%');
+    let percent = normalized
+        .get(end..)
+        .unwrap_or("")
+        .trim_start()
+        .starts_with('%');
     Some(NumberLiteral {
         value,
         decimals,
@@ -932,7 +934,7 @@ fn int_tensor_2d(values: Vec<i32>, rows: usize, cols: usize, device: &Device) ->
 /// Значения тензора на хосте (row-major).
 ///
 /// В 0.22 `TensorData::to_vec` объявлен deprecated и возвращает `Result`
-/// (`[CORE] §2.7`) — читаем через `try_to_vec::<f32>()`. Ошибка чтения
+/// (``CORE` §2.7`) — читаем через `try_to_vec::<f32>()`. Ошибка чтения
 /// (например, dtype тензора не `f32`) — это ошибка модели, а не «нет логитов»,
 /// поэтому она отдаётся как [`EvalError::Model`], а не превращается в пустой
 /// вектор: пустой вектор молча дал бы accuracy 0 вместо явного падения.
@@ -954,7 +956,15 @@ mod tests {
         let names: Vec<&str> = r.iter().map(|m| m.name).collect();
         assert_eq!(
             names,
-            vec!["clevr", "vsr", "mathspatial", "solidgeo", "mathvista", "mechvqa", "ai2d"]
+            vec![
+                "clevr",
+                "vsr",
+                "mathspatial",
+                "solidgeo",
+                "mathvista",
+                "mechvqa",
+                "ai2d"
+            ]
         );
         // SPEC §7.2/§7.3
         assert_eq!(find("mathspatial").map(|m| m.n_items), Some(2_000));

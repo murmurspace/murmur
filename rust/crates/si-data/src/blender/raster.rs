@@ -127,7 +127,9 @@ impl RasterOptions {
     pub fn for_resolution(resolution: [u32; 2]) -> Self {
         let pixels = f64::from(resolution[0]) * f64::from(resolution[1]);
         let step = (pixels / 300_000.0).sqrt().ceil().max(1.0);
-        Self { step: step as usize }
+        Self {
+            step: step as usize,
+        }
     }
 
     /// Шаг ровно в один пиксель (для сверки с маской рендера).
@@ -665,8 +667,7 @@ mod tests {
     }
 
     fn visibility(objects: &[ObjectRecord], cam: &CameraParams) -> Vec<ObjectVisibility> {
-        derive_visibility(cam, objects, &VisibilityConfig::default())
-            .expect("видимость считается")
+        derive_visibility(cam, objects, &VisibilityConfig::default()).expect("видимость считается")
     }
 
     #[test]
@@ -803,7 +804,11 @@ mod tests {
         )
         .expect("растр строится");
         let occluders = raster.occluders_of(1);
-        assert_eq!(occluders.len(), 1, "закрывает ровно один объект: {occluders:?}");
+        assert_eq!(
+            occluders.len(),
+            1,
+            "закрывает ровно один объект: {occluders:?}"
+        );
         assert_eq!(occluders[0].0, 0, "закрывает ближний");
         assert!(occluders[0].1 > 0);
     }

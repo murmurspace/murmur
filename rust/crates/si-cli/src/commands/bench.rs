@@ -23,16 +23,16 @@
 
 use std::time::Instant;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use burn::optim::{AdamWConfig, ModuleOptimizer};
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use si_core::config::{ModelConfig, Recompute, RunConfig, TrainConfig};
 use si_eval::metrics::{MemorySnapshot, pool_snapshot};
 use si_model::SpatialIntel;
 use si_model::model::compare_gradients;
+use si_train::RecomputePlan;
 use si_train::data_loader::{Batch, BatchProvider};
 use si_train::error::TrainError;
-use si_train::RecomputePlan;
 use si_train::trainer::{Trainer, masked_cross_entropy, validate_run};
 use tracing::info;
 
@@ -233,7 +233,12 @@ pub fn run(args: BenchArgs) -> Result<()> {
     // Замер не должен зависеть от дефолтов обучения: seq_len по умолчанию (2048)
     // может не влезать в max_seq_len пресета, а валидация RunConfig это отвергает.
     let mut cfg = match args.config.as_deref() {
-        Some(path) => load_run_config(Some(path), args.preset, "bench", std::path::Path::new("./runs"))?,
+        Some(path) => load_run_config(
+            Some(path),
+            args.preset,
+            "bench",
+            std::path::Path::new("./runs"),
+        )?,
         None => RunConfig {
             name: "bench".to_string(),
             model: args.preset.model(),
@@ -344,7 +349,11 @@ pub fn run(args: BenchArgs) -> Result<()> {
             "эквивалентн.:  none vs {}: лосс {}, градиенты rel = {:.2e} (побитово {}/{}; \
              шум бэкенда none-vs-none = {:.2e})",
             eq.policy,
-            if eq.loss_bitwise { "побитово" } else { "РАСХОЖДЕНИЕ" },
+            if eq.loss_bitwise {
+                "побитово"
+            } else {
+                "РАСХОЖДЕНИЕ"
+            },
             eq.max_rel,
             eq.exact,
             eq.compared,
@@ -385,7 +394,10 @@ pub fn run(args: BenchArgs) -> Result<()> {
         println!("лосс (средн.): нет измеренных шагов (все пропущены предохранителем)");
     } else {
         let mean_loss = measurement.losses.iter().sum::<f64>() / measurement.losses.len() as f64;
-        println!("лосс (средн.): {mean_loss:.4} (perplexity {:.2})", mean_loss.exp());
+        println!(
+            "лосс (средн.): {mean_loss:.4} (perplexity {:.2})",
+            mean_loss.exp()
+        );
     }
     println!();
     let horizon = args.hours * seconds_per_hour;
@@ -460,7 +472,10 @@ struct Equivalence {
 /// Именно `bytes_reserved`, а не [`MemorySnapshot::peak_bytes`]: `pages_peak`
 /// живёт всё время жизни пула и включает разовые прогоны (например эталонный
 /// `Recompute::None` перед сверкой), поэтому как «пик шага» он некорректен.
-fn max_peak(current: Option<MemorySnapshot>, next: Option<MemorySnapshot>) -> Option<MemorySnapshot> {
+fn max_peak(
+    current: Option<MemorySnapshot>,
+    next: Option<MemorySnapshot>,
+) -> Option<MemorySnapshot> {
     match (current, next) {
         (Some(a), Some(b)) => Some(if b.bytes_reserved > a.bytes_reserved {
             b
@@ -491,7 +506,9 @@ fn measure_plain(cfg: &RunConfig, device: &Device, args: &BenchArgs) -> Result<M
 
     // Прогрев: первая инициализация ядер и аллокаторов не должна попасть в замер.
     for _ in 0..args.warmup {
-        trainer.train_step(&mut provider).map_err(|e| anyhow!("{e}"))?;
+        trainer
+            .train_step(&mut provider)
+            .map_err(|e| anyhow!("{e}"))?;
     }
 
     let start = Instant::now();
@@ -500,7 +517,9 @@ fn measure_plain(cfg: &RunConfig, device: &Device, args: &BenchArgs) -> Result<M
     let mut peak = None;
     let mut peak_page = 0u64;
     for _ in 0..args.steps {
-        let stats = trainer.train_step(&mut provider).map_err(|e| anyhow!("{e}"))?;
+        let stats = trainer
+            .train_step(&mut provider)
+            .map_err(|e| anyhow!("{e}"))?;
         tokens += stats.tokens;
         // Пропущенный предохранителем шаг лосса не имеет (`NaN`): в средний лосс
         // он не идёт, но в отчёте виден отдельным счётчиком.
@@ -614,7 +633,9 @@ fn measure_recompute(
     let model_ref = model
         .as_ref()
         .ok_or_else(|| anyhow!("модель изъята перед сверкой"))?;
-    let equivalence = Some(check_equivalence(model_ref, &cfg.model, &probe, n_iter, policy));
+    let equivalence = Some(check_equivalence(
+        model_ref, &cfg.model, &probe, n_iter, policy,
+    ));
 
     Ok(Measurement {
         tokens,
@@ -653,17 +674,11 @@ fn train_segment_step(
     let borrowed = model
         .as_ref()
         .ok_or_else(|| anyhow!("модель изъята перед шагом"))?;
-    let (loss, grads) = borrowed.forward_backward_recompute(
-        input,
-        images,
-        n_iter,
-        model_cfg,
-        policy,
-        |logits| {
+    let (loss, grads) =
+        borrowed.forward_backward_recompute(input, images, n_iter, model_cfg, policy, |logits| {
             masked_cross_entropy(logits, targets, loss_mask)
                 .expect("cross-entropy по валидным формам батча")
-        },
-    );
+        });
     // Модель забирается и возвращается: `step` в 0.22 принимает владение.
     let taken = model
         .take()
@@ -714,17 +729,10 @@ fn check_equivalence(
         batch.loss_mask.clone(),
     );
     let run = |p: Recompute| {
-        model.forward_backward_recompute(
-            input.clone(),
-            None,
-            n_iter,
-            cfg,
-            p,
-            |logits| {
-                masked_cross_entropy(logits, targets.clone(), loss_mask.clone())
-                    .expect("cross-entropy по валидным формам батча")
-            },
-        )
+        model.forward_backward_recompute(input.clone(), None, n_iter, cfg, p, |logits| {
+            masked_cross_entropy(logits, targets.clone(), loss_mask.clone())
+                .expect("cross-entropy по валидным формам батча")
+        })
     };
     let (loss_plain, grads_plain) = run(Recompute::None);
     let (_, grads_again) = run(Recompute::None);
@@ -767,13 +775,8 @@ fn flops_per_token(cfg: &ModelConfig, seq_len: usize) -> f64 {
     let dca_slots = cfg.dca.history_len(cfg.n_layers) as f64;
 
     // параметры микера: q,k,v,b,w + f + o_proj (+gate)
-    let gdn = 5.0 * d * d
-        + d * h
-        + 3.0 * d * conv
-        + if cfg.gdn.output_gate { d * d } else { 0.0 };
-    let attn_proj = d * d
-        + 2.0 * d * (cfg.n_kv_heads as f64 * cfg.head_dim as f64)
-        + d * d;
+    let gdn = 5.0 * d * d + d * h + 3.0 * d * conv + if cfg.gdn.output_gate { d * d } else { 0.0 };
+    let attn_proj = d * d + 2.0 * d * (cfg.n_kv_heads as f64 * cfg.head_dim as f64) + d * d;
     let mlp = match cfg.mlp.kind {
         si_core::config::MlpKind::SwiGlu => 3.0 * d * cfg.mlp.hidden as f64,
         si_core::config::MlpKind::Gelu => 2.0 * d * cfg.mlp.hidden as f64,

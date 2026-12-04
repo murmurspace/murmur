@@ -175,12 +175,8 @@ mod tests {
     fn step_matches_explicit_erase_matrix() {
         let s = step(8, 5, 42);
         let mut r = crate::rng::SplitMix64::new(7);
-        let state = Matrix::from_vec(
-            8,
-            5,
-            (0..40).map(|_| r.uniform(-1.0, 1.0)).collect(),
-        )
-        .unwrap();
+        let state =
+            Matrix::from_vec(8, 5, (0..40).map(|_| r.uniform(-1.0, 1.0)).collect()).unwrap();
 
         let fast = gdn2_step(&s, &state).unwrap();
         let slow = erase(&s)

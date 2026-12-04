@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use si_eval::harness::Tokenizer as EvalTokenizer;
 use tokenizers::Tokenizer as HfTokenizer;
 
@@ -19,8 +19,7 @@ use tokenizers::Tokenizer as HfTokenizer;
 ///
 /// `pub(crate)`: этот же список использует `si prepare-data` — обучаемый там
 /// `<|endoftext|>` ищется теми же правилами, что и в готовых токенизаторах.
-pub(crate) const EOS_CANDIDATES: [&str; 4] =
-    ["<|endoftext|>", "</s>", "<eos>", "<|end_of_text|>"];
+pub(crate) const EOS_CANDIDATES: [&str; 4] = ["<|endoftext|>", "</s>", "<eos>", "<|end_of_text|>"];
 
 /// Обёртка над HF-токенизатором.
 pub struct HfTokenizerAdapter {

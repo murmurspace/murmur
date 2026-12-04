@@ -54,7 +54,7 @@ impl CausalConv {
             "CausalConv: kernel mismatch"
         );
         let device = x.device();
-        // Нули создаются в dtype входа, а не из `DeviceSettings` ([CORE] §2.2):
+        // Нули создаются в dtype входа, а не из `DeviceSettings` (`CORE` §2.2):
         // свёртка — активация, её dtype обязан совпасть с dtype входа, иначе
         // `cat`/сложение разъедутся по dtype. D7 (f32 для state/decay) касается
         // состояния, а не активаций.

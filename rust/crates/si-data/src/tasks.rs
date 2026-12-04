@@ -13,14 +13,14 @@
 //! | `objects_relations` | счётчики, порядок в изображении, окклюзии, касания |
 //! | `size_physical_vs_apparent` | физический размер vs `2·atan(r/d)` vs пиксели |
 //! | `distances_directions_angles` | расстояния, `atan2`-азимут, угол при вершине |
-//! | `camera_perspective` | `K·[R|t]·p`, глубина, FOV, `fx` в пикселях |
+//! | `camera_perspective` | `K·[R\|t]·p`, глубина, FOV, `fx` в пикселях |
 //! | `geometric_transforms` | local → world через `T·R·S` и обратно |
 //!
 //! Важное соглашение: «видимый размер» считается для **описанной сферы** AABB
 //! объекта, а не для его точной силуэтной проекции. Это явная аппроксимация:
 //! точный силуэт требует масок из instance-сегментации, а для сферы/куба с
 //! известной позой этого достаточно, чтобы ответ был детерминированным и
-//! проверяемым. [ГИПОТЕЗА] Для QA этого уровня точности достаточно; при
+//! проверяемым. `ГИПОТЕЗА` Для QA этого уровня точности достаточно; при
 //! необходимости точный силуэт считается из `seg_path`.
 
 use si_core::rng::{SplitMix64, derive_seed};
@@ -29,7 +29,8 @@ use crate::error::{DataError, Result};
 use crate::geometry as geo;
 use crate::geometry::Vec3;
 use crate::manifest::{
-    BBox3, CameraParams, ObjectRecord, Projected, QACategory, QAItem, Relation, Relationship, TaskOp,
+    BBox3, CameraParams, ObjectRecord, Projected, QACategory, QAItem, Relation, Relationship,
+    TaskOp,
 };
 
 /// Канал [`derive_seed`] для выбора вопросов внутри сцены.
@@ -108,11 +109,7 @@ pub fn angular_size_deg(radius_m: f64, distance_m: f64) -> Result<f64> {
 /// Видимый размер (ширина, высота) в пикселях для описанной сферы радиуса
 /// `radius_m` с центром в `center`: крайние точки сферы вдоль осей
 /// `right`/`down` камеры проецируются в пиксели.
-pub fn apparent_size_px(
-    cam: &CameraParams,
-    center: Vec3,
-    radius_m: f64,
-) -> Result<(f64, f64)> {
+pub fn apparent_size_px(cam: &CameraParams, center: Vec3, radius_m: f64) -> Result<(f64, f64)> {
     if !(radius_m > 0.0) {
         return Err(DataError::Task(format!(
             "видимый размер: радиус должен быть > 0, получено {radius_m}"
@@ -590,7 +587,9 @@ fn qa_objects_relations(
                 "boolean",
                 QACategory::ObjectsRelations,
                 vec![
-                    TaskOp::Locate { object: rel.subject },
+                    TaskOp::Locate {
+                        object: rel.subject,
+                    },
                     TaskOp::Locate { object: rel.object },
                     TaskOp::DepthOrder {
                         a: rel.subject,
@@ -663,7 +662,11 @@ fn qa_objects_relations(
 
     // Кто ближе всех к камере — числом (глубина), среди видимых объектов.
     let mut nearest: Option<(u32, f64)> = None;
-    for b in gt.bboxes.iter().filter(|b| visible_ids.contains(&b.object_id)) {
+    for b in gt
+        .bboxes
+        .iter()
+        .filter(|b| visible_ids.contains(&b.object_id))
+    {
         let p = cam.project(b.center())?;
         if p.behind_camera {
             continue;
@@ -677,10 +680,7 @@ fn qa_objects_relations(
             "What is the depth (distance along the camera view axis) of the closest object, \
              in metres?"
                 .to_string(),
-            format!(
-                "{} m (closest object is object_{id})",
-                fmt(depth, 4)
-            ),
+            format!("{} m (closest object is object_{id})", fmt(depth, 4)),
             depth,
             "m",
             1e-6,
@@ -698,7 +698,11 @@ fn qa_objects_relations(
 // Категория 2: физический размер против видимого
 // ---------------------------------------------------------------------------
 
-fn qa_size(gt: &crate::manifest::SceneGroundTruth, cam: &CameraParams, cfg: &QaConfig) -> Result<Vec<QAItem>> {
+fn qa_size(
+    gt: &crate::manifest::SceneGroundTruth,
+    cam: &CameraParams,
+    cfg: &QaConfig,
+) -> Result<Vec<QAItem>> {
     let mut items = Vec::new();
     // Только видимые объекты: про невидимый объект нельзя спросить «сколько
     // пикселей занимает его силуэт».
@@ -755,7 +759,10 @@ fn qa_size(gt: &crate::manifest::SceneGroundTruth, cam: &CameraParams, cfg: &QaC
                 "px",
                 0.05,
                 QACategory::SizePhysicalVsApparent,
-                vec![TaskOp::AngularSize { object: *id }, TaskOp::Project { object: *id }],
+                vec![
+                    TaskOp::AngularSize { object: *id },
+                    TaskOp::Project { object: *id },
+                ],
                 3,
             ));
         }
@@ -904,7 +911,12 @@ fn qa_distances(
                     "Give the unit direction vector from object_{a} to object_{b} \
                      as (x, y, z)."
                 ),
-                format!("({}, {}, {})", fmt(dir[0], 4), fmt(dir[1], 4), fmt(dir[2], 4)),
+                format!(
+                    "({}, {}, {})",
+                    fmt(dir[0], 4),
+                    fmt(dir[1], 4),
+                    fmt(dir[2], 4)
+                ),
                 dir.to_vec(),
                 "unit vector",
                 1e-4,
@@ -931,11 +943,7 @@ fn qa_distances(
                         "deg",
                         1e-3,
                         QACategory::DistancesDirectionsAngles,
-                        vec![TaskOp::Angle {
-                            a,
-                            vertex: b,
-                            b: c,
-                        }],
+                        vec![TaskOp::Angle { a, vertex: b, b: c }],
                         4,
                     ));
                 }
@@ -988,9 +996,7 @@ fn qa_camera(
     ));
 
     items.push(scalar_item(
-        format!(
-            "The principal point of a {w}x{h} image is at which u coordinate, in pixels?"
-        ),
+        format!("The principal point of a {w}x{h} image is at which u coordinate, in pixels?"),
         format!("{} px", fmt(cx, 3)),
         cx,
         "px",
@@ -1039,9 +1045,7 @@ fn qa_camera(
             3,
         ));
         items.push(scalar_item(
-            format!(
-                "What is the depth of object_{id} along the camera view axis, in metres?"
-            ),
+            format!("What is the depth of object_{id} along the camera view axis, in metres?"),
             format!("{} m", fmt(p.depth_m, 4)),
             p.depth_m,
             "m",
@@ -1064,7 +1068,10 @@ fn qa_camera(
             all_inside,
             "boolean",
             QACategory::CameraPerspective,
-            vec![TaskOp::Locate { object: id }, TaskOp::Project { object: id }],
+            vec![
+                TaskOp::Locate { object: id },
+                TaskOp::Project { object: id },
+            ],
             3,
         ));
     }
@@ -1077,10 +1084,7 @@ fn qa_camera(
 // Категория 5: геометрические преобразования
 // ---------------------------------------------------------------------------
 
-fn qa_transforms(
-    gt: &crate::manifest::SceneGroundTruth,
-    cfg: &QaConfig,
-) -> Result<Vec<QAItem>> {
+fn qa_transforms(gt: &crate::manifest::SceneGroundTruth, cfg: &QaConfig) -> Result<Vec<QAItem>> {
     let mut items = Vec::new();
     if gt.objects.is_empty() {
         // Без записей объектов (позиция + поворот + масштаб) восстановить
@@ -1483,7 +1487,10 @@ mod tests {
             let closer_10 = rels
                 .iter()
                 .any(|r| r.relation == Relation::Closer && r.subject == 1 && r.object == 0);
-            assert!(closer_01 ^ closer_10, "порядок по глубине должен быть строгим");
+            assert!(
+                closer_01 ^ closer_10,
+                "порядок по глубине должен быть строгим"
+            );
         }
     }
 }

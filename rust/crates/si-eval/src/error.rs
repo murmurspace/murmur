@@ -17,9 +17,7 @@ pub enum EvalError {
     Contract(String),
 
     /// Датасет бенчмарка не подготовлен локально.
-    #[error(
-        "датасет «{benchmark}» недоступен по пути {path}; {hint}"
-    )]
+    #[error("датасет «{benchmark}» недоступен по пути {path}; {hint}")]
     DatasetUnavailable {
         /// Имя бенчмарка.
         benchmark: String,

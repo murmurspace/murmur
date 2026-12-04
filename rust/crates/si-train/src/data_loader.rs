@@ -326,8 +326,7 @@ fn pack_document_aligned(
     // Проверено в `validate`; здесь — чтобы не полагаться на порядок вызовов.
     let pad = spec.pad_token.ok_or_else(|| {
         TrainError::Data(
-            "PackingMode::DocumentAligned требует pad_token (свободного id в словаре нет)"
-                .into(),
+            "PackingMode::DocumentAligned требует pad_token (свободного id в словаре нет)".into(),
         )
     })?;
     let mut out = Vec::with_capacity(order.len());
@@ -402,7 +401,10 @@ pub struct BatchPosition {
 
 impl BatchPosition {
     /// Начало потока — состояние `Batcher::new` и прогона «с нуля».
-    pub const START: Self = Self { epoch: 0, cursor: 0 };
+    pub const START: Self = Self {
+        epoch: 0,
+        cursor: 0,
+    };
 }
 
 /// Источник батчей — то, что видит тренер.
@@ -452,21 +454,14 @@ pub struct Batcher {
 
 impl Batcher {
     /// Создать батчер и упаковать первую эпоху.
-    pub fn new(
-        spec: BatchSpec,
-        docs: Vec<Document>,
-        seed: u64,
-        device: Device,
-    ) -> Result<Self> {
+    pub fn new(spec: BatchSpec, docs: Vec<Document>, seed: u64, device: Device) -> Result<Self> {
         spec.validate()?;
         if docs.is_empty() {
             return Err(TrainError::Data("корпус пуст: нечего обучать".into()));
         }
-        let image_dims = docs.iter().find_map(|d| {
-            d.image
-                .as_ref()
-                .map(|i| (i.channels, i.height, i.width))
-        });
+        let image_dims = docs
+            .iter()
+            .find_map(|d| d.image.as_ref().map(|i| (i.channels, i.height, i.width)));
         let mut this = Self {
             spec,
             docs,
@@ -612,10 +607,9 @@ impl Batcher {
         let per_image = c * h * w;
         let mut data = Vec::with_capacity(slice.len() * per_image);
         for sample in slice {
-            let image = sample
-                .image
-                .as_ref()
-                .ok_or_else(|| TrainError::Data("изображение отсутствует в мультимодальном батче".into()))?;
+            let image = sample.image.as_ref().ok_or_else(|| {
+                TrainError::Data("изображение отсутствует в мультимодальном батче".into())
+            })?;
             if (image.channels, image.height, image.width) != (c, h, w) {
                 return Err(TrainError::Data(format!(
                     "размер изображения {}x{}x{} не совпадает с первым {}x{}x{} батча",
@@ -835,10 +829,7 @@ mod tests {
     /// id 1 — печатный `!`, который прежний `eos = 1` и вставлял).
     #[test]
     fn two_documents_give_one_separator_and_zero_mask_at_the_boundary() {
-        let docs = vec![
-            Document::text(vec![7, 8]),
-            Document::text(vec![9, 10]),
-        ];
+        let docs = vec![Document::text(vec![7, 8]), Document::text(vec![9, 10])];
         // eos = 0 — как в реальном `runs/*/data/meta.json` (byte-level BPE).
         let s = BatchSpec {
             seq_len: 5,
@@ -981,7 +972,12 @@ mod tests {
         assert_eq!(err, Some("data"), "курсор вне эпохи — ошибка");
         // Состояние не поехало: после неудачного seek выдаётся то же окно.
         assert_eq!((batcher.epoch(), batcher.cursor()), (0, 0));
-        assert!(batcher.next_batch().unwrap_or_else(|e| panic!("{e}")).is_some());
+        assert!(
+            batcher
+                .next_batch()
+                .unwrap_or_else(|e| panic!("{e}"))
+                .is_some()
+        );
     }
 
     #[test]

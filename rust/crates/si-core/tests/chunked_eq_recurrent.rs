@@ -48,8 +48,7 @@ fn chunked_state_equals_recurrent_for_all_chunk_sizes() {
         let cs = chunks_of(&st, c);
 
         // контракт из si_core (возвращает Err при расхождении > tol)
-        chunk_equiv(&cs, &s0, 1e-9)
-            .unwrap_or_else(|e| panic!("C = {c}: {e}"));
+        chunk_equiv(&cs, &s0, 1e-9).unwrap_or_else(|e| panic!("C = {c}: {e}"));
 
         // и явно: последнее состояние scan-а по «сплющенному» списку
         let flat = chunk_steps(&cs);

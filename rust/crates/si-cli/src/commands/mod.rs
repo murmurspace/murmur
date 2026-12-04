@@ -6,8 +6,8 @@
 pub mod bench;
 pub mod eval;
 pub mod export;
-pub mod generate;
 pub mod gen_data;
+pub mod generate;
 pub mod prepare_data;
 pub mod train;
 pub mod verify_kernels;

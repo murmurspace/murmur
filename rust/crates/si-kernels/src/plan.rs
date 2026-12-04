@@ -122,12 +122,14 @@ pub fn plan_recurrent_step(shape: Shape) -> LaunchPlan {
     let by = 16u32;
     let gx = shape.dk.div_ceil(bx as usize) as u32;
     let gy = shape.dv.div_ceil(by as usize) as u32;
-    let shared = 4 * (
-        shape.dk * 4        // k (f32)
+    let shared = 4
+        * (
+            shape.dk * 4        // k (f32)
         + shape.dk * 4      // u
         + shape.dv * 4      // wv
-        + 4                 // g
-    ) as u32;
+        + 4
+            // g
+        ) as u32;
     LaunchPlan {
         grid: [gx.max(1), gy.max(1), shape.bh() as u32],
         block: [bx, by, 1],
@@ -139,12 +141,14 @@ pub fn plan_recurrent_step(shape: Shape) -> LaunchPlan {
 pub fn plan_chunked(shape: Shape) -> LaunchPlan {
     let sub = 16u32;
     let n_chunks = shape.seq.div_ceil(shape.chunk.max(1)) as u32;
-    let shared = 4 * (
-        shape.chunk * shape.dk * 4   // K̃
+    let shared = 4
+        * (
+            shape.chunk * shape.dk * 4   // K̃
         + shape.chunk * shape.dk * 4 // Ũ
         + shape.chunk * shape.dv * 4 // V
-        + shape.chunk * shape.chunk * 4 // A/T в под-чанке (тайлится)
-    ) as u32;
+        + shape.chunk * shape.chunk * 4
+            // A/T в под-чанке (тайлится)
+        ) as u32;
     LaunchPlan {
         grid: [n_chunks.max(1), shape.bh() as u32, 1],
         block: [sub, sub, 1],

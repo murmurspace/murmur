@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use burn::store::{ModuleSnapshot, SafetensorsStore};
 use si_train::checkpoint::{CheckpointMeta, cfg_hash};
 use tracing::info;
@@ -80,16 +80,8 @@ pub struct ExportManifest {
 
 /// Выполнить команду.
 pub fn run(args: ExportArgs) -> Result<()> {
-    let cfg = load_run_config(
-        args.config.as_deref(),
-        args.preset,
-        "export",
-        &args.run_dir,
-    )?;
-    let ckpt_dir = args
-        .ckpt
-        .clone()
-        .unwrap_or_else(|| checkpoint_dir(&cfg));
+    let cfg = load_run_config(args.config.as_deref(), args.preset, "export", &args.run_dir)?;
+    let ckpt_dir = args.ckpt.clone().unwrap_or_else(|| checkpoint_dir(&cfg));
     if !ckpt_dir.exists() {
         bail!(
             "каталог чекпоинтов не существует: {} (укажите --ckpt или обучите запуск)",

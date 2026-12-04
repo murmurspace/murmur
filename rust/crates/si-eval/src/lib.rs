@@ -39,9 +39,9 @@ pub mod metrics;
 
 pub use error::{EvalError, Result};
 pub use harness::{
-    AnswerFormat, Benchmark, BenchmarkMeta, BenchmarkOutcome, BenchItem, ImageRef,
-    LoadedBenchmark, Modality, Prediction, Predictor, REGISTRY, Report, SpatialPredictor, Tokenizer,
-    build_report, evaluate_all, find, load_benchmark, registry,
+    AnswerFormat, BenchItem, Benchmark, BenchmarkMeta, BenchmarkOutcome, ImageRef, LoadedBenchmark,
+    Modality, Prediction, Predictor, REGISTRY, Report, SpatialPredictor, Tokenizer, build_report,
+    evaluate_all, find, load_benchmark, registry,
 };
 pub use metrics::{
     Category, CategoryStats, EceBin, EceReport, Efficiency, FlopsBreakdown, MemoryProbe,

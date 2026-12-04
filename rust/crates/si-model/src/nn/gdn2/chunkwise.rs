@@ -21,7 +21,7 @@
 //! ```
 //!
 //! Накопление — **f64 на устройстве**, на выход пишется f32 (state GDN-2
-//! всегда f32, [CORE] §2.2).
+//! всегда f32, `CORE` §2.2).
 //!
 //! ## Почему блочная подстановка (умолчание)
 //!
@@ -47,7 +47,7 @@
 //! остаётся порядка `1`, как у построчной подстановки.
 //!
 //! В `forward` правая часть `[ũ | V]` решается **напрямую**
-//! ([`solve_unit_lower_multi`], [`blocked_solve_multi`]): тензор `T` размера
+//! ([`solve_unit_lower_multi`], `blocked_solve_multi`): тензор `T` размера
 //! `C × C` не материализуется вовсе. Это и дешевле по операциям, и легче по
 //! памяти (пик 1298 MiB из 8188 против 1556 у ряда).
 //!
@@ -226,10 +226,7 @@ pub mod stats {
 
 /// `max|t|` по всем элементам тензора (диагностика, синхронизация с устройством).
 fn max_abs_of(t: Tensor<4>) -> f32 {
-    t.cast(DType::F32)
-        .abs()
-        .max()
-        .into_scalar::<f32>()
+    t.cast(DType::F32).abs().max().into_scalar::<f32>()
 }
 
 /// Треугольный solve `T = (I + N)^{-1}` для строго нижнетреугольной `N`.
@@ -241,7 +238,7 @@ fn max_abs_of(t: Tensor<4>) -> f32 {
 /// почему степенной ряд на f32-тензорах неустойчив). Математика ровно та же,
 /// что у доказанного тождества `Warmup.nil_geom_inv` / `Chunk.chunkT`.
 ///
-/// С фичей `fused` тело заменяется на [`crate::ops::solve_tril`] — f64-эталон
+/// С фичей `fused` тело заменяется на `crate::ops::solve_tril` — f64-эталон
 /// `si_kernels::solve_tril_f64` (сертифицирован как `SolveTril.blockSolve_eq_chunkT`).
 /// Математика та же, совпадение путей проверяется тестом `ops`.
 pub fn solve_unit_lower(n: Tensor<4>) -> Tensor<4> {
@@ -438,7 +435,7 @@ fn unit_lower_inverse_substitution(n: Tensor<4>) -> Tensor<4> {
 /// вырождается в обычную подстановку — так путь и проверяется на равенство.
 fn sub_block_size(c: usize) -> usize {
     for bs in [16usize, 8, 4, 2, 1] {
-        if bs <= c && c % bs == 0 {
+        if bs <= c && c.is_multiple_of(bs) {
             return bs;
         }
     }
@@ -489,6 +486,9 @@ fn unit_lower_inverse_blocked(n: Tensor<4>) -> Tensor<4> {
 /// [`unit_lower_inverse_blocked`] с явным размером блока (для тестов на
 /// нескольких разбиениях одной и той же матрицы).
 #[cfg(not(feature = "fused"))]
+// Индексы `i`/`j`/`l` используются и для сравнений (j > i), и для двумерного
+// доступа `done[l][j]`, поэтому range-циклы здесь осмысленны.
+#[allow(clippy::needless_range_loop)]
 fn unit_lower_inverse_blocked_k(n: Tensor<4>, bs: usize) -> Tensor<4> {
     let [nb, nh, c, c2] = n.dims();
     assert_eq!(c, c2, "unit_lower_inverse_blocked: matrix must be square");
@@ -498,11 +498,7 @@ fn unit_lower_inverse_blocked_k(n: Tensor<4>, bs: usize) -> Tensor<4> {
     // `D_i` — i-й диагональный блок обратной, `[B, H, bs, bs]`.
     let d = |i: usize| d_stack.clone().narrow(1, i * nh, nh);
     // `N_ij` — блок матрицы `N`.
-    let n_blk = |i: usize, j: usize| {
-        n.clone()
-            .narrow(2, i * bs, bs)
-            .narrow(3, j * bs, bs)
-    };
+    let n_blk = |i: usize, j: usize| n.clone().narrow(2, i * bs, bs).narrow(3, j * bs, bs);
 
     let zeros = Tensor::zeros([nb, nh, bs, bs], (&device, DType::F32));
 
@@ -562,7 +558,10 @@ fn unit_lower_inverse_blocked_k(n: Tensor<4>, bs: usize) -> Tensor<4> {
 #[cfg(not(feature = "fused"))]
 fn blocked_diag_inverses(n: Tensor<4>, bs: usize) -> (Tensor<4>, usize) {
     let [nb, nh, c, c2] = n.dims();
-    assert_eq!(c, c2, "blocked_diag_inverses: матрица должна быть квадратной");
+    assert_eq!(
+        c, c2,
+        "blocked_diag_inverses: матрица должна быть квадратной"
+    );
     assert!(
         bs > 0 && c % bs == 0,
         "blocked_diag_inverses: блок {bs} не делит C = {c}"
@@ -584,7 +583,10 @@ fn blocked_diag_inverses(n: Tensor<4>, bs: usize) -> (Tensor<4>, usize) {
         .expand([nb, k * nh, bs, bs])
         .float();
     // `observe = false`: статистику собирает вызывающий по полной `N`.
-    (solve_unit_lower_multi_substitution_inner(diag, identity, false), k)
+    (
+        solve_unit_lower_multi_substitution_inner(diag, identity, false),
+        k,
+    )
 }
 
 /// Блочное решение `(I + N) X = B` **прямо по правой части**, без построения
@@ -656,7 +658,7 @@ pub fn forward(
     assert!(chunk > 0, "chunkwise: chunk must be positive");
 
     let device = q.device();
-    // D7: state GDN-2 всегда f32 (`DeviceSettings` не должен влиять, [CORE] §2.2).
+    // D7: state GDN-2 всегда f32 (`DeviceSettings` не должен влиять, `CORE` §2.2).
     let mut st = state.unwrap_or_else(|| Tensor::zeros([b, h, dk, dv], (&device, DType::F32)));
     assert_eq!(st.dims(), [b, h, dk, dv], "chunkwise: initial state shape");
 
@@ -729,7 +731,9 @@ pub fn forward(
 mod tests {
     use super::*;
     use burn::tensor::Device;
-    use si_core::math::{Matrix, forward_substitution, nilpotent_inverse, unit_lower_inverse_forward};
+    use si_core::math::{
+        Matrix, forward_substitution, nilpotent_inverse, unit_lower_inverse_forward,
+    };
 
     /// Детерминированный ГПСЧ (LCG) → `[0, 1)`.
     fn next_unit(state: &mut u64) -> f64 {
@@ -783,10 +787,9 @@ mod tests {
     fn rel_err(got: &[f32], want: &Matrix) -> f32 {
         assert_eq!(got.len(), want.as_slice().len(), "длины несравнимы");
         let scale = want.max_abs().max(f64::MIN_POSITIVE) as f32;
-        let d = got
-            .iter()
-            .zip(want.as_slice())
-            .fold(0.0f32, |acc, (g, w)| acc.max((f64::from(*g) - w).abs() as f32));
+        let d = got.iter().zip(want.as_slice()).fold(0.0f32, |acc, (g, w)| {
+            acc.max((f64::from(*g) - w).abs() as f32)
+        });
         d / scale
     }
 
@@ -1111,10 +1114,7 @@ mod tests {
             "эталонная |T| = {} (ожидалось ≈ 1)",
             t_ref.max_abs()
         );
-        assert!(
-            rt > 1.0,
-            "rel(T) ряда = {rt:e}: усиление не воспроизвелось"
-        );
+        assert!(rt > 1.0, "rel(T) ряда = {rt:e}: усиление не воспроизвелось");
         assert!(
             rx_subst * 100.0 < rx_series,
             "подстановка rel(X) = {rx_subst:e} не лучше ряда {rx_series:e} на 100×"
@@ -1156,10 +1156,7 @@ mod tests {
                 t_ref.max_abs() as f32
             );
 
-            assert!(
-                rel <= TOL,
-                "{label}: ряд в f64 rel(T) = {rel:e} > {TOL:e}"
-            );
+            assert!(rel <= TOL, "{label}: ряд в f64 rel(T) = {rel:e} > {TOL:e}");
             // Диагональ — ровно единицы: структурное свойство `chunkT`.
             let diag_off = (0..c)
                 .map(|i| (t_f64[i * c + i] - 1.0).abs())
@@ -1190,10 +1187,7 @@ mod tests {
             for bs in [64usize, 32, 16, 8, 4] {
                 let t = vec_of(unit_lower_inverse_blocked_k(n.clone(), bs));
                 let rel = rel_err(&t, &t_ref);
-                assert!(
-                    rel <= TOL,
-                    "{label}: блок {bs}: rel(T) = {rel:e} > {TOL:e}"
-                );
+                assert!(rel <= TOL, "{label}: блок {bs}: rel(T) = {rel:e} > {TOL:e}");
             }
         }
     }

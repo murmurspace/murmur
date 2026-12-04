@@ -96,14 +96,7 @@ pub fn recurrent_step(
 ///
 /// `A_ij = (u_i·k_j)·e^{σ_i−σ_j}` при `j < i`; иначе `0`.
 /// `sigma` — **включающая** префиксная сумма decay-ов чанка.
-pub fn chunk_kkt(
-    a: &mut [f32],
-    k: &[f32],
-    u: &[f32],
-    sigma: &[f32],
-    c: usize,
-    dk: usize,
-) {
+pub fn chunk_kkt(a: &mut [f32], k: &[f32], u: &[f32], sigma: &[f32], c: usize, dk: usize) {
     assert_eq!(a.len(), c * c);
     assert_eq!(k.len(), c * dk);
     assert_eq!(u.len(), c * dk);

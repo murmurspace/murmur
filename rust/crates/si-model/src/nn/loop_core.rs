@@ -17,7 +17,7 @@
 //!   `si-train`, не здесь);
 //! * learnable RMSNorm после каждой итерации — [`LoopCore::post_norm`];
 //! * Loop Conditioning (AdaLN) — [`LoopModulation`];
-//! * History State (lag-1 difference) — [`LoopCore::history_mix`];
+//! * History State (lag-1 difference) — `LoopCore::history_mix`;
 //! * `R` берётся из `{2,3,4}` (`R = 1` схлопывает гейты), см. `LoopConfig`.
 
 use burn::module::{Module, Param};
@@ -279,13 +279,7 @@ impl LoopCore {
             }
 
             for blk in &self.blocks {
-                x = blk.forward(
-                    x,
-                    cfg,
-                    mask.clone(),
-                    &history,
-                    m.block.clone(),
-                );
+                x = blk.forward(x, cfg, mask.clone(), &history, m.block.clone());
                 history.push(x.clone());
             }
 
@@ -407,11 +401,7 @@ mod tests {
             core.history_lambda =
                 Param::from_tensor(Tensor::<1>::from_floats([log_lambda], &device));
             let m = core.modulation(0, 2, &cfg);
-            let lambda: f32 = m
-                .history_lambda
-                .clone()
-                .reshape([1])
-                .into_scalar::<f32>();
+            let lambda: f32 = m.history_lambda.clone().reshape([1]).into_scalar::<f32>();
             assert!(
                 lambda.is_finite() && lambda > 0.0,
                 "λ = exp({log_lambda}) = {lambda}: обязана остаться конечной и положительной"
@@ -447,6 +437,9 @@ mod tests {
         assert!((p[0] - 1.0).abs() < 1e-6, "p[0] = {}", p[0]);
         // Хвост — денормаль f32 (`exp(-100) ≈ 3.7e-44`), а не ноль: он не
         // должен ни переполнить `ln p`, ни дать `0 · (−inf)`.
-        assert!(p[1] < 1e-30 && p[2] < 1e-30, "хвост обязан быть пренебрежим: {p:?}");
+        assert!(
+            p[1] < 1e-30 && p[2] < 1e-30,
+            "хвост обязан быть пренебрежим: {p:?}"
+        );
     }
 }

@@ -327,8 +327,7 @@ fn probe_window(
 
     let logits = model.forward_logits(window.input, None, None, &cfg.model);
     let dims = logits.dims();
-    let loss = masked_cross_entropy(logits.clone(), targets, mask)?
-        .into_scalar::<f32>();
+    let loss = masked_cross_entropy(logits.clone(), targets, mask)?.into_scalar::<f32>();
 
     let values: Vec<f32> = logits.to_data().try_into_vec_as::<f32>()?;
     let nonfinite = values.iter().filter(|v| !v.is_finite()).count();
@@ -382,7 +381,8 @@ fn measure_step(
 fn main() -> Result<()> {
     let args = parse_args()?;
     let cfg = load_config(args.config.as_deref())?;
-    cfg.validate().map_err(|e| anyhow!("конфигурация отклонена: {e}"))?;
+    cfg.validate()
+        .map_err(|e| anyhow!("конфигурация отклонена: {e}"))?;
 
     let device = device();
     // Детерминизм инициализации: те же веса при том же сиде, без чекпоинтов.
@@ -420,7 +420,10 @@ fn main() -> Result<()> {
                 .ok_or_else(|| anyhow!("в {} нет чекпоинтов", dir.display()))?;
             let name = CheckpointMeta::name_for_step(latest.step);
             let (model, meta) = manager.load(&name, &train_device, None)?;
-            (model, format!("чекпоинт {} (шаг {})", dir.display(), meta.step))
+            (
+                model,
+                format!("чекпоинт {} (шаг {})", dir.display(), meta.step),
+            )
         }
         None => (
             SpatialIntel::init(&cfg.model, &train_device),

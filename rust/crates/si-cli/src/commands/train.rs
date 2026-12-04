@@ -36,7 +36,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use si_train::data_loader::{
     BatchSpec, Batcher, Document, PackingMode, free_pad_token, read_flat_tokens,
 };
@@ -44,7 +44,7 @@ use si_train::trainer::{Trainer, validate_run};
 use tracing::{info, warn};
 
 use crate::backend::{self, DeviceKind};
-use crate::commands::prepare_data::{bpe, meta::DataMeta, META_NAME, TOKENIZER_NAME};
+use crate::commands::prepare_data::{META_NAME, TOKENIZER_NAME, bpe, meta::DataMeta};
 use crate::commands::{Preset, checkpoint_dir, load_run_config, write_json};
 
 /// Делитель для held-out валидации: вал — каждый `1/100`-й документ потока.
@@ -362,10 +362,7 @@ fn read_data_tokens(data_dir: &Path, model_vocab: usize) -> Result<DataTokens> {
         // Мету мог никто не положить (в старых каталогах её нет) — это не ошибка.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
-            return Err(anyhow!(
-                "не читается {}: {e}",
-                meta_path.display()
-            ));
+            return Err(anyhow!("не читается {}: {e}", meta_path.display()));
         }
     };
     let tokenizer = if tokenizer_path.exists() {
@@ -489,7 +486,10 @@ impl Holdout {
         // Грубая оценка состава: короткие документы — синтетические задачи,
         // длинные — текст корпуса. Это косвенная оценка, а не метка.
         let bucket = |lo: usize, hi: usize| {
-            lengths.iter().filter(|len| **len >= lo && **len <= hi).count()
+            lengths
+                .iter()
+                .filter(|len| **len >= lo && **len <= hi)
+                .count()
         };
         let mut out = format!(
             "валидация: {} док. из {total} ({:.2}%), средняя длина {:.0} ток. (min {min}, max {max})\n  \
@@ -617,10 +617,8 @@ mod tests {
     impl TempDir {
         fn new(tag: &str) -> Self {
             let index = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "si-train-cmd-{}-{index}-{tag}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("si-train-cmd-{}-{index}-{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).expect("временный каталог создаётся");
             Self { path }
@@ -765,7 +763,11 @@ mod tests {
         // Поток документов через EOS — ровно как пишет `prepare-data`.
         let mut stream: Vec<u32> = Vec::new();
         for text in texts {
-            let ids = tokenizer.encode(text, false).expect("кодирование").get_ids().to_vec();
+            let ids = tokenizer
+                .encode(text, false)
+                .expect("кодирование")
+                .get_ids()
+                .to_vec();
             stream.extend_from_slice(&ids);
             stream.push(eos);
         }
@@ -782,7 +784,10 @@ mod tests {
         let before = tokenizer
             .decode(&stream, true)
             .expect("декодирование потока");
-        assert!(!before.contains('!'), "исходный поток уже содержит `!`: {before:?}");
+        assert!(
+            !before.contains('!'),
+            "исходный поток уже содержит `!`: {before:?}"
+        );
 
         let docs = documents_from_stream(&stream, data.eos);
         assert_eq!(docs.len(), 2, "два документа");
@@ -900,7 +905,8 @@ mod tests {
         let docs = documents_from_stream(&stream, 0);
         assert_eq!(docs.len(), 600, "300 коротких + 300 длинных");
 
-        let holdout = stratified_split(docs, EVAL_HOLDOUT_DIVISOR).unwrap_or_else(|e| panic!("{e}"));
+        let holdout =
+            stratified_split(docs, EVAL_HOLDOUT_DIVISOR).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(holdout.candidates, 6, "1% от 600 документов");
         assert_eq!(holdout.eval.len(), 6, "все кандидаты уникальны — все в val");
         assert_eq!(holdout.duplicates_skipped, 0);
@@ -929,8 +935,11 @@ mod tests {
         );
 
         // Ни один val-документ не повторяет документ обучения.
-        let train: std::collections::HashSet<u64> =
-            holdout.train.iter().map(|d| tokens_hash(&d.tokens)).collect();
+        let train: std::collections::HashSet<u64> = holdout
+            .train
+            .iter()
+            .map(|d| tokens_hash(&d.tokens))
+            .collect();
         for doc in &holdout.eval {
             assert!(
                 !train.contains(&tokens_hash(&doc.tokens)),
@@ -954,9 +963,7 @@ mod tests {
             .map(|i| Document::text((0..10).map(|j| i * 1000 + j + 1).collect()))
             .collect();
         for i in 0..150u32 {
-            docs.push(Document::text(
-                (0..10).map(|j| i * 1000 + j + 1).collect(),
-            ));
+            docs.push(Document::text((0..10).map(|j| i * 1000 + j + 1).collect()));
         }
         let total = docs.len();
         let holdout =
@@ -965,14 +972,18 @@ mod tests {
         assert_eq!(holdout.train.len() + holdout.eval.len(), total);
         assert_eq!(holdout.candidates, 5);
         assert_eq!(
-            holdout.duplicates_skipped, 2,
+            holdout.duplicates_skipped,
+            2,
             "кандидаты 55 и 495 — дословные копии: {}",
             holdout.describe()
         );
         assert_eq!(holdout.eval.len(), 3, "остальные кандидаты уникальны");
 
-        let train: std::collections::HashSet<u64> =
-            holdout.train.iter().map(|d| tokens_hash(&d.tokens)).collect();
+        let train: std::collections::HashSet<u64> = holdout
+            .train
+            .iter()
+            .map(|d| tokens_hash(&d.tokens))
+            .collect();
         for doc in &holdout.eval {
             assert!(
                 !train.contains(&tokens_hash(&doc.tokens)),
@@ -991,11 +1002,13 @@ mod tests {
     /// `run` падает с объяснением, а не учится «на запоминание».
     #[test]
     fn corpus_of_pure_duplicates_yields_no_val() {
-        let docs: Vec<Document> = (0..20)
-            .map(|_| Document::text(vec![1, 2, 3, 4]))
-            .collect();
+        let docs: Vec<Document> = (0..20).map(|_| Document::text(vec![1, 2, 3, 4])).collect();
         let holdout = stratified_split(docs, 4).unwrap_or_else(|e| panic!("{e}"));
         assert!(holdout.eval.is_empty());
-        assert!(holdout.describe().contains("0 док."), "{}", holdout.describe());
+        assert!(
+            holdout.describe().contains("0 док."),
+            "{}",
+            holdout.describe()
+        );
     }
 }

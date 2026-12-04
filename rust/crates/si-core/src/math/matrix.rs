@@ -65,7 +65,11 @@ impl Matrix {
         for row in rows {
             data.extend_from_slice(row.as_ref());
         }
-        Ok(Self { rows: r, cols: c, data })
+        Ok(Self {
+            rows: r,
+            cols: c,
+            data,
+        })
     }
 
     pub fn rows(&self) -> usize {

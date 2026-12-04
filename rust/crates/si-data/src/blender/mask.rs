@@ -171,7 +171,10 @@ impl InstanceMask {
 
     /// Число пикселей объекта.
     pub fn pixels_of(&self, id: u32) -> u64 {
-        self.ids.iter().filter(|current| **current == Some(id)).count() as u64
+        self.ids
+            .iter()
+            .filter(|current| **current == Some(id))
+            .count() as u64
     }
 
     /// Доля пикселей объекта от всей площади кадра, `[0, 1]`.
@@ -504,7 +507,11 @@ mod tests {
             "границы обязаны быть границами силуэта"
         );
         assert_eq!(outside, 3, "три спекла вне компоненты");
-        assert_eq!(mask.counts().get(&0).copied(), Some(28), "всего 28 пикселей");
+        assert_eq!(
+            mask.counts().get(&0).copied(),
+            Some(28),
+            "всего 28 пикселей"
+        );
         // Сырые границы при этом растянуты — тест фиксирует, зачем нужен метод.
         let raw = mask.bounds_of(0).expect("сырые");
         assert_eq!((raw.min_u, raw.max_u), (3, 20));

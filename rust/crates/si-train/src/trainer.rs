@@ -2,9 +2,9 @@
 //!
 //! ## Что именно делает тренер
 //!
-//! 1. **Бюджет шагов** — [`TrainConfig::steps_from_budget`] (`max_steps`, иначе
+//! 1. **Бюджет шагов** — `TrainConfig::steps_from_budget` (`max_steps`, иначе
 //!    `tokens_budget / токенов-за-шаг`), SPEC §9.
-//! 2. **LR** — [`TrainConfig::lr_at`] (warmup + cosine/constant/inv-sqrt).
+//! 2. **LR** — `TrainConfig::lr_at` (warmup + cosine/constant/inv-sqrt).
 //! 3. **Микро-батчи и backward на каждом** — `TrainConfig::grad_accum`
 //!    микро-батчей на один оптимизационный шаг. `backward()` вызывается
 //!    **внутри** цикла по микро-батчам, градиенты складываются в
@@ -14,7 +14,7 @@
 //!    в 0.22 нет `retain_graph`, поэтому старый вариант держал все графы до
 //!    единственного `backward`, см. P5 в perf-brief §4).
 //! 4. **Clip по норме** — `grad_clip` из конфигурации (SPEC §13.1). Реализован
-//!    своим проходом по `GradientsParams` (см. [`clip_gradients`]): в Burn 0.22
+//!    своим проходом по `GradientsParams` (см. `clip_gradients`): в Burn 0.22
 //!    `GradientsParams::clip_by_norm` больше нет, а встроенный
 //!    `GradientClipping::Norm` оптимизатора режет **каждый тензор** отдельно —
 //!    это другая математика (глобальная норма ≠ набор тензорных норм), поэтому
@@ -74,13 +74,13 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use crate::history::HISTORY_MEMORY_TAIL;
 use burn::module::{Module, ModuleVisitor, Param};
 use burn::optim::{AdamWConfig, GradientsParams, ModuleOptimizer};
 use burn::tensor::activation::log_softmax;
 use burn::tensor::{Device, Int, Tensor};
 use si_core::config::{ModelConfig, Recompute, RunConfig};
 use si_core::rng::{SplitMix64, derive_seed};
-use crate::history::HISTORY_MEMORY_TAIL;
 use si_eval::metrics::{
     DEFAULT_MEMORY_BUDGET_BYTES, LEAK_GROWTH_RATIO, MIN_FREE_BYTES_BEFORE_STEP, MemoryProbe,
     MemorySnapshot, PoolMemoryProbe, headroom_bytes, pool_snapshot, reserved_growth_exceeds,
@@ -88,9 +88,7 @@ use si_eval::metrics::{
 use si_model::SpatialIntel;
 use tracing::{info, warn};
 
-use crate::checkpoint::{
-    Checkpoint, CheckpointManager, CheckpointMeta, OptimizerState, cfg_hash,
-};
+use crate::checkpoint::{Checkpoint, CheckpointManager, CheckpointMeta, OptimizerState, cfg_hash};
 use crate::data_loader::{Batch, BatchPosition, BatchProvider};
 use crate::error::{MIN_LOOP_WARMUP, Result, TrainError};
 use crate::recompute::RecomputePlan;
@@ -225,7 +223,7 @@ pub struct TrainSummary {
 /// железо: их нужно уметь проверять в CI и в `si-cli train --dry-run` без GPU.
 ///
 /// Ловятся:
-/// * нарушение [`RunConfig::validate`] / [`TrainConfig::validate`];
+/// * нарушение [`RunConfig::validate`] / `TrainConfig::validate`;
 /// * `warmup_steps < 1000` при включённом loop (THEORY §2);
 /// * `Recompute::LoopOnly` при выключенном loop;
 /// * `bf16` при `state_f32 = false` (THEORY §2);
@@ -493,7 +491,7 @@ impl Trainer {
     /// протестировать без GPU и без создания тензоров.
     ///
     /// `device` обязан быть устройством с включённым autodiff
-    /// ([`Device::autodiff`], [TRAIN] §4.2): иначе `backward()` паникует на
+    /// ([`Device::autodiff`], `TRAIN` §4.2): иначе `backward()` паникует на
     /// untracked-тензоре. Проверка стоит здесь, на единственной границе
     /// создания тренера, и превращает панику в понятную ошибку.
     pub fn new(cfg: RunConfig, device: Device) -> Result<Self> {
@@ -507,7 +505,7 @@ impl Trainer {
         }
         debug_assert!(
             device.is_autodiff(),
-            "Trainer::new требует device.autodiff() (Burn 0.22, [TRAIN] §4.2)"
+            "Trainer::new требует device.autodiff() (Burn 0.22, `TRAIN` §4.2)"
         );
 
         let rec = &cfg.model.rec;
@@ -715,8 +713,7 @@ impl Trainer {
                 if let crate::history::AppendOutcome::ReplacedTail { dropped } = outcome {
                     info!(
                         step = stats.step,
-                        dropped,
-                        "история шагов: записи с этим и большим шагом перезаписаны"
+                        dropped, "история шагов: записи с этим и большим шагом перезаписаны"
                     );
                 }
             }
@@ -1096,7 +1093,8 @@ impl Trainer {
                 fraction = verdict.fraction,
                 previous_fraction = verdict.previous_fraction,
                 worsening = verdict.worsening,
-                "тренд пропусков: {}", verdict.summary_line()
+                "тренд пропусков: {}",
+                verdict.summary_line()
             ),
             _ => info!(
                 step = verdict.last_step,
@@ -1105,7 +1103,8 @@ impl Trainer {
                 fraction = verdict.fraction,
                 previous_fraction = verdict.previous_fraction,
                 worsening = verdict.worsening,
-                "тренд пропусков: {}", verdict.summary_line()
+                "тренд пропусков: {}",
+                verdict.summary_line()
             ),
         }
     }
@@ -1231,7 +1230,7 @@ impl Trainer {
 
     /// Валидация на отдельном корпусе (без графа, fp32-арифметика бэкенда).
     ///
-    /// `Module::valid()` в 0.22 заменяет трейт автодиффа модуля ([TRAIN] §4.4):
+    /// `Module::valid()` в 0.22 заменяет трейт автодиффа модуля (`TRAIN` §4.4):
     /// возвращается та же модель с выключенным требованием градиентов. Одного
     /// `valid()` мало: входы приходят из батчера, построенного на autodiff-
     /// устройстве, поэтому они дополнительно переносятся `without_autodiff()` —
@@ -1497,8 +1496,7 @@ impl Trainer {
         // `β = 0` — exit-гейт не спрашивается у модели вовсе: ни логитов, ни
         // узлов графа под них (см. `exit_entropy_weight`).
         let beta = self.exit_entropy_weight();
-        let (logits, exit_logits, visual_prefix) =
-            self.forward_train(batch, n_iter, beta > 0.0)?;
+        let (logits, exit_logits, visual_prefix) = self.forward_train(batch, n_iter, beta > 0.0)?;
         let (targets, loss_mask) = align_targets(
             batch.targets.clone(),
             batch.loss_mask.clone(),
@@ -1636,7 +1634,10 @@ impl Trainer {
     /// чекпоинтов не задан, просто пишем WARN.
     fn save_before_abort(&mut self, tag: &str) {
         if self.ckpt_dir.is_none() {
-            warn!(tag, "чекпоинт перед остановом не сохранён: каталог не задан");
+            warn!(
+                tag,
+                "чекпоинт перед остановом не сохранён: каталог не задан"
+            );
             return;
         }
         match self.save_checkpoint(Some(tag)) {
@@ -1733,7 +1734,7 @@ impl Trainer {
     /// Моменты AdamW восстанавливаются из `.opt.bpk` (формат v2, решение D5b):
     /// resume продолжает оптимизацию, а не перезапускает её. Состояние
     /// ключёвано по `ParamId`, а загрузка весов их сохраняет, поэтому моменты
-    /// попадают на те же параметры ([TRAIN] §10.6).
+    /// попадают на те же параметры (`TRAIN` §10.6).
     pub fn resume_from_latest(&mut self) -> Result<Option<CheckpointMeta>> {
         let dir = self
             .ckpt_dir
@@ -1819,9 +1820,9 @@ impl Trainer {
     /// сравнивается с конфигурацией тренера, иначе веса просто не встанут.
     pub fn warm_start_from(&mut self, dir: impl Into<PathBuf>) -> Result<CheckpointMeta> {
         let manager = CheckpointManager::new(dir)?;
-        let latest = manager
-            .latest()?
-            .ok_or_else(|| TrainError::Checkpoint("warm start: в каталоге нет чекпоинтов".into()))?;
+        let latest = manager.latest()?.ok_or_else(|| {
+            TrainError::Checkpoint("warm start: в каталоге нет чекпоинтов".into())
+        })?;
         let name = CheckpointMeta::name_for_step(latest.step);
         let (model, meta) = manager.load(&name, &self.device, None)?;
         let ckpt_model = meta.model_config()?;
@@ -2095,7 +2096,7 @@ pub(crate) fn accumulate_grads(
 /// Сумма квадратов норм всех градиентов модуля — как `Tensor<1>`.
 ///
 /// Обход идёт по `ParamId` модели: `GradientsParams` в 0.22 не даёт итератора
-/// (только `get/remove/register` по id, [TRAIN] §3.7), поэтому список
+/// (только `get/remove/register` по id, `TRAIN` §3.7), поэтому список
 /// параметров берётся у модуля через [`ModuleVisitor`]. Сумма накапливается
 /// **тензором**, без синхронизации с хостом на каждый тензор.
 struct GradSqSum<'a> {
@@ -2358,8 +2359,7 @@ mod tests {
         let docs: Vec<Document> = (0..8)
             .map(|i| Document::text(vec![i as u32 + 2, i as u32 + 3, i as u32 + 4]))
             .collect();
-        let batcher = Batcher::new(spec, docs, 7, device.clone())
-            .unwrap_or_else(|e| panic!("{e}"));
+        let batcher = Batcher::new(spec, docs, 7, device.clone()).unwrap_or_else(|e| panic!("{e}"));
         (cfg, device, batcher)
     }
 
@@ -2546,7 +2546,6 @@ mod tests {
             .collect()
     }
 
-
     /// Два сеанса по пять шагов (resume) → в `history.json` десять записей по
     /// порядку и без дублей.
     ///
@@ -2561,10 +2560,11 @@ mod tests {
         let history = out_dir.join(crate::history::HISTORY_FILE_NAME);
 
         // Сеанс 1: пять шагов и чекпоинт — «обрыв» ночного прогона.
-        let mut first = Trainer::new(cfg.clone(), device.clone())
-            .unwrap_or_else(|e| panic!("{e}"));
+        let mut first = Trainer::new(cfg.clone(), device.clone()).unwrap_or_else(|e| panic!("{e}"));
         for _ in 0..5 {
-            let stats = first.train_step(&mut batcher).unwrap_or_else(|e| panic!("{e}"));
+            let stats = first
+                .train_step(&mut batcher)
+                .unwrap_or_else(|e| panic!("{e}"));
             // Тот же путь записи, что и в `Trainer::run`.
             first.note_stats(stats);
         }
@@ -2575,8 +2575,8 @@ mod tests {
         drop(first);
 
         // Сеанс 2: resume и остальные пять шагов (`run`, как в CLI).
-        let mut second = Trainer::new(cfg.clone(), device.clone())
-            .unwrap_or_else(|e| panic!("{e}"));
+        let mut second =
+            Trainer::new(cfg.clone(), device.clone()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
             second.history_last_step(),
             Some(4),
@@ -2608,7 +2608,7 @@ mod tests {
     /// Недописанный хвост `history.json` не мешает старту тренера.
     #[test]
     fn broken_history_tail_does_not_block_trainer_startup() {
-        use crate::history::{HistoryLog, AppendOutcome};
+        use crate::history::{AppendOutcome, HistoryLog};
 
         let (cfg, device, _batcher) = history_fixture();
         let out_dir = PathBuf::from(&cfg.out_dir);
@@ -2643,7 +2643,8 @@ mod tests {
                 .open(&history)
                 .unwrap_or_else(|e| panic!("{e}"));
             use std::io::Write as _;
-            file.write_all(b"{\"step\": 3, \"loss\": 2.").unwrap_or_else(|e| panic!("{e}"));
+            file.write_all(b"{\"step\": 3, \"loss\": 2.")
+                .unwrap_or_else(|e| panic!("{e}"));
         }
 
         // Старт тренера обязан пройти: битая последняя строка — WARN, а не отказ.
@@ -2671,8 +2672,8 @@ mod tests {
         let ckpt_dir = PathBuf::from(&cfg.out_dir).join("ckpt");
         let _ = std::fs::remove_dir_all(&cfg.out_dir);
         let mut direct = Recording::new(batcher);
-        let mut trainer = Trainer::new(cfg.clone(), device.clone())
-            .unwrap_or_else(|e| panic!("{e}"));
+        let mut trainer =
+            Trainer::new(cfg.clone(), device.clone()).unwrap_or_else(|e| panic!("{e}"));
         for _ in 0..steps {
             trainer
                 .train_step(&mut direct)
@@ -2690,25 +2691,29 @@ mod tests {
         );
         let reference = direct.seen.clone();
         assert_ne!(
-            reference[0], reference[batches_per_step * stop_at],
+            reference[0],
+            reference[batches_per_step * stop_at],
             "окна разных шагов совпали — тест ничего не проверяет"
         );
 
         // 2. Прогон с остановкой на шаге 3 и сохранением чекпоинта.
         let (cfg, device, batcher) = resume_fixture();
         let mut interrupted = Recording::new(batcher);
-        let mut trainer = Trainer::new(cfg.clone(), device.clone())
-            .unwrap_or_else(|e| panic!("{e}"));
+        let mut trainer =
+            Trainer::new(cfg.clone(), device.clone()).unwrap_or_else(|e| panic!("{e}"));
         for _ in 0..stop_at {
             trainer
                 .train_step(&mut interrupted)
                 .unwrap_or_else(|e| panic!("{e}"));
         }
         assert_eq!(
-            interrupted.seen, reference[..batches_per_step * stop_at],
+            interrupted.seen,
+            reference[..batches_per_step * stop_at],
             "детерминизм нарушен: прогон не совпал с прямым"
         );
-        let meta = trainer.save_checkpoint(None).unwrap_or_else(|e| panic!("{e}"));
+        let meta = trainer
+            .save_checkpoint(None)
+            .unwrap_or_else(|e| panic!("{e}"));
         let position = meta
             .position()
             .unwrap_or_else(|| panic!("позиция потока данных не попала в мету"));
@@ -2769,10 +2774,7 @@ mod tests {
             }
         }
 
-        let mut sum = Sum {
-            grads,
-            total: 0.0,
-        };
+        let mut sum = Sum { grads, total: 0.0 };
         model.visit(&mut sum);
         sum.total
     }
@@ -2835,8 +2837,8 @@ mod tests {
             Some(2),
             &model_cfg,
         );
-        let dense = masked_cross_entropy(logits, targets, loss_mask)
-            .unwrap_or_else(|e| panic!("{e}"));
+        let dense =
+            masked_cross_entropy(logits, targets, loss_mask).unwrap_or_else(|e| panic!("{e}"));
         let dense_loss = read_scalar(dense, "loss").unwrap_or_else(|e| panic!("{e}"));
 
         let tol = 1e-4 * dense_loss.abs().max(1.0);
@@ -2868,11 +2870,7 @@ mod tests {
             }
             impl ModuleVisitor for Fill<'_> {
                 fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-                    let value = if self.poisonous {
-                        f32::NAN
-                    } else {
-                        1.0
-                    };
+                    let value = if self.poisonous { f32::NAN } else { 1.0 };
                     // `zeros_like` даёт тензор той же формы и устройства, что
                     // параметр: тип `Tensor<D>` выводится без явных размеров.
                     let g = param.val().zeros_like().add_scalar(value);
@@ -2901,19 +2899,23 @@ mod tests {
                     self.grads.register(param.id, g);
                 }
             }
-            let mut fill = Fill { grads: &mut fresh_ok };
+            let mut fill = Fill {
+                grads: &mut fresh_ok,
+            };
             model.visit(&mut fill);
         }
         let (clipped, finite_ok) = clip_gradients(&model, fresh_ok, 1.0);
-        assert!(finite_ok, "конечные градиенты ошибочно помечены нефинитными");
+        assert!(
+            finite_ok,
+            "конечные градиенты ошибочно помечены нефинитными"
+        );
         drop(clipped);
     }
 
     #[test]
     fn train_step_updates_weights_and_reports_finite_loss() {
         let (cfg, device, mut batcher) = step_fixture();
-        let mut trainer = Trainer::new(cfg.clone(), device)
-            .unwrap_or_else(|e| panic!("{e}"));
+        let mut trainer = Trainer::new(cfg.clone(), device).unwrap_or_else(|e| panic!("{e}"));
 
         let before = collect_scalar_fingerprint(&trainer);
         let stats = trainer
@@ -2921,7 +2923,10 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(stats.step, 0);
         assert!(stats.loss.is_finite(), "лосс нефинитен: {}", stats.loss);
-        assert_eq!(stats.lr, trainer.config().train.lr_at(0, trainer.total_steps()));
+        assert_eq!(
+            stats.lr,
+            trainer.config().train.lr_at(0, trainer.total_steps())
+        );
         assert!(stats.tokens > 0, "шаг не увидел токенов");
         let after = collect_scalar_fingerprint(&trainer);
         assert_ne!(before, after, "шаг не изменил веса");
@@ -3190,7 +3195,10 @@ mod tests {
         cfg.train.tokens_budget = cfg.train.tokens_per_step();
 
         let mut trainer = Trainer::new(cfg, device.clone()).unwrap_or_else(|e| panic!("{e}"));
-        let model = trainer.model.as_mut().unwrap_or_else(|| panic!("модель изъята"));
+        let model = trainer
+            .model
+            .as_mut()
+            .unwrap_or_else(|| panic!("модель изъята"));
         let d = trainer.cfg.model.d_model;
         let mut gate = Vec::with_capacity(d);
         let mut state = 0x2545_F491_4F6C_DD1Du64;
@@ -3227,22 +3235,30 @@ mod tests {
             .abs()
             .max()
             .into_scalar::<f32>();
-        assert!(peak.is_finite() && peak > 0.0, "логиты гейта вырождены: {peak}");
+        assert!(
+            peak.is_finite() && peak > 0.0,
+            "логиты гейта вырождены: {peak}"
+        );
         let alpha = target / peak;
-        let device = trainer.model().unwrap_or_else(|e| panic!("{e}")).core.exit_gate.weight.val().device();
-        let model = trainer.model.as_mut().unwrap_or_else(|| panic!("модель изъята"));
+        let device = trainer
+            .model()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .core
+            .exit_gate
+            .weight
+            .val()
+            .device();
+        let model = trainer
+            .model
+            .as_mut()
+            .unwrap_or_else(|| panic!("модель изъята"));
         let scaled = model.core.exit_gate.weight.val().mul_scalar(alpha);
         let scaled = Tensor::<2>::from_data(scaled.into_data(), &device);
         model.core.exit_gate.weight = Param::from_tensor(scaled);
     }
 
     /// Лосс микро-батча и эталонные слагаемые на ОДНОЙ модели и одном батче.
-    fn split_loss(
-        trainer: &Trainer,
-        batch: &Batch,
-        n_iter: usize,
-        beta: f32,
-    ) -> (f64, f64, f64) {
+    fn split_loss(trainer: &Trainer, batch: &Batch, n_iter: usize, beta: f32) -> (f64, f64, f64) {
         // CE — отдельным путём (`forward_logits` + маска), без всякого exit-терма.
         let (logits, _, prefix) = trainer
             .forward_train(batch, Some(n_iter), beta > 0.0)
@@ -3286,13 +3302,14 @@ mod tests {
             h_soft.is_finite() && h_soft >= 0.0,
             "энтропия денормализованного гейта нефинитна/отрицательна: {h_soft}"
         );
-        assert!(h_soft < 1e-6, "H(p ≈ 1) обязана быть ≈ 0, получено {h_soft}");
+        assert!(
+            h_soft < 1e-6,
+            "H(p ≈ 1) обязана быть ≈ 0, получено {h_soft}"
+        );
 
         // p = [1, 0, 0] ровно: `0 · ln 0` — та самая ловушка.
-        let hard = Tensor::<3>::from_floats(
-            [[[0.0f32, f32::NEG_INFINITY, f32::NEG_INFINITY]]],
-            &device,
-        );
+        let hard =
+            Tensor::<3>::from_floats([[[0.0f32, f32::NEG_INFINITY, f32::NEG_INFINITY]]], &device);
         let h_hard = exit_entropy(hard).into_scalar::<f32>();
         assert!(
             h_hard.is_finite(),
@@ -3324,7 +3341,10 @@ mod tests {
         let ce = Tensor::<1>::from_floats([1.234_567_8], &device);
         let exits = Tensor::<3>::from_floats([[[0.4f32, -0.3]]], &device);
         let plain = combined_loss(ce.clone(), None, 0.15);
-        assert_eq!(plain.into_scalar::<f32>().to_bits(), 1.234_567_8f32.to_bits());
+        assert_eq!(
+            plain.into_scalar::<f32>().to_bits(),
+            1.234_567_8f32.to_bits()
+        );
         let beta0 = combined_loss(ce.clone(), Some(exits.clone()), 0.0);
         assert_eq!(
             beta0.into_scalar::<f32>().to_bits(),
@@ -3333,8 +3353,7 @@ mod tests {
         );
         // Испорченный β (NaN/отрицательный) — тоже ровно CE, а не NaN-лосс.
         for bad in [f32::NAN, -0.15, f32::INFINITY] {
-            let v = combined_loss(ce.clone(), Some(exits.clone()), bad)
-                .into_scalar::<f32>();
+            let v = combined_loss(ce.clone(), Some(exits.clone()), bad).into_scalar::<f32>();
             assert_eq!(v.to_bits(), 1.234_567_8f32.to_bits(), "β = {bad}");
         }
 
@@ -3382,7 +3401,10 @@ mod tests {
         assert_eq!(beta, 0.15f32, "β обязан доехать из конфигурации");
 
         let (ce, h, expected) = split_loss(&trainer, &batch, 2, beta);
-        assert!(h.is_finite() && h > 0.0, "H = {h}: терм должен быть ненулевым");
+        assert!(
+            h.is_finite() && h > 0.0,
+            "H = {h}: терм должен быть ненулевым"
+        );
         let mut acc = GradientsParams::new();
         let loss = trainer
             .micro_batch_step(&batch, Some(2), 1, &mut acc)
@@ -3495,8 +3517,14 @@ mod tests {
         let logits = Tensor::<3>::from_data(
             burn::tensor::TensorData::new(
                 vec![
-                    0.0f32, 0.0, 0.0, 0.0, //
-                    f32::NEG_INFINITY, 0.0, 0.0, 0.0,
+                    0.0f32,
+                    0.0,
+                    0.0,
+                    0.0, //
+                    f32::NEG_INFINITY,
+                    0.0,
+                    0.0,
+                    0.0,
                 ],
                 [1, 2, 4],
             ),

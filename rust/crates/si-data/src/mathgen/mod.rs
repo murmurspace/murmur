@@ -319,7 +319,7 @@ impl Default for MathGenConfig {
         Self {
             seed: 2026,
             total: DEFAULT_TASKS,
-            // [ГИПОТЕЗА] Доли выбраны так, чтобы 3D-графика и векторы (ближе
+            // `ГИПОТЕЗА` Доли выбраны так, чтобы 3D-графика и векторы (ближе
             // всего к пространственному рассуждению) занимали ~40% корпуса.
             weights: vec![
                 (MathCategory::Vectors, 0.20),
@@ -671,8 +671,7 @@ impl MathGenerator {
                 self.stats[index].duplicates += 1;
                 self.duplicates_skipped += 1;
                 self.since_progress[index] += 1;
-                if self.since_progress[index] >= SATURATION_ATTEMPTS
-                    && !self.stats[index].saturated
+                if self.since_progress[index] >= SATURATION_ATTEMPTS && !self.stats[index].saturated
                 {
                     self.stats[index].saturated = true;
                     tracing::info!(
@@ -743,14 +742,11 @@ impl MathGenerator {
                 }
             })
             .collect();
-        let index = self
-            .rng
-            .weighted_index(&weights)
-            .ok_or_else(|| {
-                DataError::MathGen(
-                    "пространство всех шаблонов исчерпано: новых задач этого объёма нет".into(),
-                )
-            })?;
+        let index = self.rng.weighted_index(&weights).ok_or_else(|| {
+            DataError::MathGen(
+                "пространство всех шаблонов исчерпано: новых задач этого объёма нет".into(),
+            )
+        })?;
         let category = self.cfg.weights[index].0;
         let variant = self.pick_variant(category)?;
         Ok((category, variant))
@@ -941,7 +937,9 @@ impl MathGenerator {
             TrigKind::Tan => {
                 // 90° и 270° вырождают tan, поэтому угол берётся только из
                 // набора, где cos ≠ 0.
-                const TAN_ANGLES: [i64; 14] = [0, 30, 45, 60, 120, 135, 150, 180, 210, 225, 240, 300, 315, 330];
+                const TAN_ANGLES: [i64; 14] = [
+                    0, 30, 45, 60, 120, 135, 150, 180, 210, 225, 240, 300, 315, 330,
+                ];
                 let angle_deg = TAN_ANGLES[self.rng.below(TAN_ANGLES.len() as u64) as usize];
                 let a = self.nonzero_coord(-20, 20);
                 let b = self.coord(-20, 20);
@@ -1075,16 +1073,8 @@ impl MathGenerator {
     fn sample_graphics(&mut self, kind: GraphicsKind) -> Result<Problem> {
         let axis = self.unit_axis();
         let angle_deg = self.quarter_turn();
-        let point = [
-            self.coord(-9, 9),
-            self.coord(-9, 9),
-            self.coord(-9, 9),
-        ];
-        let translate = [
-            self.coord(-9, 9),
-            self.coord(-9, 9),
-            self.coord(-9, 9),
-        ];
+        let point = [self.coord(-9, 9), self.coord(-9, 9), self.coord(-9, 9)];
+        let translate = [self.coord(-9, 9), self.coord(-9, 9), self.coord(-9, 9)];
         // Точка перед камерой: z > 0 (иначе проекция не определена).
         let camera_point = [
             self.coord(-300, 300),
@@ -1272,7 +1262,9 @@ mod tests {
                 Ok(p) => p,
                 Err(e) => panic!("given не разбирается: {e}"),
             };
-            let entry = stats.entry(problem.template()).or_insert_with(|| (0, HashSet::new()));
+            let entry = stats
+                .entry(problem.template())
+                .or_insert_with(|| (0, HashSet::new()));
             entry.0 += 1;
             entry.1.insert(fnv1a(problem.dedup_key().as_bytes()));
 
@@ -1301,7 +1293,10 @@ mod tests {
                 0.0
             }
         );
-        println!("{:<34} {:>8} {:>10} {:>8}", "шаблон", "всего", "уникальных", "дубли");
+        println!(
+            "{:<34} {:>8} {:>10} {:>8}",
+            "шаблон", "всего", "уникальных", "дубли"
+        );
         let mut sum_total = 0usize;
         let mut sum_unique = 0usize;
         for (template, (count, keys)) in &stats {

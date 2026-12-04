@@ -16,7 +16,7 @@
 //!
 //! `estimate_flops` считает FLOPs по числу параметров и длине контекста, без
 //! учёта ядер. Множители (2 на MAC, 4 на пару QK^T+AV, квадратичный член
-//! full attention) помечены `[ГИПОТЕЗА]` там, где они модельные, а не точные.
+//! full attention) помечены ``ГИПОТЕЗА`` там, где они модельные, а не точные.
 //! Измеренное значение (`MFU`) всегда выводится из них и из секунд — то есть
 //! это «MFU по модели», а не по профайлеру; в отчётах это надо указывать.
 
@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use burn::tensor::Device;
 use serde::{Deserialize, Serialize};
-use si_core::config::{ModelConfig, MlpKind};
+use si_core::config::{MlpKind, ModelConfig};
 
 use crate::error::{EvalError, Result};
 
@@ -117,11 +117,7 @@ impl CategoryStats {
         self.correct += other.correct;
         self.accuracy = accuracy(self.correct, self.total);
         if let Some(c) = other.mean_confidence {
-            self.mean_confidence = Some(
-                self.mean_confidence
-                    .map(|m| (m + c) / 2.0)
-                    .unwrap_or(c),
-            );
+            self.mean_confidence = Some(self.mean_confidence.map(|m| (m + c) / 2.0).unwrap_or(c));
         }
     }
 }
@@ -468,7 +464,7 @@ pub fn pool_snapshot(device: &Device) -> Option<MemorySnapshot> {
     })
 }
 
-/// [`MemoryProbe`] поверх пула Burn: пик — [`MemorySnapshot::peak_bytes`].
+/// `MemoryProbe` поверх пула Burn: пик — [`MemorySnapshot::peak_bytes`].
 ///
 /// Держит ссылку на устройство, а не снимок: чтение происходит при каждом
 /// обращении, поэтому проба видит актуальное состояние пула, а не состояние на
@@ -630,8 +626,8 @@ pub fn estimate_flops(
         mlp_per_token += m * multiplier;
     }
 
-    let embedding = linear_flops(cfg.vocab_size, cfg.d_model)
-        + linear_flops(cfg.d_model, cfg.vocab_size);
+    let embedding =
+        linear_flops(cfg.vocab_size, cfg.d_model) + linear_flops(cfg.d_model, cfg.vocab_size);
     let dca_share = if cfg.dca.enabled {
         DCA_OVERHEAD_SHARE
     } else {
@@ -844,7 +840,10 @@ mod tests {
         let cfg = ModelConfig::research();
         let short = estimate_flops(&cfg, 1_000, 256, 1, 0);
         let long = estimate_flops(&cfg, 1_000, 2_048, 1, 0);
-        assert!(long.attention > short.attention, "attention должна расти как T");
+        assert!(
+            long.attention > short.attention,
+            "attention должна расти как T"
+        );
         let looped = estimate_flops(&cfg, 1_000, 256, 4, 0);
         let plain = estimate_flops(&cfg, 1_000, 256, 1, 0);
         assert!(looped.total > plain.total, "loop умножает вклад core-слоёв");
@@ -868,7 +867,10 @@ mod tests {
         // добавляют к research ещё ~33M, поэтому проверяем блоки отдельно и
         // соотношение, а не «полное» число, зависящее от решения о tying.
         let p = param_count(&ModelConfig::prototype());
-        assert!((8_000_000..=25_000_000).contains(&p.text_total), "прототип: {p:?}");
+        assert!(
+            (8_000_000..=25_000_000).contains(&p.text_total),
+            "прототип: {p:?}"
+        );
         let r = param_count(&ModelConfig::research());
         assert!(
             (30_000_000..=60_000_000).contains(&r.blocks),

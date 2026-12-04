@@ -19,10 +19,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{anyhow, Result};
-use si_eval::harness::{
-    Benchmark, SpatialPredictor, build_report, find, load_benchmark, registry,
-};
+use anyhow::{Result, anyhow};
+use si_eval::harness::{Benchmark, SpatialPredictor, build_report, find, load_benchmark, registry};
 use si_eval::metrics::{Efficiency, NoMemoryProbe, estimate_flops};
 use si_model::SpatialIntel;
 use si_train::checkpoint::{CheckpointManager, CheckpointMeta, cfg_hash};
@@ -106,9 +104,7 @@ pub fn run(args: EvalArgs) -> Result<()> {
     // Какие бенчмарки прогоняем.
     let selected: Vec<_> = registry()
         .iter()
-        .filter(|meta| {
-            args.benchmarks.is_empty() || args.benchmarks.iter().any(|n| n == meta.name)
-        })
+        .filter(|meta| args.benchmarks.is_empty() || args.benchmarks.iter().any(|n| n == meta.name))
         .copied()
         .collect();
     if selected.is_empty() {
@@ -208,9 +204,8 @@ fn load_model(
 ) -> Result<SpatialIntel> {
     match ckpt {
         Some(dir) => {
-            let manager = CheckpointManager::new(dir).map_err(|e| {
-                anyhow!("каталог чекпоинтов {}: {e}", dir.display())
-            })?;
+            let manager = CheckpointManager::new(dir)
+                .map_err(|e| anyhow!("каталог чекпоинтов {}: {e}", dir.display()))?;
             let latest = manager
                 .latest()
                 .map_err(|e| anyhow!("{e}"))?

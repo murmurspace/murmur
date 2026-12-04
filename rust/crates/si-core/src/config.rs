@@ -113,13 +113,8 @@ impl Gdn2Config {
         }
         // `is_nan() || >=` в точности повторяет `!(decay_min < decay_max)`:
         // конфиг с NaN в границах decay обязан быть отвергнут, а не пройти.
-        if self.decay_min.is_nan()
-            || self.decay_max.is_nan()
-            || self.decay_min >= self.decay_max
-        {
-            return Err(CoreError::Config(
-                "require decay_min < decay_max".into(),
-            ));
+        if self.decay_min.is_nan() || self.decay_max.is_nan() || self.decay_min >= self.decay_max {
+            return Err(CoreError::Config("require decay_min < decay_max".into()));
         }
         if self.decay_max > 0.0 {
             // decay > 1 на шаг превращает state в источник расходимости: T1.3
@@ -593,8 +588,7 @@ impl ModelConfig {
 
     /// Является ли слой `i` слоем full attention (гибрид 3:1).
     pub fn is_full_attention(&self, i: usize) -> bool {
-        self.full_attention_interval != 0
-            && (i + 1).is_multiple_of(self.full_attention_interval)
+        self.full_attention_interval != 0 && (i + 1).is_multiple_of(self.full_attention_interval)
     }
 
     /// Является ли слой `i` частью recurrent core.
@@ -605,7 +599,9 @@ impl ModelConfig {
     /// Полная проверка конфигурации.
     pub fn validate(&self) -> Result<()> {
         if self.d_model == 0 || self.n_layers == 0 {
-            return Err(CoreError::Config("d_model and n_layers must be positive".into()));
+            return Err(CoreError::Config(
+                "d_model and n_layers must be positive".into(),
+            ));
         }
         if !self.n_heads.is_multiple_of(self.n_kv_heads) {
             return Err(CoreError::Config(
@@ -812,7 +808,9 @@ impl TrainConfig {
 
     pub fn validate(&self) -> Result<()> {
         if self.seq_len == 0 || self.micro_batch == 0 {
-            return Err(CoreError::Config("seq_len and micro_batch must be positive".into()));
+            return Err(CoreError::Config(
+                "seq_len and micro_batch must be positive".into(),
+            ));
         }
         if self.lr <= 0.0 {
             return Err(CoreError::Config("lr must be positive".into()));
@@ -1015,7 +1013,9 @@ mod tests {
         proto.rec.core_end = 6;
         proto.rec.n_iter_train = 4;
         proto.rec.n_iter_eval = 4;
-        proto.validate().expect("включённый loop обязан быть валидным");
+        proto
+            .validate()
+            .expect("включённый loop обязан быть валидным");
 
         for bad in [f64::NAN, -0.15, f64::INFINITY] {
             let mut cfg = proto.clone();

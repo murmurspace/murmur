@@ -35,9 +35,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::SceneSpec;
 use super::mask::InstanceMask;
 use super::raster::{PixelBounds, RasterOptions, rasterize};
-use super::SceneSpec;
 use crate::error::{DataError, Result};
 use crate::manifest::{ObjectVisibility, SceneGroundTruth};
 
@@ -379,9 +379,7 @@ pub fn find_seg_path(out_dir: &Path) -> Option<PathBuf> {
             path.file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| {
-                    name.starts_with("index_")
-                        && name.ends_with(".exr")
-                        && path.is_file()
+                    name.starts_with("index_") && name.ends_with(".exr") && path.is_file()
                 })
         })
         .collect();
@@ -451,7 +449,11 @@ pub fn check_scene(
     };
 
     let mask = InstanceMask::read(&seg_path)?;
-    if (mask.width, mask.height) != (scene.render.resolution[0] as usize, scene.render.resolution[1] as usize)
+    if (mask.width, mask.height)
+        != (
+            scene.render.resolution[0] as usize,
+            scene.render.resolution[1] as usize,
+        )
     {
         return Err(DataError::Blender(format!(
             "сцена {}: маска {}×{} не совпадает с разрешением сцены {}×{}",
@@ -791,14 +793,8 @@ mod tests {
     /// отдельно, на реальном рендере (`tests` в `blender::validate` +
     /// прогон `si gen-data --execute`).
     fn mask_from_raster(scene: &SceneSpec) -> InstanceMask {
-        let raster = rasterize(
-            &scene.camera,
-            &scene.objects,
-            RasterOptions {
-                step: 1,
-            },
-        )
-        .expect("растр строится");
+        let raster = rasterize(&scene.camera, &scene.objects, RasterOptions { step: 1 })
+            .expect("растр строится");
         let mut values = vec![0.0f32; raster.width * raster.height];
         for sy in 0..raster.samples_y() {
             for sx in 0..raster.samples_x() {
@@ -876,12 +872,18 @@ mod tests {
         assert_eq!(check.status, CheckStatus::NotRendered);
         assert!(!check.is_checked());
         assert!(check.note.contains("НЕ проверена"), "{}", check.note);
-        assert!(!check.rejected, "непроверенная сцена не «отвергнута», она непроверена");
+        assert!(
+            !check.rejected,
+            "непроверенная сцена не «отвергнута», она непроверена"
+        );
 
         let report = ValidationReport::new(vec![check], ValidationMode::Reject);
         assert_eq!(report.checked_scenes, 0);
         assert_eq!(report.unchecked_scenes, 1);
-        assert!(!report.is_clean(), "без рендера нельзя сказать «всё хорошо»");
+        assert!(
+            !report.is_clean(),
+            "без рендера нельзя сказать «всё хорошо»"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -935,7 +937,10 @@ mod tests {
         assert!(victim_check.actual_visible);
         assert!(victim_check.actual_pixels > 0);
         assert!(
-            check.reasons.iter().any(|reason| reason.contains("phantom_in_mask")),
+            check
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("phantom_in_mask")),
             "в отчёте есть числа и вердикт: {:?}",
             check.reasons
         );
@@ -954,7 +959,8 @@ mod tests {
             .position(|vis| vis.visible)
             .expect("есть видимый объект");
         gt.visibility[victim].visible = false;
-        gt.instance_ids.retain(|id| *id != gt.visibility[victim].object_id);
+        gt.instance_ids
+            .retain(|id| *id != gt.visibility[victim].object_id);
 
         let mask = mask_from_raster(&scene);
         let dir = std::env::temp_dir().join(format!(
@@ -980,7 +986,10 @@ mod tests {
         let check = check_scene(&scene, &gt, &dir, &ValidationConfig::default()).expect("сверка");
         let changed = apply_actual(&mut gt, &check).expect("перезапись");
         assert!(changed, "метка изменилась");
-        assert_eq!(gt.instance_ids.len(), gt.visibility.iter().filter(|v| v.visible).count());
+        assert_eq!(
+            gt.instance_ids.len(),
+            gt.visibility.iter().filter(|v| v.visible).count()
+        );
         assert!(gt.validate().is_ok());
         // Повторная сверка уже не находит расхождений по видимости.
         let check2 = check_scene(&scene, &gt, &dir, &ValidationConfig::default()).expect("сверка");
@@ -1058,8 +1067,8 @@ mod tests {
     #[test]
     fn analytic_silhouette_matches_projected_aabb_bounds() {
         let scene = sampler_scene();
-        let raster = rasterize(&scene.camera, &scene.objects, RasterOptions { step: 1 })
-            .expect("растр");
+        let raster =
+            rasterize(&scene.camera, &scene.objects, RasterOptions { step: 1 }).expect("растр");
         for object in &scene.objects {
             let bounds = raster
                 .silhouette_bounds(object.id)

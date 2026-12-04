@@ -311,7 +311,7 @@ impl RenderSettings {
 ///
 /// Диапазоны подобраны под «настольный» масштаб (5–40 см объекты, камера в
 /// 0.6–1.6 м): так depth-карта и угловые размеры попадают в удобный для QA
-/// диапазон. [ГИПОТЕЗА] Значения не выведены из литературы, а выбраны для
+/// диапазон. `ГИПОТЕЗА` Значения не выведены из литературы, а выбраны для
 /// покрытия пяти категорий SPEC §8.4; менять только с пересборкой статистики.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneConfig {
@@ -679,11 +679,8 @@ impl SceneSpec {
         for o in &self.objects {
             bboxes.push(o.aabb()?);
         }
-        let visibility = raster::derive_visibility(
-            &self.camera,
-            &self.objects,
-            &VisibilityConfig::default(),
-        )?;
+        let visibility =
+            raster::derive_visibility(&self.camera, &self.objects, &VisibilityConfig::default())?;
         let instance_ids: Vec<u32> = visibility
             .iter()
             .filter(|v| v.visible)
@@ -930,9 +927,7 @@ pub fn fit_camera(
     max_attempts: usize,
 ) -> Result<CameraParams> {
     if objects.is_empty() {
-        return Err(DataError::InvalidScene(
-            "подбор камеры без объектов".into(),
-        ));
+        return Err(DataError::InvalidScene("подбор камеры без объектов".into()));
     }
     if max_attempts == 0 {
         return Err(DataError::InvalidScene(
@@ -2457,7 +2452,11 @@ mod tests {
                         Ok(p) => p,
                         Err(e) => panic!("сцена {}: проекция: {e}", scene.scene_id),
                     };
-                    assert!(!p.behind_camera, "сцена {}: угол за камерой", scene.scene_id);
+                    assert!(
+                        !p.behind_camera,
+                        "сцена {}: угол за камерой",
+                        scene.scene_id
+                    );
                     assert!(
                         p.u >= margin && p.u <= w - margin && p.v >= margin && p.v <= h - margin,
                         "сцена {}: объект {} вне кадра с запасом: ({:.1}, {:.1}) при кадре {w}×{h} \
@@ -2479,7 +2478,11 @@ mod tests {
                 scene.floor.color
             );
             assert!(
-                scene.background.color.iter().all(|c| (0.2..=1.0).contains(c)),
+                scene
+                    .background
+                    .color
+                    .iter()
+                    .all(|c| (0.2..=1.0).contains(c)),
                 "фон не должен быть чёрным, получено {:?}",
                 scene.background.color
             );

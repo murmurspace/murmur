@@ -29,7 +29,7 @@ use burn::module::Module;
 use burn::optim::{AdamWConfig, GradientsParams, ModuleOptimizer};
 use burn::tensor::activation::log_softmax;
 use burn::tensor::{Device, Tensor};
-use si_core::config::{ModelConfig, RlConfig, RewardWeights};
+use si_core::config::{ModelConfig, RewardWeights, RlConfig};
 use si_core::rng::{SplitMix64, derive_seed};
 use si_model::SpatialIntel;
 use tracing::debug;
@@ -41,7 +41,7 @@ const CHANNEL_RL_SAMPLE: u64 = 0x2A;
 
 /// Порог clip градиентов в RL.
 ///
-/// **[ГИПОТЕЗА]** В `RlConfig` порога нет; 1.0 — консервативное значение,
+/// **`ГИПОТЕЗА`** В `RlConfig` порога нет; 1.0 — консервативное значение,
 /// согласованное с SFT (`TrainConfig::grad_clip = 1.0`).
 pub const RL_GRAD_CLIP: f32 = 1.0;
 
@@ -165,7 +165,8 @@ pub struct RewardBreakdown {
 impl RewardBreakdown {
     /// Взвешенная награда. **Длина рассуждения не учитывается** (SPEC §10).
     pub fn weighted(&self, w: &RewardWeights) -> f64 {
-        w.correct_answer * self.answer + w.correct_units * self.units
+        w.correct_answer * self.answer
+            + w.correct_units * self.units
             + w.constraints_ok * self.constraints
             + w.format_ok * self.format
             - w.hallucination_penalty * self.hallucination
@@ -202,9 +203,11 @@ impl Default for NumericReward {
     fn default() -> Self {
         Self {
             weights: RewardWeights::default(),
-            // [ГИПОТЕЗА] минимальный набор; расширяется по корпусам (SolidGeo — см/мм,
+            // `ГИПОТЕЗА` минимальный набор; расширяется по корпусам (SolidGeo — см/мм,
             // MechVQA — Н/м, MathVista — градусы).
-            units: vec!["deg", "°", "rad", "cm", "mm", "m", "km", "in", "ft", "kg", "g", "n"],
+            units: vec![
+                "deg", "°", "rad", "cm", "mm", "m", "km", "in", "ft", "kg", "g", "n",
+            ],
         }
     }
 }
@@ -311,7 +314,11 @@ impl<V: SymbolicVerifier> VerifiableReward for SymbolicReward<V> {
         }
         let got = extract_boxed(text).unwrap_or(text).trim().to_string();
         let mut out = RewardBreakdown {
-            format: if extract_boxed(text).is_some() { 1.0 } else { 0.0 },
+            format: if extract_boxed(text).is_some() {
+                1.0
+            } else {
+                0.0
+            },
             units: 1.0,
             ..RewardBreakdown::default()
         };
@@ -399,7 +406,10 @@ pub fn numbers(text: &str) -> Vec<f64> {
             i += 1;
         }
         while i < bytes.len()
-            && (bytes[i].is_ascii_digit() || bytes[i] == b',' || bytes[i] == b'.' || bytes[i] == b'_')
+            && (bytes[i].is_ascii_digit()
+                || bytes[i] == b','
+                || bytes[i] == b'.'
+                || bytes[i] == b'_')
         {
             i += 1;
         }
@@ -808,7 +818,7 @@ pub struct GrpoReport {
 /// GRPO-цикл поверх пары «обучаемая политика + замороженная SFT-политика».
 ///
 /// Не-generic: в Burn 0.22 бэкенда в типах нет. Замороженный референс — это
-/// `Module::valid()` от политики ([TRAIN] §4.4), то есть те же веса без
+/// `Module::valid()` от политики (`TRAIN` §4.4), то есть те же веса без
 /// autodiff-обёрток; отдельного «inner-бэкенда» больше не существует.
 pub struct GrpoTrainer {
     cfg: RlConfig,
@@ -843,7 +853,7 @@ impl GrpoTrainer {
     /// Референс берётся через `valid()` — это те же веса без требования
     /// градиента, поэтому KL считается к **исходной SFT-политике**, как требует
     /// SPEC §10. `device` обязан быть устройством с autodiff: `backward()`
-    /// паникует на untracked-тензоре ([TRAIN] §4.2).
+    /// паникует на untracked-тензоре (`TRAIN` §4.2).
     pub fn new(
         cfg: RlConfig,
         model_cfg: ModelConfig,
@@ -910,11 +920,13 @@ impl GrpoTrainer {
     }
 
     /// Сгруппировать награды и advantage по группе сэмплов.
-    fn score_group(&self, task: &RlTask, group: &[Completion]) -> (Vec<RewardBreakdown>, Vec<f64>, Vec<f64>) {
-        let breakdowns: Vec<RewardBreakdown> = group
-            .iter()
-            .map(|c| self.reward.score(task, c))
-            .collect();
+    fn score_group(
+        &self,
+        task: &RlTask,
+        group: &[Completion],
+    ) -> (Vec<RewardBreakdown>, Vec<f64>, Vec<f64>) {
+        let breakdowns: Vec<RewardBreakdown> =
+            group.iter().map(|c| self.reward.score(task, c)).collect();
         let rewards: Vec<f64> = breakdowns
             .iter()
             .map(|b| b.weighted(&self.cfg.reward))
@@ -944,7 +956,8 @@ impl GrpoTrainer {
             });
         }
         let group_len = group.len().max(1);
-        let loss = total.ok_or_else(|| TrainError::Rl("пустая группа сэмплов".into()))?
+        let loss = total
+            .ok_or_else(|| TrainError::Rl("пустая группа сэмплов".into()))?
             .div_scalar(group_len as f32);
         let loss_value = scalar_f64(loss.clone());
         if !loss_value.is_finite() {
@@ -959,11 +972,10 @@ impl GrpoTrainer {
             .take()
             .ok_or_else(|| TrainError::Model("политика изъята перед backward".into()))?;
         // Один backward на суммарный лосс группы: `retain_graph` в 0.22 нет,
-        // поэтому все сэмплы складываются в один лосс до вызова ([TRAIN] §4.3).
+        // поэтому все сэмплы складываются в один лосс до вызова (`TRAIN` §4.3).
         let grads = loss.backward();
         let params = GradientsParams::from_grads(grads, &policy);
-        let (params, grads_finite) =
-            crate::trainer::clip_gradients(&policy, params, RL_GRAD_CLIP);
+        let (params, grads_finite) = crate::trainer::clip_gradients(&policy, params, RL_GRAD_CLIP);
         if !grads_finite {
             // Тот же watchdog, что в `Trainer`: нефинитные градиенты не пускаем
             // в оптимизатор. В RL пропускать шаг «молча» нельзя — награда
@@ -984,11 +996,7 @@ impl GrpoTrainer {
         let correct_rate = if breakdowns.is_empty() {
             0.0
         } else {
-            breakdowns
-                .iter()
-                .filter(|b| b.is_correct())
-                .count() as f64
-                / breakdowns.len() as f64
+            breakdowns.iter().filter(|b| b.is_correct()).count() as f64 / breakdowns.len() as f64
         };
         let format_rate = if breakdowns.is_empty() {
             0.0
@@ -1123,7 +1131,8 @@ impl GrpoTrainer {
         // через `detach()`-путь: у него нет графа, поэтому его вклад в лосс —
         // константа, и второго backward-а по общим активациям не требуется.
         let ref_values = self.reference_logprobs(&full)?;
-        let ref_tensor = crate::data_loader::float_tensor_2d(ref_values.clone(), 1, t, &self.device);
+        let ref_tensor =
+            crate::data_loader::float_tensor_2d(ref_values.clone(), 1, t, &self.device);
 
         let clip = self.cfg.clip_eps as f32;
         let diff = picked.clone().sub(old_tensor);
@@ -1163,11 +1172,7 @@ impl GrpoTrainer {
                 kl_n += 1;
             }
         }
-        let kl_value = if kl_n == 0 {
-            0.0
-        } else {
-            kl_sum / kl_n as f64
-        };
+        let kl_value = if kl_n == 0 { 0.0 } else { kl_sum / kl_n as f64 };
         Ok((policy_loss + kl_penalty, kl_value))
     }
 
@@ -1182,7 +1187,9 @@ impl GrpoTrainer {
         );
         // `reference` получен через `valid()` (градиенты не требуются), поэтому
         // forward не строит граф — значения уходят на хост как константы.
-        let logits = self.reference.forward_logits(input, None, None, &self.model_cfg);
+        let logits = self
+            .reference
+            .forward_logits(input, None, None, &self.model_cfg);
         let [_, t, v] = logits.dims();
         if t != seq || v == 0 {
             return Err(TrainError::Model(format!(
@@ -1200,7 +1207,6 @@ impl GrpoTrainer {
             .squeeze::<2>();
         crate::data_loader::host_f32(picked)
     }
-
 }
 
 /// Прочитать скаляр `[1]` на хост.

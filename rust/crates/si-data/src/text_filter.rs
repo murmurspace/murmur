@@ -95,7 +95,8 @@ pub fn classify(text: &str) -> Option<Garbage> {
     if html_noise_count(&lower) >= HTML_NOISE_COUNT {
         return Some(Garbage::HtmlNoise);
     }
-    if hex_alphabet_share(text) >= HEX_ALPHABET_SHARE && text.chars().count() >= HEX_ALPHABET_MIN_CHARS
+    if hex_alphabet_share(text) >= HEX_ALPHABET_SHARE
+        && text.chars().count() >= HEX_ALPHABET_MIN_CHARS
     {
         return Some(Garbage::HexAlphabet);
     }
@@ -210,7 +211,10 @@ mod tests {
     #[test]
     fn escaped_hex_is_rejected() {
         let text = "байты: ".to_string()
-            + &(0..25).map(|i| format!("\\x{i:02x}")).collect::<Vec<_>>().join(" ");
+            + &(0..25)
+                .map(|i| format!("\\x{i:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
         assert_eq!(classify(&text), Some(Garbage::EscapedHex));
     }
 

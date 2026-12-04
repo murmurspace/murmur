@@ -82,8 +82,8 @@ pub fn solve_tril_f64(n: &[f64], c: usize) -> Vec<f64> {
     // `N = tril(A, −1)`, `T = Σ_{l < C} (−N)^l` — те же две функции `si_core`,
     // по которым сертифицирован `chunkT`; своей арифметики здесь нет.
     let strict = strict_lower(&a).unwrap_or_else(|e| panic!("solve_tril: strict_lower: {e}"));
-    let t = nilpotent_inverse(&strict)
-        .unwrap_or_else(|e| panic!("solve_tril: nilpotent_inverse: {e}"));
+    let t =
+        nilpotent_inverse(&strict).unwrap_or_else(|e| panic!("solve_tril: nilpotent_inverse: {e}"));
     t.as_slice().to_vec()
 }
 
@@ -125,8 +125,8 @@ pub fn solve_unit_lower_rhs_f64(n: &[f64], rhs: &[f64], c: usize, cols: usize) -
 
     let a = Matrix::from_vec(c, c, n.to_vec())
         .unwrap_or_else(|e| panic!("solve_unit_lower_rhs: входная матрица: {e}"));
-    let strict = strict_lower(&a)
-        .unwrap_or_else(|e| panic!("solve_unit_lower_rhs: strict_lower: {e}"));
+    let strict =
+        strict_lower(&a).unwrap_or_else(|e| panic!("solve_unit_lower_rhs: strict_lower: {e}"));
     let b = Matrix::from_vec(c, cols, rhs.to_vec())
         .unwrap_or_else(|e| panic!("solve_unit_lower_rhs: правая часть: {e}"));
     si_core::math::forward_substitution(&strict, &b)

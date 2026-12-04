@@ -18,7 +18,7 @@
 //!    достаточно записать `rng_state = derive_seed(seed, канал, step)`, а не
 //!    внутреннее состояние потока.
 //! 4. **Полное состояние оптимизатора.** В Burn 0.22 `ModuleOptimizer`
-//!    сериализуем ([TRAIN] §3.3, §5.5): моменты AdamW `m`/`v` пишутся в
+//!    сериализуем (`TRAIN` §3.3, §5.5): моменты AdamW `m`/`v` пишутся в
 //!    `.opt.bpk` и восстанавливаются на resume. Это решение D5 плана
 //!    миграции — адամ-моменты больше не «перезапускаются с нуля».
 //!
@@ -43,7 +43,7 @@
 //! **Несовместимость.** В версии 1 (Burn 0.21) веса писались MessagePack-ом
 //! (`.model.mpk`) через файловый рекордер, а состояние оптимизатора было только
 //! «оглавлением гиперпараметров» (`hyperparams_only`): моментов AdamW в файле
-//! не было. В Burn 0.22 рекордеров не существует ([TRAIN] §5.1) и `.mpk`
+//! не было. В Burn 0.22 рекордеров не существует (`TRAIN` §5.1) и `.mpk`
 //! не читается, поэтому чекпоинты v1
 //! несовместимы: [`CheckpointManager::read_meta`] отвергает чужую версию
 //! формата с явной ошибкой, а не пытается их «как-то» прочитать. Продовых
@@ -81,7 +81,7 @@
 //! `si export`/`si eval` не обязаны иметь рядом конфиг запуска.
 //!
 //! Важно для resume: `ModuleRecord` восстанавливает **те же** `ParamId`
-//! ([TRAIN] §10.6), поэтому состояние оптимизатора, ключёванное по `ParamId`,
+//! (`TRAIN` §10.6), поэтому состояние оптимизатора, ключёванное по `ParamId`,
 //! после пары `load` (веса) + `load_optimizer` (моменты) остаётся валидным.
 //! Копирование тензоров в свежесозданную модель вместо загрузки дало бы новые
 //! `ParamId` и потерю моментов — так делать нельзя.
@@ -223,9 +223,8 @@ impl CheckpointMeta {
                 "в мете нет model_config: чекпоинт не самодостаточен".into(),
             ));
         }
-        serde_json::from_str(&self.model_config).map_err(|e| {
-            TrainError::Checkpoint(format!("model_config в мете не читается: {e}"))
-        })
+        serde_json::from_str(&self.model_config)
+            .map_err(|e| TrainError::Checkpoint(format!("model_config в мете не читается: {e}")))
     }
 
     /// Сохранено ли полное состояние оптимизатора (моменты AdamW).
@@ -381,7 +380,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Имя временного файла рядом с целевым.
 fn tmp_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+    let mut name = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
     name.push(".tmp");
     path.with_file_name(name)
 }
@@ -463,9 +465,9 @@ impl CheckpointManager {
         let mut notes = Vec::new();
         let optimizer_file = match optimizer {
             Some(opt) => {
-                let bytes = opt
-                    .into_bytes()
-                    .map_err(|e| TrainError::Checkpoint(format!("сериализация оптимизатора: {e}")))?;
+                let bytes = opt.into_bytes().map_err(|e| {
+                    TrainError::Checkpoint(format!("сериализация оптимизатора: {e}"))
+                })?;
                 let file = format!("{name}{OPT_SUFFIX}");
                 write_atomic(&self.dir.join(&file), &bytes)?;
                 file
@@ -576,7 +578,10 @@ impl CheckpointManager {
         let model = SpatialIntel::init(&model_cfg, device)
             .try_load_record(record)
             .map_err(|e| {
-                TrainError::Checkpoint(format!("веса не применяются к модели {}: {e}", path.display()))
+                TrainError::Checkpoint(format!(
+                    "веса не применяются к модели {}: {e}",
+                    path.display()
+                ))
             })?;
         Ok((model, meta))
     }
@@ -925,7 +930,11 @@ mod tests {
 
         let report = manager.prune(Some(2)).unwrap_or_else(|e| panic!("{e}"));
 
-        assert_eq!(steps_in(&manager), vec![3, 5, 6], "состав каталога после чистки");
+        assert_eq!(
+            steps_in(&manager),
+            vec![3, 5, 6],
+            "состав каталога после чистки"
+        );
         assert_eq!(report.best_step, Some(3));
         assert_eq!(report.removed, vec![1, 2, 4], "удалены не те шаги");
         assert!(report.bytes_freed > 0, "освобождение не посчитано");
@@ -934,10 +943,7 @@ mod tests {
         for step in [1usize, 2, 4] {
             let name = CheckpointMeta::name_for_step(step);
             assert!(!manager.meta_path(&name).exists(), "мета шага {step} цела");
-            assert!(
-                !manager.model_path(&name).exists(),
-                "веса шага {step} целы"
-            );
+            assert!(!manager.model_path(&name).exists(), "веса шага {step} целы");
             assert!(
                 !manager.optimizer_path(&name).exists(),
                 "состояние AdamW шага {step} цело"
@@ -976,7 +982,9 @@ mod tests {
             save_tiny(&manager, &model_cfg, &device, &optimizer, step);
             manager.prune(Some(2)).unwrap_or_else(|e| panic!("{e}"));
             assert!(
-                manager.meta_path(&CheckpointMeta::name_for_step(1)).exists(),
+                manager
+                    .meta_path(&CheckpointMeta::name_for_step(1))
+                    .exists(),
                 "лучший шаг 1 удалён на шаге {step}"
             );
         }
@@ -1047,7 +1055,9 @@ mod tests {
         let report = manager.prune(Some(1)).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(report.kept_open_reads, vec![1]);
         assert!(
-            manager.meta_path(&CheckpointMeta::name_for_step(1)).exists(),
+            manager
+                .meta_path(&CheckpointMeta::name_for_step(1))
+                .exists(),
             "чекпоинт удалён из-под читателя"
         );
         drop(guard);
@@ -1292,7 +1302,10 @@ mod tests {
             model_config: model_cfg.clone(),
         };
         let meta = manager.save(ckpt).unwrap_or_else(|e| panic!("{e}"));
-        assert!(meta.has_optimizer_state(), "моменты AdamW должны быть в файле");
+        assert!(
+            meta.has_optimizer_state(),
+            "моменты AdamW должны быть в файле"
+        );
         assert_eq!(meta.optimizer_file, "step-00000001.opt.bpk");
         assert_eq!(
             meta.optimizer.as_ref().map(|o| o.contents.as_str()),
@@ -1368,4 +1381,3 @@ mod tests {
         collector.out
     }
 }
-

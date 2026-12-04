@@ -150,7 +150,8 @@ fn decode_matches_full_forward_prompt64_decode32() {
     let device = Device::flex();
     device.seed(2026);
     let cfg = test_cfg();
-    cfg.validate().expect("конфигурация теста обязана быть валидной");
+    cfg.validate()
+        .expect("конфигурация теста обязана быть валидной");
     let model = SpatialIntel::init(&cfg, &device);
     let n_iter = cfg.rec.n_iter_eval;
 
@@ -194,17 +195,17 @@ fn decode_matches_full_forward_prompt64_decode32() {
                 argmax(&reference)
             );
         }
-        assert!(
-            diff <= 1e-4,
-            "позиция {t}: max |Δ| логитов {diff:e} > 1e-4"
-        );
+        assert!(diff <= 1e-4, "позиция {t}: max |Δ| логитов {diff:e} > 1e-4");
     }
     println!(
         "промпт {PROMPT} + декод {DECODE}: сверено {} позиций, max |Δ| = {worst:.3e} \
          (позиция {worst_pos}), расхождений argmax: {argmax_mismatches}",
         total - (PROMPT - 1)
     );
-    assert_eq!(argmax_mismatches, 0, "argmax разошёлся — логиты не эквивалентны");
+    assert_eq!(
+        argmax_mismatches, 0,
+        "argmax разошёлся — логиты не эквивалентны"
+    );
 }
 
 /// То же для конфигурации **без** loop-а (`rec.enabled = false`, `R = 1`):

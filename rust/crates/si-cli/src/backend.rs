@@ -31,15 +31,8 @@ pub const BACKEND_NAME: &str = if cfg!(feature = "cuda") {
     "none"
 };
 
-#[cfg(not(any(
-    feature = "cuda",
-    feature = "wgpu",
-    feature = "cpu",
-    feature = "flex"
-)))]
-compile_error!(
-    "не выбран ни один бэкенд Burn: используйте --features flex | cpu | wgpu | cuda"
-);
+#[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "cpu", feature = "flex")))]
+compile_error!("не выбран ни один бэкенд Burn: используйте --features flex | cpu | wgpu | cuda");
 
 /// Тип устройства из командной строки.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -80,18 +73,14 @@ pub fn device(kind: DeviceKind) -> Result<Device> {
     }
 }
 
-#[cfg(all(
-    not(feature = "cuda"),
-    not(feature = "wgpu"),
-    feature = "cpu"
-))]
+#[cfg(all(not(feature = "cuda"), not(feature = "wgpu"), feature = "cpu"))]
 pub fn device(kind: DeviceKind) -> Result<Device> {
     match kind {
         // CPU через CubeCL-рантайм (`burn-tensor-0.22.1/src/device.rs:334-337`).
         DeviceKind::Cpu => Ok(Device::cpu()),
-        DeviceKind::Gpu => anyhow::bail!(
-            "бэкенд cpu не имеет GPU-устройства: соберите с --features wgpu | cuda"
-        ),
+        DeviceKind::Gpu => {
+            anyhow::bail!("бэкенд cpu не имеет GPU-устройства: соберите с --features wgpu | cuda")
+        }
     }
 }
 

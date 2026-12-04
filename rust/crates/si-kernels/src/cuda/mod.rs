@@ -137,7 +137,8 @@ pub fn recurrent_step<F: Float>(
             base += state[base_state + a * dv_us + j_us] * q[base_vec + a];
             kq += k[base_vec + a] * q[base_vec + a];
         }
-        out[(bh as usize) * dv_us + j_us] = decay * base - r * kq + kq * wv[(bh as usize) * dv_us + j_us];
+        out[(bh as usize) * dv_us + j_us] =
+            decay * base - r * kq + kq * wv[(bh as usize) * dv_us + j_us];
     }
 }
 
@@ -357,8 +358,7 @@ mod tests {
     /// `solve_tril`: `a`, `t` + длина столбца `c`.
     #[test]
     fn solve_tril_launcher_signature() {
-        let _: fn(&Client, CubeCount, CubeDim, TensorRt, TensorRt, u32) =
-            solve_tril::launch::<f32>;
+        let _: fn(&Client, CubeCount, CubeDim, TensorRt, TensorRt, u32) = solve_tril::launch::<f32>;
     }
 
     /// `chunk_state_step`: 5 входов (`kt,w,u,state,decay_last`) + `next` + три длины.

@@ -55,7 +55,7 @@ pub const EOS_TOKEN: &str = "<|endoftext|>";
 /// тренер возьмёт свободный id за пределами словаря, а если запаса нет, пойдёт
 /// без паддинга (`PackingMode::Concat`). Имена нужны для чужих `tokenizer.json`
 /// (HF-модели), где паддинг уже размечен.
-pub const PAD_CANDIDATES: [&str; 4] = ["<pad>", "<|pad|>", "<|padding|>", "[PAD]"];
+pub const PAD_CANDIDATES: [&str; 4] = ["<pad>", "<|pad|>", "<|padding|>", "`PAD`"];
 
 /// Минимальная частота пары, чтобы она попала в словарь.
 const MIN_FREQUENCY: u64 = 2;
@@ -314,11 +314,16 @@ mod tests {
             "EOS — служебный токен"
         );
         assert!(
-            !tokenizer.decode(&[1], true).expect("декодирование id 1").is_empty(),
+            !tokenizer
+                .decode(&[1], true)
+                .expect("декодирование id 1")
+                .is_empty(),
             "id 1 — обычный токен алфавита, а не служебный разделитель"
         );
         assert!(
-            tokenizer.id_to_token(1).is_some_and(|t| !t.starts_with('<')),
+            tokenizer
+                .id_to_token(1)
+                .is_some_and(|t| !t.starts_with('<')),
             "id 1 не спец-токен: {:?}",
             tokenizer.id_to_token(1)
         );

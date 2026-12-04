@@ -169,10 +169,16 @@ fn samples_to_f32(samples: &FlatSamples) -> Vec<f32> {
 /// крейтом, что и читается, но через независимый путь (запись), поэтому
 /// ошибка в разборе заголовка/строк всё равно ловится.
 #[cfg(test)]
-pub(crate) fn write_test_plane(path: &Path, name: &str, width: usize, height: usize, values: &[f32]) -> Result<()> {
+pub(crate) fn write_test_plane(
+    path: &Path,
+    name: &str,
+    width: usize,
+    height: usize,
+    values: &[f32],
+) -> Result<()> {
     use exr::image::{AnyChannel, AnyChannels, Encoding, Image};
-    use exr::meta::header::LayerAttributes;
     use exr::math::Vec2;
+    use exr::meta::header::LayerAttributes;
     use exr::prelude::WritableImage;
 
     assert_eq!(values.len(), width * height, "тестовая плоскость неполная");

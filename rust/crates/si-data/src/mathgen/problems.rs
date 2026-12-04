@@ -409,10 +409,7 @@ impl Problem {
                          tan."
                     )
                 }
-                TrigKind::DegToRad => format!(
-                    "Convert {}° {}′ to radians.",
-                    p.angle_deg, p.b
-                ),
+                TrigKind::DegToRad => format!("Convert {}° {}′ to radians.", p.angle_deg, p.b),
                 TrigKind::LawOfCosines => format!(
                     "A triangle has sides a = {} and b = {} with included angle γ = {} degrees. \
                      Compute c² by the law of cosines.",

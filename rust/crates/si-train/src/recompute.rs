@@ -36,10 +36,10 @@
 //! порядке. Разрешение на приём — Lean `SpatialIntel/Recompute.lean`
 //! (`surrogate_grad_eq` L1, `recompute_eq_grad` с гипотезой `hderiv`).
 //!
-//! **[ГИПОТЕЗА]** Точная экономия памяти зависит от того, какие промежуточные
+//! **`ГИПОТЕЗА`** Точная экономия памяти зависит от того, какие промежуточные
 //! тензоры `si-model` держит явно (короткая свёртка `k=4`, state `dK×dV` в fp32,
 //! выходы DCA-стека). Оценки ниже — верхняя граница «сколько было бы, если
-//! держать всё», а не измеренное потребление; измерение — задача [`MemoryProbe`]
+//! держать всё», а не измеренное потребление; измерение — задача `MemoryProbe`
 //! из `si-eval`.
 
 use si_core::config::{ModelConfig, Recompute};
@@ -293,7 +293,7 @@ impl RecomputePlan {
     /// Оценка сверху и намеренно грубая: `токены × d_model × элементов-копий ×
     /// 4 байта`. Множитель `elements_per_token_allowed` — сколько копий
     /// промежуточных тензоров на токен держит реализация слоя (для GDN-2 это
-    /// `q`, `k`, `v`, `b`, `w`, `g` ≈ 6). **[ГИПОТЕЗА]**
+    /// `q`, `k`, `v`, `b`, `w`, `g` ≈ 6). **`ГИПОТЕЗА`**
     pub fn released_activation_bytes(
         &self,
         tokens_per_micro_batch: usize,
@@ -324,9 +324,11 @@ impl RecomputePlan {
                 .core
                 .map(|c| (c.len() * self.n_iter_train) as u64)
                 .unwrap_or(0)
-                .saturating_add(self.n_layers.saturating_sub(
-                    self.core.map(|c| c.len()).unwrap_or(0),
-                ) as u64),
+                .saturating_add(
+                    self.n_layers
+                        .saturating_sub(self.core.map(|c| c.len()).unwrap_or(0))
+                        as u64,
+                ),
         };
         per_segment.saturating_mul(segments)
     }
@@ -422,7 +424,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         let coarse =
             RecomputePlan::with_policy(&cfg, Recompute::LoopOnly).unwrap_or_else(|e| panic!("{e}"));
-        let none = RecomputePlan::with_policy(&cfg, Recompute::None).unwrap_or_else(|e| panic!("{e}"));
+        let none =
+            RecomputePlan::with_policy(&cfg, Recompute::None).unwrap_or_else(|e| panic!("{e}"));
 
         assert_eq!(fine.granularity(), Some(Granularity::BlockIteration));
         assert_eq!(coarse.granularity(), Some(Granularity::Iteration));
@@ -479,20 +482,15 @@ mod tests {
         cfg.rec.n_iter_train = 2;
         cfg.rec.n_iter_eval = 2;
         cfg.rec.randomize_iterations = false;
-        cfg.validate().expect("тестовая конфигурация обязана быть валидной");
+        cfg.validate()
+            .expect("тестовая конфигурация обязана быть валидной");
 
         let device = Device::flex().autodiff();
         let model = SpatialIntel::init(&cfg, &device);
-        let tokens = Tensor::<2, Int>::from_ints(
-            [[1i32, 2, 3, 4, 5, 6, 7, 8]],
-            &device,
-        );
+        let tokens = Tensor::<2, Int>::from_ints([[1i32, 2, 3, 4, 5, 6, 7, 8]], &device);
         // Цели и маска фиксированы: ГСЧ в шаге не участвует, поэтому два прогона
         // на одном экземпляре модели сравнимы один в один.
-        let targets = Tensor::<2, Int>::from_ints(
-            [[2i32, 3, 4, 5, 6, 7, 8, 9]],
-            &device,
-        );
+        let targets = Tensor::<2, Int>::from_ints([[2i32, 3, 4, 5, 6, 7, 8, 9]], &device);
         let loss_mask = Tensor::<2>::ones([1, 8], &device);
 
         let run = |policy: Recompute| {
@@ -512,7 +510,10 @@ mod tests {
         );
         let diff = compare_gradients(&model, &grads_plain, &grads_recompute);
         assert!(diff.compared > 0, "ни одного параметра с градиентом");
-        assert_eq!(diff.presence_mismatch, 0, "набор параметров с градиентом разъехался");
+        assert_eq!(
+            diff.presence_mismatch, 0,
+            "набор параметров с градиентом разъехался"
+        );
         assert!(
             diff.within(1e-6),
             "градиенты разошлись: rel = {:.3e}, abs = {:.3e}, побитово совпало {}/{}",
@@ -530,7 +531,8 @@ mod tests {
     #[test]
     fn full_recompute_covers_all_blocks() {
         let cfg = cfg_research();
-        let plan = RecomputePlan::with_policy(&cfg, Recompute::Full).unwrap_or_else(|e| panic!("{e}"));
+        let plan =
+            RecomputePlan::with_policy(&cfg, Recompute::Full).unwrap_or_else(|e| panic!("{e}"));
         assert!(plan.checkpoints(Segment::Gdn2, 0));
         assert!(plan.checkpoints(Segment::Mlp, cfg.n_layers - 1));
         assert!(!plan.checkpoints(Segment::Head, 0));
@@ -539,7 +541,8 @@ mod tests {
     #[test]
     fn loop_only_limits_to_core() {
         let cfg = cfg_research();
-        let plan = RecomputePlan::with_policy(&cfg, Recompute::LoopOnly).unwrap_or_else(|e| panic!("{e}"));
+        let plan =
+            RecomputePlan::with_policy(&cfg, Recompute::LoopOnly).unwrap_or_else(|e| panic!("{e}"));
         let core = plan.core().unwrap_or(CoreRange { start: 0, end: 0 });
         assert!(plan.checkpoints(Segment::Gdn2, core.start));
         assert!(!plan.checkpoints(Segment::Gdn2, core.start.saturating_sub(1)));
@@ -558,7 +561,8 @@ mod tests {
     #[test]
     fn last_iteration_closes_boundary() {
         let cfg = cfg_research();
-        let plan = RecomputePlan::with_policy(&cfg, Recompute::LoopOnly).unwrap_or_else(|e| panic!("{e}"));
+        let plan =
+            RecomputePlan::with_policy(&cfg, Recompute::LoopOnly).unwrap_or_else(|e| panic!("{e}"));
         let core = plan.core().unwrap_or(CoreRange { start: 0, end: 0 });
         let n = plan.n_iter_train();
         let last = plan.boundaries(Segment::CoreIteration(n - 1), core.start);
@@ -571,8 +575,10 @@ mod tests {
     #[test]
     fn released_bytes_grows_with_loop() {
         let cfg = cfg_research();
-        let none = RecomputePlan::with_policy(&cfg, Recompute::None).unwrap_or_else(|e| panic!("{e}"));
-        let loop_only = RecomputePlan::with_policy(&cfg, Recompute::LoopOnly).unwrap_or_else(|e| panic!("{e}"));
+        let none =
+            RecomputePlan::with_policy(&cfg, Recompute::None).unwrap_or_else(|e| panic!("{e}"));
+        let loop_only =
+            RecomputePlan::with_policy(&cfg, Recompute::LoopOnly).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(none.released_activation_bytes(4, cfg.d_model, 6), 0);
         assert!(loop_only.released_activation_bytes(4, cfg.d_model, 6) > 0);
     }

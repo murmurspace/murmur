@@ -255,7 +255,10 @@ fn write_record(out: &mut impl Write, stats: &StepStats) -> Result<()> {
 
 /// Имя временного файла рядом с целевым.
 fn tmp_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+    let mut name = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
     name.push(".tmp");
     path.with_file_name(name)
 }
@@ -505,10 +508,8 @@ mod tests {
     }
 
     fn temp_path(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "si-train-history-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("si-train-history-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         dir.join(HISTORY_FILE_NAME)
@@ -589,8 +590,8 @@ mod tests {
 
         // Запись шага 3 — новая (перезаписанная), а не прежняя.
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"));
-        let last: StepStats = serde_json::from_str(text.lines().last().unwrap())
-            .unwrap_or_else(|e| panic!("{e}"));
+        let last: StepStats =
+            serde_json::from_str(text.lines().last().unwrap()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(last.loss, 42.0);
 
         // И дальше журнал продолжает расти по порядку.
@@ -612,7 +613,8 @@ mod tests {
         {
             use std::io::Write as _;
             let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-            f.write_all(b"{\"step\": 4, \"loss\": 1.5, \"perple").unwrap();
+            f.write_all(b"{\"step\": 4, \"loss\": 1.5, \"perple")
+                .unwrap();
             f.flush().unwrap();
         }
 
@@ -676,8 +678,11 @@ mod tests {
         let good: Vec<String> = (0..3)
             .map(|step| serde_json::to_string(&stats(step)).unwrap_or_else(|e| panic!("{e}")))
             .collect();
-        std::fs::write(&path, format!("[\n  {},\n  {{\"step\": 3, \"lo", good.join(",\n  ")))
-            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(
+            &path,
+            format!("[\n  {},\n  {{\"step\": 3, \"lo", good.join(",\n  ")),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
 
         let log = HistoryLog::open(&path).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(log.last_step(), Some(2));
@@ -688,7 +693,8 @@ mod tests {
     #[test]
     fn unreadable_file_is_moved_aside_instead_of_crashing() {
         let path = temp_path("garbage");
-        std::fs::write(&path, "это не история обучения\nсовсем\n").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&path, "это не история обучения\nсовсем\n")
+            .unwrap_or_else(|e| panic!("{e}"));
         let mut log = HistoryLog::open(&path).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(log.last_step(), None);
         log.append(&stats(0)).unwrap_or_else(|e| panic!("{e}"));

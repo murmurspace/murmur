@@ -131,18 +131,19 @@ impl DataMeta {
         tokens_meta: FileMeta,
         tokenizer_meta: FileMeta,
     ) -> Self {
-        let sources: Vec<SourceShare> = [Source::Text, Source::Jsonl, Source::MathGen, Source::Scene]
-            .into_iter()
-            .filter_map(|source| {
-                let (documents, tokens) = *report.sources.get(&source)?;
-                Some(SourceShare {
-                    source: source.name().to_string(),
-                    documents,
-                    tokens,
-                    share: round(report.share(source), 6),
+        let sources: Vec<SourceShare> =
+            [Source::Text, Source::Jsonl, Source::MathGen, Source::Scene]
+                .into_iter()
+                .filter_map(|source| {
+                    let (documents, tokens) = *report.sources.get(&source)?;
+                    Some(SourceShare {
+                        source: source.name().to_string(),
+                        documents,
+                        tokens,
+                        share: round(report.share(source), 6),
+                    })
                 })
-            })
-            .collect();
+                .collect();
         Self {
             format: META_FORMAT,
             producer: format!("si prepare-data {}", env!("CARGO_PKG_VERSION")),
