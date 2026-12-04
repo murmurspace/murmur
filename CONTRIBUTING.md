@@ -41,7 +41,7 @@ cd ../lean/spatial_intel && lake build
 pre-commit run --all-files
 ```
 
-## Documentation policy (summary of `docs/docs-style-guide.md`)
+## Documentation policy (summary of `docs/plans/docs-style-guide.md`)
 
 - Public docs are **English-primary**; Russian lives in a `<name>.ru.md` mirror
   next to the en file, marked with the translated version and date.

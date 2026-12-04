@@ -7,8 +7,8 @@
 
 | Scan | Command | Result |
 |---|---|---|
-| HF token value in tracked files | `git grep -n 'hf_KzDJ'` | **clean** (no matches) |
-| HF token value anywhere in history | `git log --all -S 'hf_KzDJ'` | **clean** |
+| HF token value in tracked files | `git grep -n 'hf_<TOKEN>'` | **clean** (no matches) |
+| HF token value anywhere in history | `git log --all -S 'hf_<TOKEN>'` | **clean** |
 | Any `hf_<36 alnum>`-style token in history | `git log --all -G 'hf_[A-Za-z0-9]{30,}'` | **clean** |
 | `HF_TOKEN` mentions in tracked files | `git grep -n 'HF_TOKEN'` | 2 matches in `docs/datasets.md` — **variable name only**, no value; phrasing scrubbed to "export via env / secret store" (P0-1) |
 | High-entropy strings in tree | manual review of `git grep` for key/token patterns | none |

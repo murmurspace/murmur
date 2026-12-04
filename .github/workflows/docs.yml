@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: grep CJK (policy: docs/docs-style-guide.md §1)
+      - name: "grep CJK (policy: docs/plans/docs-style-guide.md §1)"
         run: |
           if grep -rnP '[\x{4e00}-\x{9fff}]' --include='*.md' . --exclude-dir=.git --exclude-dir=target; then
             echo "::error:: CJK artifacts found in markdown docs"
