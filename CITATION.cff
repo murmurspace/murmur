@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Murmur: certified chunked≡recurrent GDN-2 and recurrent loops in a 58M spatial-reasoning LM"
+type: software
+authors:
+  - name: "SPATIAL INTELLIGENCE project contributors"
+repository-code: "https://github.com/murmur-ai/murmur"
+url: "https://github.com/murmur-ai/murmur"
+license: Apache-2.0
+version: 0.1.0
+date-released: 2026-12-04
+keywords:
+  - language model
+  - spatial reasoning
+  - linear attention
+  - gated delta network
+  - formal verification
+  - Lean 4
+  - Rust
+abstract: >-
+  Murmur is a Rust-first research stack for a small (58M-parameter) language
+  model aimed at spatial, mathematical and geometric reasoning. Its GDN-2
+  linear-attention core is formally verified in Lean 4 (chunked training form
+  provably equivalent to recurrent decode for any chunk size; bounded state;
+  causal recurrent loop; DCA identity at init), and the Rust/CubeCL kernels are
+  checked against an f64 reference by an executable gate (`si verify-math`).
+  First training runs (fresh1: 66M tokens, best val perplexity 12.64, zero NaN
+  steps) are documented with configs, seeds and data checksums.
