@@ -21,11 +21,11 @@
 
 Murmur (SPATIAL INTELLIGENCE) is a Rust research stack for a small language
 model aimed at space, mathematics, and geometry. The banner tagline, "Depth
-from iteration, not from parameters.", names the hypothesis, stated as a
-hypothesis in the spec: architectural mechanisms rather than parameter
-count are what move spatial reasoning in a small model
-([SPEC.md](SPEC.md), section 2, `[HYPOTHESIS]`). Looping-beats-scaling
-remains that hypothesis, pending ablations. It is not a result.
+from iteration, not from parameters.", names the hypothesis in the spec:
+architectural mechanisms rather than parameter count are what move spatial
+reasoning in a small model ([SPEC.md](SPEC.md), section 2, `[HYPOTHESIS]`).
+Looping-beats-scaling is still that hypothesis. Ablations A–I have a harness
+and no committed results.
 
 What is formally checked is the **kernel**, not the quality of the model's
 reasoning. Lean 4 states identities over the reals: chunked WY training form
