@@ -1,13 +1,31 @@
-# Murmur — small LM stack with checked GDN-2 kernel identities
+<!-- markdownlint-disable MD041 -->
+
+<!-- Murmur Labs README header. Banner files live in .github/assets/. -->
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme-banner-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/readme-banner-light.png">
+  <img alt="Murmur Labs: depth from iteration, not from parameters." src=".github/assets/readme-banner-dark.png" width="100%">
+</picture>
+
+<p align="center">
+  <a href="https://orkrs.github.io/murmur-site-preview/">site preview</a> ·
+  <a href="https://github.com/murmurspace">GitHub</a>
+</p>
+
+<!-- Animated variant (loops, under 2 MB) is at .github/assets/header.gif. Not shown. -->
+<!-- <img alt="" src=".github/assets/header.gif" width="100%"> -->
 
 **Version:** v0.1.0 · **Date:** 2026-12-04 · **Status:** research preview
 **Russian version:** [README.ru.md](README.ru.md)
 
 Murmur (SPATIAL INTELLIGENCE) is a Rust research stack for a small language
-model aimed at space, mathematics, and geometry. The hypothesis, stated as a
-hypothesis in the spec, is that architectural mechanisms rather than parameter
-count are what move spatial reasoning in a small model
-([SPEC.md](SPEC.md), section 2, `[HYPOTHESIS]`).
+model aimed at space, mathematics, and geometry. The banner tagline, "Depth
+from iteration, not from parameters.", names the hypothesis in the spec:
+architectural mechanisms rather than parameter count are what move spatial
+reasoning in a small model ([SPEC.md](SPEC.md), section 2, `[HYPOTHESIS]`).
+Looping-beats-scaling is still that hypothesis. Ablations A–I have a harness
+and no committed results.
 
 What is formally checked is the **kernel**, not the quality of the model's
 reasoning. Lean 4 states identities over the reals: chunked WY training form
@@ -108,7 +126,8 @@ murmur/
 ├── lean/spatial_intel/  Lean 4 sources for the kernel identities
 ├── docs/                status matrix, reproducibility, datasets, ADRs, plans
 ├── data/  runs/         gitignored corpora and checkpoints (README stubs only)
-└── .github/workflows/   CI: rust, lean, security, docs
+├── .github/workflows/   CI: rust, lean, security, docs
+└── .github/assets/      README banner and reference images
 ```
 
 ## Documentation

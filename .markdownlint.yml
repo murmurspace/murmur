@@ -9,3 +9,12 @@ MD022: true           # headings surrounded by blanks
 MD031: true           # fenced blocks surrounded by blanks
 MD024:
   siblings_only: true # duplicate headings allowed across different parents
+# README brand header: <picture> banner plus the centered link line.
+# Any other inline HTML stays disallowed.
+MD033:
+  allowed_elements:
+    - picture
+    - source
+    - img
+    - p
+    - a

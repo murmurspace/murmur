@@ -1,14 +1,33 @@
-# Murmur — небольшой стек LM с проверенными тождествами ядра GDN-2
+<!-- markdownlint-disable MD041 -->
+
+<!-- Шапка Murmur Labs. Файлы баннера лежат в .github/assets/. -->
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme-banner-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/readme-banner-light.png">
+  <img alt="Murmur Labs: depth from iteration, not from parameters." src=".github/assets/readme-banner-dark.png" width="100%">
+</picture>
+
+<p align="center">
+  <a href="https://orkrs.github.io/murmur-site-preview/">превью сайта</a> ·
+  <a href="https://github.com/murmurspace">GitHub</a>
+</p>
+
+<!-- Анимация (цикл, меньше 2 МБ) лежит в .github/assets/header.gif и здесь не показана. -->
+<!-- <img alt="" src=".github/assets/header.gif" width="100%"> -->
 
 **Версия:** v0.1.0 · **Дата:** 2026-12-04 · **Статус:** исследовательский предварительный выпуск
 **Это перевод** [README.md](README.md) от 2026-12-04. При расхождении верить
 английской версии.
 
 Murmur (SPATIAL INTELLIGENCE) — исследовательский стек на Rust для небольшой
-языковой модели, нацеленной на пространство, математику и геометрию. Гипотеза,
+языковой модели, нацеленной на пространство, математику и геометрию. Строка
+на баннере, «Depth from iteration, not from parameters.», называет гипотезу,
 и в спецификации она помечена как гипотеза: пространственное рассуждение малой
 модели двигают архитектурные механизмы, а не число параметров
 ([SPEC.md](SPEC.md), раздел 2, `[HYPOTHESIS]`; по-русски [SPEC.ru.md](SPEC.ru.md)).
+То, что цикл даёт больше, чем рост числа параметров, остаётся этой гипотезой.
+У абляций A–I есть harness и нет сданных результатов.
 
 Формально проверено **ядро**, а не качество рассуждения модели. Исходники
 Lean 4 формулируют тождества над вещественными числами: chunked WY-форма
@@ -110,7 +129,8 @@ murmur/
 ├── lean/spatial_intel/  исходники Lean 4 для тождеств ядра
 ├── docs/                матрица статуса, воспроизводимость, датасеты, ADR, планы
 ├── data/  runs/         корпуса и чекпоинты в gitignore (в git только README)
-└── .github/workflows/   CI: rust, lean, security, docs
+├── .github/workflows/   CI: rust, lean, security, docs
+└── .github/assets/      баннер README и справочные изображения
 ```
 
 ## Документация
