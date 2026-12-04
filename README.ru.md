@@ -15,8 +15,8 @@ Murmur (SPATIAL INTELLIGENCE) — исследовательский стек н
 реализация на Rust/CubeCL сверяется с f64-эталоном исполняемым гейтом
 (`si verify-math`).
 
-[![CI](https://github.com/murmur-ai/murmur/actions/workflows/rust.yml/badge.svg)](https://github.com/murmur-ai/murmur/actions/workflows/rust.yml)
-[![Lean](https://github.com/murmur-ai/murmur/actions/workflows/lean.yml/badge.svg)](https://github.com/murmur-ai/murmur/actions/workflows/lean.yml)
+[![CI](https://github.com/orkrs/spatial-intelligence/actions/workflows/rust.yml/badge.svg)](https://github.com/orkrs/spatial-intelligence/actions/workflows/rust.yml)
+[![Lean](https://github.com/orkrs/spatial-intelligence/actions/workflows/lean.yml/badge.svg)](https://github.com/orkrs/spatial-intelligence/actions/workflows/lean.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 ## Статус
@@ -38,7 +38,7 @@ production. Детали: [docs/reproducibility.md](docs/reproducibility.md),
 ## Быстрый старт
 
 ```bash
-git clone https://github.com/murmur-ai/murmur.git
+git clone https://github.com/orkrs/spatial-intelligence.git
 cd murmur/rust
 cargo build --release                 # по умолчанию CPU-бэкенд (flex)
 cargo test --workspace                # полный набор тестов

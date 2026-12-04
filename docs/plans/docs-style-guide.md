@@ -1,6 +1,6 @@
 # Style guide документации проекта «murmur»
 
-**Дата:** 2026-12-04. **Статус:** v1. **Применяется ко всем** файлам в публичном репо (`murmur-ai/murmur`): README, `docs/**`, `papers/**`, комментарии в коде, commit messages, issue/PR.
+**Дата:** 2026-12-04. **Статус:** v1. **Применяется ко всем** файлам в публичном репо (`orkrs/spatial-intelligence`): README, `docs/**`, `papers/**`, комментарии в коде, commit messages, issue/PR.
 
 ---
 

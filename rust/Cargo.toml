@@ -16,7 +16,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
 authors = ["SPATIAL INTELLIGENCE project contributors"]
-repository = "https://github.com/murmur-ai/murmur"
+repository = "https://github.com/orkrs/spatial-intelligence"
 description = "SPATIAL INTELLIGENCE — Rust-first research stack for a small multimodal spatial-reasoning LM"
 
 # Политика зависимостей: в [workspace.dependencies] попадает только то, что

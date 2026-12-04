@@ -1,7 +1,7 @@
 # План реструктуризации: новый публичный репозиторий `murmur`
 
 **Дата:** 2026-12-04. **Статус:** v1, план (ничего не выполнено, только чтение текущего репо).
-**Цель:** вынести проект из приватного `/home/besyak/murmur/murmur-science` в отдельный публичный репозиторий (предлагаю `github.com/murmur-ai/murmur`) в чистой, «говорящей» структуре — и при этом **не сломать текущий прогон fresh3** и воспроизводимость fresh1/fresh2.
+**Цель:** вынести проект из приватного `/home/besyak/murmur/murmur-science` в отдельный публичный репозиторий (предлагаю `github.com/orkrs/spatial-intelligence`) в чистой, «говорящей» структуре — и при этом **не сломать текущий прогон fresh3** и воспроизводимость fresh1/fresh2.
 
 ---
 
@@ -12,7 +12,7 @@
 | **Монорепо** (один git, подпроекты `rust/`, `lean/`, `docs/`, `papers/`) | единая история коммитов, атомарные PR «код+доки+Lean», один CI, один README/лицензия верхнего уровня; Rust workspace и Lean project уже так устроены внутри | Больший clone (но `target/`, `.lake/`, `data/`, `runs/` gitignored — clone маленький) | ✅ **Берём монорепо** |
 | Polyrepo (rust / lean / docs отдельно) | Мелкие clone, независимые релизы | Рассинхронизация версий (какой Lean-коммит соответствует какому Rust-коммиту), CI разъезжается, cross-reference боль | ❌ |
 
-Итог: **один репозиторий `murmur-ai/murmur`**, внутри — подпроекты. Версионирование: общий `v0.x.y` тег на релизы (код+Lean+веса вместе), потому что Lean-доказательства и Rust-реализация связаны 1:1 (см. таблицу сертификации в `rust/README.md` §2).
+Итог: **один репозиторий `orkrs/spatial-intelligence`**, внутри — подпроекты. Версионирование: общий `v0.x.y` тег на релизы (код+Lean+веса вместе), потому что Lean-доказательства и Rust-реализация связаны 1:1 (см. таблицу сертификации в `rust/README.md` §2).
 
 ---
 
@@ -39,7 +39,7 @@ murmur/                          ← корень репо = бывший murmur
 │   ├── ISSUE_TEMPLATE/          ← bug.md, feature.md, experiment.md, question.md
 │   └── PULL_REQUEST_TEMPLATE.md
 ├── rust/                        ← воркспейс, крейты переименованы (см. §4)
-│   ├── Cargo.toml               ← workspace, repository = murmur-ai/murmur
+│   ├── Cargo.toml               ← workspace, repository = orkrs/spatial-intelligence
 │   ├── Cargo.lock               ← коммитится
 │   ├── rust-toolchain.toml      ← как сейчас (1.100)
 │   ├── crates/
@@ -97,7 +97,7 @@ murmur/                          ← корень репо = бывший murmur
 | Бинарь | `si` (`target/release/si`) | `murmur` | Обновить `[[bin]] name` в `murmur-cli/Cargo.toml` и все `scripts/*.sh` (`BIN=…/target/release/murmur`) |
 | Пути в скриптах | `ROOT="$RUST_DIR/.."`, `RUN_DIR=$ROOT/runs/…` | Не меняются по сути (структура верхнего уровня та же), но проверить `cd` и `BIN` | `fresh3.sh --dry-run` — главный smoke-тест |
 | `rust/docs/` (burn-0.22-*, perf-*) | 9 доков | Часть (burn migration, perf-plan) → `docs/engineering/`; устаревшие (post-migration) → `docs/adr/` как «решение принято» или архив `docs/archive/` | Не тащить морально устаревшее в публичный репо |
-| `repository` в Cargo.toml | placeholder `https://github.com/…/murmur-science` | `https://github.com/murmur-ai/murmur` | — |
+| `repository` в Cargo.toml | placeholder `https://github.com/…/murmur-science` | `https://github.com/orkrs/spatial-intelligence` | — |
 | `authors` | `"SPATIAL INTELLIGENCE"` | Реальные имена/handles | — |
 | Lean package name | `spatial_intel` | Можно оставить (внутреннее имя), публично — «formal verification of murmur kernels». Переименование `SpatialIntel` → `Murmur` трогает все импорты; делать только если бренд важен, и отдельным PR | Опционально |
 | Комментарии в коде | mostly ru | Новые/рефакторимые — en; массовый перевод — отдельный PR после стабилизации API | См. naming policy §5 |

@@ -41,7 +41,7 @@ jobs:
       - uses: lycheeverse/lychee-action@v2
         with:
           # the public repo may not exist yet at PR time; skip its own URLs
-          args: --verbose --no-progress --exclude 'murmur-ai/murmur' --exclude 'localhost' '**/*.md'
+          args: --verbose --no-progress --exclude 'orkrs/spatial-intelligence' --exclude 'localhost' '**/*.md'
 
   language-hygiene:
     name: no CJK artifacts in docs
