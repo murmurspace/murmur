@@ -28,6 +28,13 @@
 5. CI `security.yml` fails on any gitleaks finding, runs `cargo audit` and
    `cargo deny check` (see `rust/deny.toml`).
 
+## CI gitleaks finding (2026-12-04, run 47394584188)
+
+Full-history scan flagged 1 hit: rule `generic-api-key` in
+`rust/docs/burn-0.22-train-api.md:843` (commit `0812435`) — **false positive** on
+prose "key remapping" in vendored Burn API docs. Allowlisted in `.gitleaks.toml`
+(path `rust/docs/`, rule `generic-api-key`); no real secret involved.
+
 ## Residual risk / owner actions
 
 - If the HF token is ever pasted into a file that gets committed, the CI scan

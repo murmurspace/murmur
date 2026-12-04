@@ -1,0 +1,14 @@
+title = "murmur — gitleaks config"
+
+# Vendored third-party API references under rust/docs/ trip the generic-api-key
+# rule on prose like "key remapping" (verified false positive, 2026-12-04,
+# commit 0812435, rust/docs/burn-0.22-train-api.md:843). The allowlist is
+# path-based, so it also covers the same files in history (--log-opts=--all).
+[allowlist]
+description = "vendored burn/cubecl API docs — generic-api-key false positives on prose"
+paths = [
+  '''rust/docs/''',
+]
+rules = [
+  'generic-api-key',
+]

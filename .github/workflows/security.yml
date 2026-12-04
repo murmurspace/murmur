@@ -31,7 +31,7 @@ jobs:
           tar -xzf /tmp/gitleaks.tgz -C "$RUNNER_TEMP" gitleaks
           "$RUNNER_TEMP/gitleaks" version
       - name: gitleaks detect (full history)
-        run: '"$RUNNER_TEMP/gitleaks" detect --source . --redact --log-opts=--all --report-format sarif --report-path gitleaks.sarif'
+        run: '"$RUNNER_TEMP/gitleaks" detect --config .gitleaks.toml --source . --redact --log-opts=--all --report-format sarif --report-path gitleaks.sarif'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
