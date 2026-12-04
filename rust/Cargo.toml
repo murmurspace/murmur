@@ -15,15 +15,15 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
-authors = ["SPATIAL INTELLIGENCE"]
-repository = "https://github.com/…/murmur-science"   # заполняется при публикации
+authors = ["SPATIAL INTELLIGENCE project contributors"]
+repository = "https://github.com/murmur-ai/murmur"
 description = "SPATIAL INTELLIGENCE — Rust-first research stack for a small multimodal spatial-reasoning LM"
 
-# Часть зависимостей заведена под ещё не подключённые модули (arrow/parquet/polars —
-# тайловые шарды корпуса, pyo3 — мост к Blender, candle-core/memmap2/bytemuck — обмен
-# весами). Пока crate-ы их не используют, cargo предупреждает; это осознанный задел.
+# Политика зависимостей: в [workspace.dependencies] попадает только то, что
+# реально использует хотя бы один крейт (ADR-0007). Задел под будущие модули
+# (parquet-чтение корпуса, pyo3-мост к Blender) добавляется в том же PR, где
+# модуль подключается.
 [workspace.lints.cargo]
-unused_workspace_dependencies = "allow"
 unused_workspace_package_fields = "allow"
 
 [workspace.dependencies]
@@ -45,18 +45,13 @@ burn = { version = "0.22.1", default-features = false, features = ["std"] }
 # Не пинить точнее "0.11": burn-cubecl требует ^0.11.1, наш workspace ^0.11 —
 # резолвер оставляет одну версию (0.11.4) вместо двух копий cubecl-core.
 cubecl = { version = "0.11", default-features = false }
-candle-core = "0.11"
 safetensors = "0.8"
 tokenizers = "0.23"
 
 # --- данные / оркестрация ---------------------------------------------------
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-arrow = { version = "60", default-features = false }
-parquet = { version = "60", default-features = false }
-polars = { version = "0.55", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "signal"] }
-pyo3 = { version = "0.30", features = ["auto-initialize"] }
 
 # --- утилиты ----------------------------------------------------------------
 anyhow = "1"
@@ -64,8 +59,6 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
-memmap2 = "0.9"
-bytemuck = { version = "1", features = ["derive"] }
 # `si prepare-data` считает sha256 файлов `tokens.bin`/`tokenizer.json` для
 # `meta.json`. Крейт уже есть в графе зависимостей (через pbkdf2/cubecl), так что
 # новых транзитивных зависимостей не появляется.
