@@ -1,0 +1,49 @@
+name: lean
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "lean/**"
+      - ".github/workflows/lean.yml"
+  pull_request:
+    paths:
+      - "lean/**"
+      - ".github/workflows/lean.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: lake build + audits
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lean/spatial_intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: leanprover/lean-action@v1
+      - name: mathlib cache
+        run: lake exe cache get
+      - name: build
+        run: lake build
+      - name: no sorry/admit in proofs
+        run: |
+          if grep -rn --include='*.lean' -E '(^|[^[:alnum:]_])sorry([^[:alnum:]_]|$)|(^|[^[:alnum:]_])admit([^[:alnum:]_]|$)' SpatialIntel/; then
+            echo "::error:: found sorry/admit in SpatialIntel/"
+            exit 1
+          fi
+      - name: axiom audit (fail on sorryAx)
+        run: |
+          OUT=$(lake env lean SpatialIntel/MainTheorem.lean 2>&1 || true)
+          echo "$OUT" | grep 'depends on axioms' || true
+          if echo "$OUT" | grep -q 'sorryAx'; then
+            echo "::error:: a theorem depends on sorryAx"
+            exit 1
+          fi
+          echo "axiom audit clean (expected subset: propext, Classical.choice, Quot.sound)"

@@ -1,0 +1,56 @@
+name: docs
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "**.md"
+      - ".markdownlint.yml"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    paths:
+      - "**.md"
+      - ".markdownlint.yml"
+      - ".github/workflows/docs.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  markdownlint:
+    name: markdownlint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DavidAnson/markdownlint-cli2-action@v20
+        with:
+          config: .markdownlint.yml
+          globs: |
+            **/*.md
+            !rust/target/**
+
+  links:
+    name: lychee (dead links)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: lycheeverse/lychee-action@v2
+        with:
+          # the public repo may not exist yet at PR time; skip its own URLs
+          args: --verbose --no-progress --exclude 'murmur-ai/murmur' --exclude 'localhost' '**/*.md'
+
+  language-hygiene:
+    name: no CJK artifacts in docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: grep CJK (policy: docs/docs-style-guide.md §1)
+        run: |
+          if grep -rnP '[\x{4e00}-\x{9fff}]' --include='*.md' . --exclude-dir=.git --exclude-dir=target; then
+            echo "::error:: CJK artifacts found in markdown docs"
+            exit 1
+          fi

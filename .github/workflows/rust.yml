@@ -1,0 +1,98 @@
+name: rust
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          working-directory: rust
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy (-D warnings)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          working-directory: rust
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: test (workspace)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          working-directory: rust
+      # 365 passed / 0 failed / 1 ignored as of 2026-12-04
+      - run: cargo test --workspace
+
+  verify-math:
+    name: verify-math (chunked ≡ recurrent gate)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          working-directory: rust
+      # CPU (flex) build: SIMT references always checked, #[cube] kernels SKIP.
+      # Expect OK=12 FAIL=0 SKIP=2; FAIL>0 exits non-zero.
+      - run: cargo run --release -p si-cli -- verify-math
+
+  build:
+    name: build (release + examples)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          working-directory: rust
+      - run: cargo build --release --workspace --examples
+
+  doc:
+    name: rustdoc (-D warnings)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          working-directory: rust
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+
+  # GPU checks (verify-gpu / verify-kernels on #[cube] kernels, nightly bench)
+  # run on a self-hosted runner labeled `gpu` — see docs/cto-checklist-v1.md P0-6.
