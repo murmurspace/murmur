@@ -1,47 +1,54 @@
 # Documentation index
 
-**Version:** v1.0 · **Date:** 2026-12-04
-**Policy:** [docs-style-guide.md](plans/docs-style-guide.md) — en primary, ru mirror as `<name>.ru.md`.
+**Version:** v1.1 · **Date:** 2026-12-04
+**Russian mirror:** [README.ru.md](README.ru.md)
+**Policy:** [plans/docs-style-guide.md](plans/docs-style-guide.md) — English is
+primary. A Russian mirror is `<name>.ru.md` next to the file.
+**What the code does:** [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
 
 ## Core
 
 | Doc | What |
-|---|---|
-| [spec.md](../SPEC.md) | research specification (facts `[VERIFIED]` vs `[HYPOTHESIS]`) |
-| [theory notes](../THEORY.md) | research digest: stack, GDN-2, DCA, loops, budgets |
-| [lean plan](../LEAN_PLAN.md) | formalization plan for the kernel equations |
-| [lean status](../lean/spatial_intel/STATUS.md) | theorem ↔ Rust-code certification map (0 sorry) |
-| [rust stack](../rust/README.md) | Rust workspace in depth (crates, invariants, status) |
+| --- | --- |
+| [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) ([ru](IMPLEMENTATION_STATUS.ru.md)) | spec item, status, file, why it differs |
+| [SPEC.md](../SPEC.md) ([ru](../SPEC.ru.md)) | research specification, items annotated, nothing planned removed |
+| [THEORY.md](../THEORY.md) ([ru](../THEORY.ru.md)) | research digest; stack section matches Cargo.toml |
+| [LEAN_PLAN.md](../LEAN_PLAN.md) ([ru](../LEAN_PLAN.ru.md)) | current Lean state; original plan kept as history |
+| [lean status](../lean/spatial_intel/STATUS.md) ([ru](../lean/spatial_intel/STATUS.ru.md)) | theorem list |
+| [rust stack](../rust/README.md) ([ru](../rust/README.ru.md)) | crates, loop behaviour, kernels, test count |
 
-## Engineering / operations
+## Operations
 
 | Doc | What |
-|---|---|
-| [reproducibility.md](reproducibility.md) (+ [ru](reproducibility.ru.md)) | runs, seeds, configs, sha256, determinism, env vars |
-| [datasets.md](datasets.md) | dataset registry: sources, licenses (SPDX), access, decontamination, NC/ND policy |
-| [adr/](adr/) | architecture decision records (0001–0007) |
-| [security-audit-2026-12-04.md](security-audit-2026-12-04.md) | secrets scan report + policy |
+| --- | --- |
+| [reproducibility.md](reproducibility.md) ([ru](reproducibility.ru.md)) | pins, and the run table that is **not** backed by `runs/` |
+| [datasets.md](datasets.md) ([ru](datasets.ru.md)) | source registry; files are gitignored |
+| [adr/](adr/) | ADR-0001 … ADR-0007, English, with `.ru.md` mirrors |
+| [security-audit-2026-12-04.md](security-audit-2026-12-04.md) ([ru](security-audit-2026-12-04.ru.md)) | point-in-time secrets scan; not re-run for this edit |
 | [LICENSE.md](LICENSE.md) | documentation license (CC BY-SA 4.0) |
 
-## Plans (internal, ru — history of decisions; v4 is current)
+## Plans and notes
+
+Files under `plans/`, `nan-*.md`, and `rust/docs/` are working history or API
+notes. They are not a second specification. The index above is the pointer:
+where they disagree with [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md),
+the status matrix wins. Several quote perplexity and tok/s figures that are
+not in `runs/`. Internal plans stay in Russian, which the style guide allows.
+The docs CI job does not lint these paths.
 
 | Doc | What |
-|---|---|
-| [plans/model-data-plan-v4.md](plans/model-data-plan-v4.md) | **current** data/model plan: 1.75B × 35B roadmap, Text→Vision→Glue→RLVR |
-| [plans/model-data-plan-v2.md](plans/model-data-plan-v2.md), [v3](plans/model-data-plan-v3.md) | earlier iterations (history) |
-| [plans/dataset-plan-fresh3.md](plans/dataset-plan-fresh3.md) | fresh3 corpus plan |
-| [plans/cto-checklist-v1.md](plans/cto-checklist-v1.md) | P0–P3 checklist to public release (GitHub + arXiv + HF) |
-| [plans/repo-restructure-plan.md](plans/repo-restructure-plan.md) | migration plan to the public `murmurspace/murmur` monorepo |
-| [plans/preprint-outline.md](plans/preprint-outline.md) | technical preprint outline (arXiv cs.LG) + experiment list E1–E12 |
-| [plans/code-cleanup-plan.md](plans/code-cleanup-plan.md) | code cleanup plan (unwrap policy, rustdoc, tests, CI) |
-| [plans/docs-style-guide.md](plans/docs-style-guide.md) | documentation style guide (en primary, ru mirror) |
+| --- | --- |
+| [plans/model-data-plan-v4.md](plans/model-data-plan-v4.md) | later roadmap (not the `research()` preset; that preset's comment says about 58M trainable, including the visual adapter) |
+| [plans/model-data-plan-v2.md](plans/model-data-plan-v2.md), [v3](plans/model-data-plan-v3.md) | earlier roadmaps |
+| [plans/dataset-plan-fresh3.md](plans/dataset-plan-fresh3.md) | corpus plan |
+| [plans/cto-checklist-v1.md](plans/cto-checklist-v1.md) | release checklist; quotes the unverifiable fresh1/fresh2 record |
+| [plans/repo-restructure-plan.md](plans/repo-restructure-plan.md) | monorepo move |
+| [plans/preprint-outline.md](plans/preprint-outline.md) | outline; the elevator pitch quotes ppl 12.64, which is not in git |
+| [plans/code-cleanup-plan.md](plans/code-cleanup-plan.md) | cleanup notes |
+| [plans/docs-style-guide.md](plans/docs-style-guide.md) | style |
+| [plans/hosting-platforms.md](plans/hosting-platforms.md), [org-naming-shortlist.md](plans/org-naming-shortlist.md) | hosting notes |
+| [nan-findings.md](nan-findings.md), [nan-decisions.md](nan-decisions.md) | numerical-failure log |
 
 ## Samples
 
-[samples/](samples/) — mathgen samples (`math_samples.txt`) and synthetic 3D
-scene examples (`scene.json`, `scene_qa.jsonl`, `scene_sample.png`).
-
-## NaN history (engineering log)
-
-[nan-findings.md](nan-findings.md), [nan-decisions.md](nan-decisions.md) — what
-broke numerically (TF32 solve, unclamped decay), how it was fixed and verified.
+[samples/](samples/) — mathgen text sample and one synthetic scene example.

@@ -1,6 +1,7 @@
 # Contributing to Murmur
 
 **Version:** v1.0 · **Date:** 2026-12-04
+**Russian mirror:** [CONTRIBUTING.ru.md](CONTRIBUTING.ru.md)
 
 Thanks for your interest in the project. This document defines how changes land.
 

@@ -16,7 +16,7 @@ labels: experiment
 ## Metrics
 
 | Metric | Value |
-|---|---|
+| --- | --- |
 | steps / tokens | |
 | train loss (last) | |
 | best val ppl | |

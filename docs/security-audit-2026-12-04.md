@@ -1,12 +1,19 @@
 # Security audit — secrets scan
 
+> **Status note / пометка (2026-12-04).** Point-in-time scan record. This edit did not re-run the commands.
+> Russian mirror: [security-audit-2026-12-04.ru.md](security-audit-2026-12-04.ru.md).
+> What the code implements is [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
+>
+> Запись разового скана. Эта правка команды заново не запускала.
+> Что делает код: [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
+
 **Date:** 2026-12-04 · **Scope:** full git history + working tree of this repository
 **Performed by:** agent (read-only scans); enforced continuously in CI (`security.yml`, gitleaks) and pre-commit.
 
 ## Methods and results
 
 | Scan | Command | Result |
-|---|---|---|
+| --- | --- | --- |
 | HF token value in tracked files | `git grep -n 'hf_<TOKEN>'` | **clean** (no matches) |
 | HF token value anywhere in history | `git log --all -S 'hf_<TOKEN>'` | **clean** |
 | Any `hf_<36 alnum>`-style token in history | `git log --all -G 'hf_[A-Za-z0-9]{30,}'` | **clean** |

@@ -1,39 +1,54 @@
-# Murmur — certified small LM for spatial reasoning
+# Murmur — small LM stack with checked GDN-2 kernel identities
 
 **Version:** v0.1.0 · **Date:** 2026-12-04 · **Status:** research preview
 **Russian version:** [README.ru.md](README.ru.md)
 
-Murmur (SPATIAL INTELLIGENCE) is a Rust-first research stack for a small
-multimodal language model that understands **space, mathematics and geometry**.
-The working hypothesis, stated explicitly in the spec: *architectural mechanisms
-— not parameter count — improve spatial reasoning in small models*
-([SPEC.md](SPEC.md), `[HYPOTHESIS]`).
+Murmur (SPATIAL INTELLIGENCE) is a Rust research stack for a small language
+model aimed at space, mathematics, and geometry. The hypothesis, stated as a
+hypothesis in the spec, is that architectural mechanisms rather than parameter
+count are what move spatial reasoning in a small model
+([SPEC.md](SPEC.md), section 2, `[HYPOTHESIS]`).
 
-The linear-attention core (GDN-2) is **formally verified in Lean 4**
-(chunked WY training form ≡ recurrent decode form for any chunk size, state
-bounds, loop causality, DCA identity — 0 `sorry`), and the Rust/CubeCL
-implementation is checked against an f64 reference by an executable gate
-(`si verify-math`).
+What is formally checked is the **kernel**, not the quality of the model's
+reasoning. Lean 4 states identities over the reals: chunked WY training form
+versus the recurrent step (any chunk length), a state-growth bound under an
+explicit contraction hypothesis, loop causality, and the DCA init identity.
+A search of the Lean sources finds no `sorry`. The Rust command `si verify-math`
+checks an f64 reference (`si-core`) against those equations, inside tolerances.
+It does not certify a trained checkpoint or a benchmark score. The map is
+[docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md).
 
-[![CI](https://github.com/murmurspace/murmur/actions/workflows/rust.yml/badge.svg)](https://github.com/murmurspace/murmur/actions/workflows/rust.yml)
-[![Lean](https://github.com/murmurspace/murmur/actions/workflows/lean.yml/badge.svg)](https://github.com/murmurspace/murmur/actions/workflows/lean.yml)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+The repository is private for now. GitHub Actions badge images are omitted:
+they do not render for readers who cannot see a private repository. Workflow
+files: [.github/workflows/rust.yml](.github/workflows/rust.yml),
+[.github/workflows/lean.yml](.github/workflows/lean.yml).
+License: [Apache-2.0](LICENSE).
 
 ## Status
 
-| Check | Result (2026-12-04) |
-|---|---|
-| `cargo test --workspace` | 365 passed, 0 failed, 1 ignored |
-| `si verify-math` (executable check of chunked ≡ recurrent) | CPU build: OK=8, FAIL=0, SKIP=6 · CUDA build: OK=12, FAIL=0, SKIP=2 |
-| `lake build` (Lean 4, `lean/spatial_intel`) | 0 `sorry`; axioms ⊆ {propext, Classical.choice, Quot.sound} |
-| Training run `fresh1` (58M model, 66.0M tokens) | best val ppl **12.64**, 0 skipped steps, 0 non-finite grad steps |
-| Training run `fresh2` (+16.5M tokens, init from fresh1) | completed cleanly, see [docs/reproducibility.md](docs/reproducibility.md) |
+Figures below are from reading the tree on 2026-12-04, not from a fresh
+`cargo test` or `lake build` on the machine that edited these docs (the
+workspace pins Rust 1.100; that toolchain was not the one installed there).
 
-Known limitations: inference currently runs a full forward per token (no KV-cache
-decode path yet, ≈165 ms/token at 58M on RTX 4060 Ti); the vision encoder
-(SigLIP-2) is wired but not yet trained; checkpoints are research checkpoints,
-not production models. Details: [docs/reproducibility.md](docs/reproducibility.md),
-[rust/README.md](rust/README.md).
+| Check | What the sources support |
+| --- | --- |
+| `#[test]` count for default `cargo test --workspace` | **367** functions compiled, **1** of them `#[ignore]`, so a green run would print **366 passed, 0 failed, 1 ignored**. Method: [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md). Older docs said 365 and 299. |
+| `si verify-math` row logic | 14 summary rows. CPU build, all executed checks inside tolerance: **OK=8, SKIP=6**. CUDA build with a live device, same assumption: **OK=12, SKIP=2** (`chunk_wu` and `chunk_out` have no `#[cube]` kernel). Not re-run here. |
+| Lean sources | No `sorry` / `admit` in `lean/spatial_intel`. Axiom audit is `#print axioms` in `MainTheorem.lean`, not re-executed here. |
+| Training runs `fresh1` / `fresh2` | Scripts exist (`rust/scripts/fresh1.sh`, `fresh2.sh`). **No logs, configs, or checkpoints are committed** (`runs/` is gitignored aside from its README). Perplexity and token totals quoted in older READMEs are not verifiable from this tree. |
+
+Limits that are visible in code:
+
+- `si generate` defaults to an incremental decode (`forward_logits_decode`,
+  `ModelState`): GDN state plus convolution caches, and an attention KV cache.
+  `--no-cache` is the full forward per token. A latency such as "165 ms/token"
+  is not a constant in the source and is not restated here.
+- The research preset includes a SigLIP-2-shaped tower. Text-run configs set
+  `vision: None` (`night_config.rs`). `si train` does not read images. No
+  loader pulls published SigLIP-2 weights.
+- GRPO is a library (`si-train/src/grpo.rs`) with no CLI subcommand.
+- Ablations A–I and the spatial benchmarks have a harness and no committed
+  results.
 
 ## Quick start
 
@@ -41,29 +56,34 @@ not production models. Details: [docs/reproducibility.md](docs/reproducibility.m
 git clone https://github.com/murmurspace/murmur.git
 cd murmur/rust
 cargo build --release                 # CPU backend (flex) by default
-cargo test --workspace                # full test suite
-cargo run --release -p si-cli -- verify-math   # CPU build: OK=8 FAIL=0 SKIP=6
-cargo run --release -p si-cli -- train --help  # training CLI
+cargo test --workspace                # default features; see the count above
+cargo run --release -p si-cli -- verify-math
+cargo run --release -p si-cli -- train --help
 ```
+
+The clone URL is the git remote of this repository. While the repository is
+private, the clone requires access.
 
 GPU build (CUDA):
 
 ```bash
 CUDA_PATH=/opt/cuda cargo build --release -p si-cli --no-default-features --features cuda
-./target/release/si verify-math       # also checks #[cube] kernels
+./target/release/si verify-math
 ```
 
-Training runs need prepared corpora (gitignored `data/`, rebuilt via
-`si prepare-data`; source registry in [docs/datasets.md](docs/datasets.md)):
+Training scripts expect corpora under `data/`, which is gitignored. Rebuild
+with `si prepare-data`. The registry is [docs/datasets.md](docs/datasets.md).
 
 ```bash
-rust/scripts/fresh2.sh --dry-run      # validates run config without training
+rust/scripts/fresh2.sh --dry-run
 ```
 
-Formal proofs:
+`--dry-run` still needs the data directory the script points at.
+
+Formal sources:
 
 ```bash
-cd lean/spatial_intel && lake exe cache get && lake build   # 0 sorry
+cd lean/spatial_intel && lake exe cache get && lake build
 ```
 
 ## Repository layout
@@ -71,40 +91,44 @@ cd lean/spatial_intel && lake exe cache get && lake build   # 0 sorry
 ```text
 murmur/
 ├── README.md            this file (en) · README.ru.md (ru mirror)
-├── LICENSE              Apache-2.0 (all code, incl. lean/)
+├── SPEC.md              research spec, annotated (en) · SPEC.ru.md
+├── THEORY.md            research digest (en) · THEORY.ru.md
+├── LEAN_PLAN.md         Lean status plus the original plan (en) · LEAN_PLAN.ru.md
+├── LICENSE              Apache-2.0 (all code, including lean/)
 ├── rust/                Rust workspace: 7 crates + CLI binary `si`
-│   ├── crates/si-core       certified math core (f64 reference, no ML deps)
-│   ├── crates/si-model      Burn model: GDN-2 + recurrent loop + DCA + SigLIP-2 adapter
-│   ├── crates/si-kernels    CubeCL CUDA kernels + SIMT references
-│   ├── crates/si-data       data pipeline, mathgen generator, dataset policy
-│   ├── crates/si-train      SFT loop, checkpointing, GRPO
-│   ├── crates/si-eval       benchmarks and metrics
-│   ├── crates/si-cli        binary: prepare-data / train / bench / eval /
-│   │                        gen-data / verify-math / generate / export
-│   └── scripts/             run scripts (fresh1.sh, fresh2.sh, supervise-*.sh)
-├── lean/spatial_intel/  Lean 4 proofs of the kernel equations (0 sorry)
-├── docs/                spec, theory, dataset registry, reproducibility, ADRs, plans
-├── data/  runs/         gitignored corpora and checkpoints (README stubs inside)
+│   ├── crates/si-core       f64 reference, no ML dependencies
+│   ├── crates/si-model      Burn model: GDN-2, loop, DCA, SigLIP-shaped adapter
+│   ├── crates/si-kernels    CubeCL kernels (4) + SIMT references (6)
+│   ├── crates/si-data       data prep, mathgen, Blender scene code, dataset policy
+│   ├── crates/si-train      SFT loop, checkpoints, GRPO library
+│   ├── crates/si-eval       benchmark harness and metrics
+│   ├── crates/si-cli        prepare-data, train, bench, eval, gen-data,
+│   │                        verify-math, generate, export
+│   └── scripts/             fresh1.sh, fresh2.sh, supervise-*.sh, night*.sh
+├── lean/spatial_intel/  Lean 4 sources for the kernel identities
+├── docs/                status matrix, reproducibility, datasets, ADRs, plans
+├── data/  runs/         gitignored corpora and checkpoints (README stubs only)
 └── .github/workflows/   CI: rust, lean, security, docs
 ```
 
 ## Documentation
 
-- [SPEC.md](SPEC.md) — research specification (facts vs hypotheses marked)
-- [docs/reproducibility.md](docs/reproducibility.md) — runs, seeds, configs, metrics
-- [docs/datasets.md](docs/datasets.md) — dataset registry: sources, licenses, decontamination
-- [lean/spatial_intel/STATUS.md](lean/spatial_intel/STATUS.md) — theorem ↔ code certification map
-- [rust/README.md](rust/README.md) — Rust stack in depth
-- [docs/README.md](docs/README.md) — full docs index
+- [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) — spec item, status, code location
+- [SPEC.md](SPEC.md) — research specification, hypotheses marked, items annotated
+- [docs/reproducibility.md](docs/reproducibility.md) — what would reproduce a run, and which numbers are not in git
+- [docs/datasets.md](docs/datasets.md) — dataset registry
+- [lean/spatial_intel/STATUS.md](lean/spatial_intel/STATUS.md) — theorem list
+- [rust/README.md](rust/README.md) — Rust stack
+- [docs/README.md](docs/README.md) — docs index
 
 ## Citing
 
-If you use this work, please cite it — see [CITATION.cff](CITATION.cff):
+See [CITATION.cff](CITATION.cff):
 
 ```bibtex
 @software{murmur2026,
-  title  = {Murmur: certified chunked≡recurrent GDN-2 and recurrent loops in a 58M spatial-reasoning LM},
-  author = {{SPATIAL INTELLIGENCE project contributors}},
+  title  = {Murmur: Lean-checked GDN-2 kernel identities and a small Rust LM stack},
+  author = {Lukyanov, Dmitry and {SPATIAL INTELLIGENCE project contributors}},
   year   = {2026},
   url    = {https://github.com/murmurspace/murmur}
 }
@@ -114,13 +138,13 @@ If you use this work, please cite it — see [CITATION.cff](CITATION.cff):
 
 - Code (including `lean/`): **Apache-2.0** — [LICENSE](LICENSE)
 - Documentation: **CC BY-SA 4.0** — [docs/LICENSE.md](docs/LICENSE.md)
-- Data: per-source licenses, see [docs/datasets.md](docs/datasets.md); NC/ND
-  sources are never redistributed. Model weights on HF Hub carry the license
-  stated in their model card.
+- Data: per-source licenses, [docs/datasets.md](docs/datasets.md). NC/ND
+  sources are not redistributed. Weights, if released, carry the license on
+  their model card. No weights are in this repository.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) (Conventional Commits, PR checklist,
-ADR policy for architectural decisions) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
-Security issues: see [SECURITY.md](SECURITY.md) — please do not open public issues
-for vulnerabilities.
+[CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+Security: [SECURITY.md](SECURITY.md). Do not open a public issue for a
+vulnerability. The repository is private; "public issue" means an issue visible
+to everyone who can see the repo, which is still the wrong channel.

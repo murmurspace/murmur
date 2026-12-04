@@ -1,6 +1,7 @@
 # ADR-0004: decontamination blacklist and NC/ND data policy
 
 **Status:** accepted · **Date:** 2026-12-04 · **Deciders:** project owner
+**Russian mirror:** [0004-decontamination-and-nc-nd-policy.ru.md](0004-decontamination-and-nc-nd-policy.ru.md)
 
 ## Context
 

@@ -1,6 +1,7 @@
 # ADR-0007: workspace dependencies only when actually used
 
 **Status:** accepted · **Date:** 2026-12-04 · **Deciders:** project owner
+**Russian mirror:** [0007-minimal-workspace-dependencies.ru.md](0007-minimal-workspace-dependencies.ru.md)
 
 ## Context
 

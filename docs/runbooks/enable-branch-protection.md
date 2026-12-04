@@ -1,5 +1,7 @@
 # Runbook: enable branch protection on `master`
 
+**Russian mirror:** [enable-branch-protection.ru.md](enable-branch-protection.ru.md)
+
 **When:** the repo becomes public (free plan protects only public repos; private
 needs Pro/Team), or the org has a paid plan. **Payload:**
 `docs/ci/branch-protection-master.json` (9 always-on CI contexts; lean/docs

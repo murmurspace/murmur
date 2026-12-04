@@ -1,6 +1,7 @@
 # ADR-0001: Rust + Burn/CubeCL as the project runtime stack
 
 **Status:** accepted · **Date:** 2026-12-04 · **Deciders:** project owner
+**Russian mirror:** [0001-rust-burn-cubecl-stack.ru.md](0001-rust-burn-cubecl-stack.ru.md)
 
 ## Context
 

@@ -1,6 +1,7 @@
 # Security Policy
 
 **Version:** v1.0 · **Date:** 2026-12-04
+**Russian mirror:** [SECURITY.ru.md](SECURITY.ru.md)
 
 ## Reporting a vulnerability
 

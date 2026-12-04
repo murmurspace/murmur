@@ -1,6 +1,8 @@
 # Code of Conduct
 
 **Version:** 2.1 · **Date:** 2026-12-04
+**Russian mirror:** [CODE_OF_CONDUCT.ru.md](CODE_OF_CONDUCT.ru.md) (unofficial
+translation; this English file is the text the project adopts)
 
 We adopt the [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/),
 which reads in full:

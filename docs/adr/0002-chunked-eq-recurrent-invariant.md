@@ -1,6 +1,7 @@
 # ADR-0002: chunked ≡ recurrent is an invariant, divergence is a bug
 
 **Status:** accepted · **Date:** 2026-12-04 · **Deciders:** project owner
+**Russian mirror:** [0002-chunked-eq-recurrent-invariant.ru.md](0002-chunked-eq-recurrent-invariant.ru.md)
 
 ## Context
 
@@ -23,4 +24,10 @@ beyond tolerance is treated as a **bug**, not as noise.
   enables chunked training with recurrent decoding.
 - Cons: restricts kernel optimizations that change reduction order beyond the
   stated tolerance (`--tol`).
-- Follow-up: KV-cache decode path (E9) must be added under the same invariant.
+- Follow-up, as written when this ADR was accepted: add a KV-cache decode
+  path (E9) under the same invariant. As of 2026-12-04, `si generate` defaults
+  to incremental decode (`LoopCore::forward_decode` in `si-model`).
+  `LoopConfig::share_kv_cache` is set on presets and still unread. Agreement
+  of that decode path with a full forward is the numeric test
+  `si-model/tests/decode_equivalence.rs` (tolerance stated in the test header),
+  not a Lean theorem.
