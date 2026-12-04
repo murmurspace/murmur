@@ -1,0 +1,40 @@
+# Pre-commit hooks — mirrored in CI (.github/workflows/) for PRs from forks.
+# Install: `pipx install pre-commit && pre-commit install`
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=500"]
+      - id: check-yaml
+      - id: debug-statements
+
+  # Secret scan — fails the commit if a token/key is staged.
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.24.3
+    hooks:
+      - id: gitleaks
+
+  - repo: https://github.com/DavidAnson/markdownlint-cli2
+    rev: v20.0.0
+    hooks:
+      - id: markdownlint-cli2
+        files: \.(md|markdown)$
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt --check
+        entry: bash -c 'cd rust && cargo fmt --all -- --check'
+        language: system
+        pass_filenames: false
+        files: ^rust/
+
+      - id: commit-msg-conventional
+        name: commit-msg (Conventional Commits, en)
+        entry: bash -c 'head -n1 "$1" | grep -qE "^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .{1,100}$" || { echo "ERROR: commit subject must be Conventional Commits, en: <type>(<scope>): <subject>"; exit 1; }' --
+        language: system
+        stages: [commit-msg]

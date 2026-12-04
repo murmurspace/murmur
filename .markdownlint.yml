@@ -1,0 +1,11 @@
+# markdownlint config — see docs/docs-style-guide.md §6.
+default: true
+MD013: false          # line length off: long table rows are fine
+MD034: false          # bare URLs allowed (references)
+MD040: true           # fenced code blocks must declare a language
+MD047: true           # files must end with a single newline
+MD032: true           # lists surrounded by blanks
+MD022: true           # headings surrounded by blanks
+MD031: true           # fenced blocks surrounded by blanks
+MD024:
+  siblings_only: true # duplicate headings allowed across different parents

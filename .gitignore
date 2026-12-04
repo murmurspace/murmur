@@ -1,20 +1,46 @@
-# Артефакты прогонов: десятки гигабайт чекпоинтов и логов.
-# Живут рядом с данными, но в историю не попадают никогда.
-/runs/
+# Run artifacts: tens of GB of checkpoints and logs.
+# They live next to the data but never enter history.
+/runs/*
+!/runs/README.md
 
-# Корпуса: скачанные jsonl и подготовленные tokens.bin.
-# Воспроизводятся скриптами (si prepare-data), в git им нельзя.
-/data/
+# Corpora: downloaded jsonl and prepared tokens.bin.
+# Reproduced by scripts (`si prepare-data`); must not enter git.
+/data/*
+!/data/README.md
 
-# Логи и разовые выгрузки.
+# Logs and one-off dumps.
 *.log
 *.out
 *.bpk
 *.mpk
 
-# Запуск из неверного cwd оставлял такие каталоги в rust/.
+# Leftover from running with a wrong cwd.
 /rust/runs/
 /rust/runs_night1.out
 
-# Локальные временные каталоги ревью и проб.
+# Local review/scratch directories.
 /tmp-review/
+
+# Secrets and local environment — never commit.
+.env
+/.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# IDE / OS noise.
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Python glue (Blender bridge).
+__pycache__/
+*.egg-info/
+.venv/
+
+# Rust build artifacts (duplicate of rust/.gitignore for root-level runs).
+/target/
